@@ -1,0 +1,25 @@
+# Cargo / Rust build outputs
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Compiled native artifacts outside target/
+*.so
+*.dylib
+*.dll
+*.a
+
+# IntelliJ oracle downloaded jars & compiled classes
+tools/intellij-oracle/lib/
+tools/intellij-oracle/*.class
+
+# Editor / IDE / OS files
+.idea/
+.vscode/
+.direnv/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

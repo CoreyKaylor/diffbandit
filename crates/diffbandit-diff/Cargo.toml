@@ -1,0 +1,16 @@
+[package]
+name = "diffbandit-diff"
+description = "Zero-dependency Rust port of JetBrains IntelliJ IDEA's line/word diff and 3-way simple conflict resolution engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["diff", "merge", "intellij", "myers", "vcs"]
+categories = ["algorithms", "text-processing", "development-tools"]
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,151 @@
+/* DiffBandit C ABI header (ABI version 1)
+ * Licensed under the Apache License, Version 2.0.
+ */
+#ifndef DIFFBANDIT_H
+#define DIFFBANDIT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define DB_ABI_VERSION 1u
+
+/* HunkKind numeric codes */
+#define DB_HUNK_ADD    0u
+#define DB_HUNK_DELETE 1u
+#define DB_HUNK_CHANGE 2u
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+} DbSlice;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+} DbSubHunk;
+
+typedef struct {
+    uint32_t line;
+    uint32_t start;
+    uint32_t end;
+} DbLineSpanEntry;
+
+typedef struct {
+    uint32_t line;
+    uint32_t col;
+} DbAddStartEntry;
+
+typedef struct {
+    uint32_t index;
+    uint32_t kind;
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+    uint32_t sub_hunks_offset;
+    uint32_t sub_hunks_len;
+    uint32_t left_spans_offset;
+    uint32_t left_spans_len;
+    uint32_t right_spans_offset;
+    uint32_t right_spans_len;
+    uint32_t add_starts_offset;
+    uint32_t add_starts_len;
+    uint8_t has_inner_spans;
+    uint8_t eol_change;
+    uint16_t _pad;
+} DbHunk;
+
+typedef struct {
+    const DbHunk *hunks;
+    size_t hunks_len;
+    const DbSubHunk *sub_hunks;
+    size_t sub_hunks_len;
+    const DbLineSpanEntry *left_spans;
+    size_t left_spans_len;
+    const DbLineSpanEntry *right_spans;
+    size_t right_spans_len;
+    const DbAddStartEntry *add_starts;
+    size_t add_starts_len;
+} DbDiffResult;
+
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+} DbSpan;
+
+typedef struct {
+    const DbSpan *left;
+    size_t left_len;
+    const DbSpan *right_changes;
+    size_t right_changes_len;
+    uint32_t prefix_len;
+    uint32_t right_len;
+    uint32_t change_end;
+    uint32_t add_start;
+    uint8_t has_add_start;
+    uint8_t _pad[3];
+} DbChangedSpansResult;
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    uint8_t resolved;
+    uint8_t _pad[7];
+} DbResolveResult;
+
+uint32_t db_abi_version(void);
+
+DbDiffResult *db_compute_hunks(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len,
+    bool ignore_whitespace
+);
+
+DbDiffResult *db_compute_hunks_from_lines(
+    const DbSlice *left_lines,
+    size_t left_count,
+    const DbSlice *right_lines,
+    size_t right_count,
+    bool ignore_whitespace,
+    bool eol_left,
+    bool eol_right
+);
+
+void db_diff_result_free(DbDiffResult *result);
+
+DbChangedSpansResult *db_changed_spans(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len
+);
+
+void db_changed_spans_free(DbChangedSpansResult *result);
+
+DbResolveResult *db_merge_resolve_text(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *base_ptr,
+    size_t base_len,
+    const uint8_t *right_ptr,
+    size_t right_len,
+    bool ignore_whitespace
+);
+
+void db_resolve_result_free(DbResolveResult *result);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DIFFBANDIT_H */

@@ -1,0 +1,22 @@
+[package]
+name = "diffbandit-ffi"
+description = "C ABI and LuaJIT FFI bindings for diffbandit-diff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "diffbandit_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+diffbandit-diff = { path = "../diffbandit-diff" }
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

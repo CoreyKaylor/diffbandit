@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/diffbandit-diff",
+    "crates/diffbandit-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+repository = "https://github.com/CoreyKaylor/diffbandit"
+homepage = "https://github.com/CoreyKaylor/diffbandit"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
