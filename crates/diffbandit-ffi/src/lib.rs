@@ -11,6 +11,11 @@ use diffbandit_diff::merge::{resolve_text, SimpleResolveOptions};
 use diffbandit_diff::{
     changed_spans, compute_hunks, compute_hunks_from_lines, DiffOptions, EolFlags, Hunk, HunkKind,
 };
+use diffbandit_gfx::kitty;
+use diffbandit_gfx::{
+    render_ribbons, srgb_to_display_p3, CellSize, ImageColorspace, InsertionLineSpec, RenderSpec,
+    Rgb, Ribbon, RibbonColors, RibbonPalette,
+};
 
 pub const DB_ABI_VERSION: u32 = 1;
 
@@ -491,6 +496,293 @@ pub unsafe extern "C" fn db_resolve_result_free(result: *mut DbResolveResult) {
     if !result.is_null() {
         let _ = catch_unwind(|| {
             drop(Box::from_raw(result as *mut OwnedResolveResult));
+        });
+    }
+}
+
+// --- Graphics FFI -----------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub _pad: u8,
+}
+
+impl From<DbRgb> for Rgb {
+    #[inline]
+    fn from(c: DbRgb) -> Self {
+        Rgb::new(c.r, c.g, c.b)
+    }
+}
+
+impl From<Rgb> for DbRgb {
+    #[inline]
+    fn from(c: Rgb) -> Self {
+        DbRgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbRibbon {
+    pub kind: u32,
+    pub chunk: u32,
+    pub lt: f64,
+    pub lb: f64,
+    pub rt: f64,
+    pub rb: f64,
+    pub active: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbRenderSpec {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub curve_x0: f64,
+    pub curve_w: f64,
+    pub min_px: f64,
+    pub border_px: f64,
+    pub ins_thickness: f64,
+    pub ins_offset: f64,
+    pub add_fill: DbRgb,
+    pub add_border: DbRgb,
+    pub del_fill: DbRgb,
+    pub del_border: DbRgb,
+    pub chg_fill: DbRgb,
+    pub chg_border: DbRgb,
+    pub has_add_border: u8,
+    pub has_del_border: u8,
+    pub has_chg_border: u8,
+    pub display_p3: u8,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+pub struct DbBytesResult {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+#[repr(C)]
+struct OwnedBytesResult {
+    public: DbBytesResult,
+    _buf: Vec<u8>,
+}
+
+fn pack_bytes(buf: Vec<u8>, width_px: u32, height_px: u32) -> *mut DbBytesResult {
+    let owned = Box::new(OwnedBytesResult {
+        public: DbBytesResult {
+            ptr: buf.as_ptr(),
+            len: buf.len(),
+            width_px,
+            height_px,
+        },
+        _buf: buf,
+    });
+    Box::into_raw(owned) as *mut DbBytesResult
+}
+
+fn decode_kind(code: u32) -> HunkKind {
+    match code {
+        DB_HUNK_ADD => HunkKind::Add,
+        DB_HUNK_DELETE => HunkKind::Delete,
+        _ => HunkKind::Change,
+    }
+}
+
+fn decode_render_spec(s: &DbRenderSpec) -> RenderSpec {
+    let mut palette = RibbonPalette {
+        add: RibbonColors {
+            fill: s.add_fill.into(),
+            border: (s.has_add_border != 0).then(|| s.add_border.into()),
+        },
+        delete: RibbonColors {
+            fill: s.del_fill.into(),
+            border: (s.has_del_border != 0).then(|| s.del_border.into()),
+        },
+        change: RibbonColors {
+            fill: s.chg_fill.into(),
+            border: (s.has_chg_border != 0).then(|| s.chg_border.into()),
+        },
+    };
+    if s.display_p3 != 0 {
+        palette = palette.convert(ImageColorspace::DisplayP3);
+    }
+    RenderSpec {
+        cols: s.cols,
+        rows: s.rows,
+        cell: CellSize::new(s.cell_w, s.cell_h),
+        curve_x0: (s.curve_x0 >= 0.0).then_some(s.curve_x0),
+        curve_w: (s.curve_w > 0.0).then_some(s.curve_w),
+        palette,
+        min_px: (s.min_px > 0.0).then_some(s.min_px),
+        border_px: (s.border_px > 0.0).then_some(s.border_px),
+        insertion_line: InsertionLineSpec {
+            thickness: if s.ins_thickness > 0.0 {
+                s.ins_thickness
+            } else {
+                1.0 / 18.0
+            },
+            offset: if s.ins_offset >= 0.0 {
+                s.ins_offset
+            } else {
+                1.0 / 18.0
+            },
+        },
+    }
+}
+
+unsafe fn decode_ribbons(ribbons: *const DbRibbon, len: usize) -> Option<Vec<Ribbon>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if ribbons.is_null() {
+        return None;
+    }
+    let slice = slice::from_raw_parts(ribbons, len);
+    Some(
+        slice
+            .iter()
+            .map(|r| Ribbon {
+                kind: decode_kind(r.kind),
+                chunk: r.chunk as usize,
+                active: r.active != 0,
+                lt: r.lt,
+                lb: r.lb,
+                rt: r.rt,
+                rb: r.rb,
+            })
+            .collect(),
+    )
+}
+
+/// Convert an sRGB color into Display P3 (Ghostty macOS matrix).
+#[no_mangle]
+pub extern "C" fn db_srgb_to_display_p3(rgb: DbRgb) -> DbRgb {
+    srgb_to_display_p3(rgb.into()).into()
+}
+
+/// Rasterize bezier connector ribbons into straight-alpha RGBA bytes.
+///
+/// # Safety
+/// `spec` must be non-null; if `ribbons_len > 0`, `ribbons` must be valid for
+/// reads of `ribbons_len` entries. Free the returned pointer with
+/// [`db_bytes_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_render_ribbons_rgba(
+    ribbons: *const DbRibbon,
+    ribbons_len: usize,
+    spec: *const DbRenderSpec,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let Some(ribs) = decode_ribbons(ribbons, ribbons_len) else {
+            return ptr::null_mut();
+        };
+        let rspec = decode_render_spec(&*spec);
+        let img = render_ribbons(&ribs, &rspec);
+        pack_bytes(img.pixels, img.width, img.height)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Rasterize bezier connector ribbons and encode directly into ready-to-send
+/// Kitty Graphics Protocol escape sequence bytes (optionally zlib-compressed
+/// and/or tmux DCS-passthrough wrapped).
+///
+/// # Safety
+/// `spec` must be non-null; if `ribbons_len > 0`, `ribbons` must be valid for
+/// reads of `ribbons_len` entries. Free the returned pointer with
+/// [`db_bytes_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_render_ribbons_kitty(
+    ribbons: *const DbRibbon,
+    ribbons_len: usize,
+    spec: *const DbRenderSpec,
+    image_id: u32,
+    compress: bool,
+    tmux_wrap: bool,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let Some(ribs) = decode_ribbons(ribbons, ribbons_len) else {
+            return ptr::null_mut();
+        };
+        let rspec = decode_render_spec(&*spec);
+        let img = render_ribbons(&ribs, &rspec);
+        let payload = if compress {
+            diffbandit_gfx::zlib::compress_zlib(&img.pixels)
+        } else {
+            img.pixels
+        };
+        let chunks = kitty::transmit_virtual(&kitty::TransmitOptions::direct(
+            image_id,
+            img.width,
+            img.height,
+            rspec.cols,
+            rspec.rows,
+            &payload,
+            compress,
+        ));
+        let wire = if tmux_wrap {
+            kitty::wrap_tmux_all(&chunks)
+        } else {
+            chunks.concat()
+        };
+        pack_bytes(wire.into_bytes(), img.width, img.height)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Compress raw bytes into an RFC 1950 zlib stream.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` bytes. Free the
+/// returned pointer with [`db_bytes_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_zlib_compress(ptr: *const u8, len: usize) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        let data = if len == 0 {
+            &[]
+        } else if ptr.is_null() {
+            return ptr::null_mut();
+        } else {
+            slice::from_raw_parts(ptr, len)
+        };
+        let compressed = diffbandit_gfx::zlib::compress_zlib(data);
+        pack_bytes(compressed, 0, 0)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbBytesResult`] returned by any graphics/compression FFI call.
+///
+/// # Safety
+/// `result` must be null or a pointer previously returned by this library that
+/// has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn db_bytes_result_free(result: *mut DbBytesResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedBytesResult));
         });
     }
 }

@@ -129,6 +129,76 @@ DbResolveResult *db_merge_resolve_text(
 );
 
 void db_resolve_result_free(DbResolveResult *result);
+
+typedef struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t _pad;
+} DbRgb;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t chunk;
+    double lt;
+    double lb;
+    double rt;
+    double rb;
+    uint8_t active;
+    uint8_t _pad[7];
+} DbRibbon;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cell_w;
+    uint32_t cell_h;
+    double curve_x0;
+    double curve_w;
+    double min_px;
+    double border_px;
+    double ins_thickness;
+    double ins_offset;
+    DbRgb add_fill;
+    DbRgb add_border;
+    DbRgb del_fill;
+    DbRgb del_border;
+    DbRgb chg_fill;
+    DbRgb chg_border;
+    uint8_t has_add_border;
+    uint8_t has_del_border;
+    uint8_t has_chg_border;
+    uint8_t display_p3;
+    uint32_t _pad;
+} DbRenderSpec;
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    uint32_t width_px;
+    uint32_t height_px;
+} DbBytesResult;
+
+DbRgb db_srgb_to_display_p3(DbRgb rgb);
+
+DbBytesResult *db_render_ribbons_rgba(
+    const DbRibbon *ribbons,
+    size_t ribbons_len,
+    const DbRenderSpec *spec
+);
+
+DbBytesResult *db_render_ribbons_kitty(
+    const DbRibbon *ribbons,
+    size_t ribbons_len,
+    const DbRenderSpec *spec,
+    uint32_t image_id,
+    bool compress,
+    bool tmux_wrap
+);
+
+DbBytesResult *db_zlib_compress(const uint8_t *ptr, size_t len);
+
+void db_bytes_result_free(DbBytesResult *result);
 ]])
 
 local KIND_NAMES = {
@@ -292,6 +362,104 @@ function M.load(lib_path)
       out = ffi.string(res.ptr, res.len)
     end
     lib.db_resolve_result_free(res)
+    return out
+  end
+
+  function api.srgb_to_display_p3(rgb)
+    local c = ffi.new("DbRgb", { rgb[1], rgb[2], rgb[3], 0 })
+    local out = lib.db_srgb_to_display_p3(c)
+    return { tonumber(out.r), tonumber(out.g), tonumber(out.b) }
+  end
+
+  local function pack_gfx(ribbons, spec)
+    local KIND_CODE = { add = 0, delete = 1, change = 2 }
+    local n = #(ribbons or {})
+    local arr = n > 0 and ffi.new("DbRibbon[?]", n) or nil
+    for i = 1, n do
+      local r = ribbons[i]
+      arr[i - 1].kind = KIND_CODE[r.kind] or 2
+      arr[i - 1].chunk = r.chunk or 0
+      arr[i - 1].lt = r.lt
+      arr[i - 1].lb = r.lb
+      arr[i - 1].rt = r.rt
+      arr[i - 1].rb = r.rb
+      arr[i - 1].active = r.active and 1 or 0
+    end
+    local p = spec.palette or {}
+    local il = spec.insertion_line or {}
+    local cs = ffi.new("DbRenderSpec")
+    cs.cols = spec.cols or 0
+    cs.rows = spec.rows or 0
+    cs.cell_w = spec.cell_w or 0
+    cs.cell_h = spec.cell_h or 0
+    cs.curve_x0 = spec.curve_x0 or -1.0
+    cs.curve_w = spec.curve_w or 0.0
+    cs.min_px = spec.min_px or 0.0
+    cs.border_px = spec.border_px or 0.0
+    cs.ins_thickness = il.thickness or 0.0
+    cs.ins_offset = il.offset ~= nil and il.offset or -1.0
+    local function set_color(dst, rgb)
+      if rgb then
+        dst.r, dst.g, dst.b = rgb[1], rgb[2], rgb[3]
+      end
+    end
+    if p.add then
+      set_color(cs.add_fill, p.add.fill)
+      if p.add.border then
+        set_color(cs.add_border, p.add.border)
+        cs.has_add_border = 1
+      end
+    end
+    if p.delete then
+      set_color(cs.del_fill, p.delete.fill)
+      if p.delete.border then
+        set_color(cs.del_border, p.delete.border)
+        cs.has_del_border = 1
+      end
+    end
+    if p.change then
+      set_color(cs.chg_fill, p.change.fill)
+      if p.change.border then
+        set_color(cs.chg_border, p.change.border)
+        cs.has_chg_border = 1
+      end
+    end
+    cs.display_p3 = spec.display_p3 and 1 or 0
+    return arr, n, cs
+  end
+
+  function api.render_ribbons_rgba(ribbons, spec)
+    local arr, n, cs = pack_gfx(ribbons, spec)
+    local res = lib.db_render_ribbons_rgba(arr, n, cs)
+    if res == nil then
+      return "", 0, 0
+    end
+    local bytes = ffi.string(res.ptr, res.len)
+    local w, h = tonumber(res.width_px), tonumber(res.height_px)
+    lib.db_bytes_result_free(res)
+    return bytes, w, h
+  end
+
+  function api.render_ribbons_kitty(ribbons, spec, image_id, compress, tmux_wrap)
+    local arr, n, cs = pack_gfx(ribbons, spec)
+    local res = lib.db_render_ribbons_kitty(arr, n, cs, image_id, compress ~= false, tmux_wrap == true)
+    if res == nil then
+      return "", 0, 0
+    end
+    local wire = ffi.string(res.ptr, res.len)
+    local w, h = tonumber(res.width_px), tonumber(res.height_px)
+    lib.db_bytes_result_free(res)
+    return wire, w, h
+  end
+
+  function api.zlib_compress(data)
+    data = data or ""
+    local res = lib.db_zlib_compress(data, #data)
+    if res == nil then
+      return nil
+    end
+    local out = ffi.string(res.ptr, res.len)
+    lib.db_bytes_result_free(res)
     return out
   end
 

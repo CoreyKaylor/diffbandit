@@ -1,0 +1,17 @@
+[package]
+name = "diffbandit-gfx"
+description = "Anti-aliased cubic bezier diff ribbons, pixel-resolution overview minimaps, Display P3 color conversion, and Kitty Graphics Protocol encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["kitty", "graphics", "bezier", "diff", "terminal"]
+categories = ["graphics", "command-line-interface", "rendering"]
+
+[dependencies]
+diffbandit-diff = { path = "../diffbandit-diff" }
+
+[lints]
+workspace = true

@@ -17,6 +17,8 @@ package.path = NVIM_REPO .. "/lua/?.lua;" .. NVIM_REPO .. "/lua/?/init.lua;"
 local lua_diff = require("diffbandit.diff")
 local lua_simple = require("diffbandit.merge.simple_resolve")
 local lua_text = require("diffbandit.util.text")
+local lua_raster = require("diffbandit.kitty.raster")
+local lua_color = require("diffbandit.kitty.color")
 local rust_ffi = require("diffbandit_ffi").load(
   RUST_REPO .. "/target/release/" .. prefix .. "diffbandit_ffi." .. ext
 )
@@ -178,7 +180,82 @@ for idx, c in ipairs(merge_cases) do
   end
 end
 
--- 5. Quick speed comparison on real files
+-- 5. Graphics parity: Display P3 conversion & byte-for-byte AA bezier RGBA pixels
+for r = 0, 255, 85 do
+  for g = 0, 255, 85 do
+    for b = 0, 255, 85 do
+      checks = checks + 1
+      local p_lua = lua_color.srgb_to_display_p3({ r, g, b })
+      local p_rust = rust_ffi.srgb_to_display_p3({ r, g, b })
+      if p_lua[1] ~= p_rust[1] or p_lua[2] ~= p_rust[2] or p_lua[3] ~= p_rust[3] then
+        failures = failures + 1
+        print(string.format("FAIL p3(%d,%d,%d): lua={%d,%d,%d} rust={%d,%d,%d}",
+          r, g, b, p_lua[1], p_lua[2], p_lua[3], p_rust[1], p_rust[2], p_rust[3]))
+      end
+    end
+  end
+end
+
+local gfx_palette = {
+  add = { fill = { 45, 74, 62 }, border = { 166, 227, 161 } },
+  delete = { fill = { 76, 44, 56 }, border = { 243, 139, 168 } },
+  change = { fill = { 42, 59, 87 }, border = { 137, 180, 250 } },
+}
+local gfx_ribbons = {
+  { kind = "add", chunk = 1, active = false, lt = 2, lb = 2, rt = 1, rb = 5 },
+  { kind = "delete", chunk = 2, active = false, lt = 6, lb = 10, rt = 8, rb = 8 },
+  { kind = "change", chunk = 3, active = true, lt = 11, lb = 15, rt = 9, rb = 16 },
+  { kind = "change", chunk = 4, active = false, lt = -2, lb = 1, rt = 0, rb = 3 },
+}
+local gfx_spec = {
+  cols = 5,
+  rows = 24,
+  cell_w = 18,
+  cell_h = 36,
+  curve_w = 52,
+  palette = gfx_palette,
+}
+checks = checks + 1
+local px_lua, wl, hl = lua_raster.render(gfx_ribbons, gfx_spec)
+local px_rust, wr, hr = rust_ffi.render_ribbons_rgba(gfx_ribbons, gfx_spec)
+if wl ~= wr or hl ~= hr or px_lua ~= px_rust then
+  failures = failures + 1
+  local first_diff = -1
+  for idx = 1, math.min(#px_lua, #px_rust) do
+    if px_lua:byte(idx) ~= px_rust:byte(idx) then
+      first_diff = idx
+      break
+    end
+  end
+  print(string.format("FAIL raster RGBA parity: dim=%dx%d vs %dx%d len=%d vs %d first_diff=%d",
+    wl, hl, wr, hr, #px_lua, #px_rust, first_diff))
+end
+
+-- Verify pure-Rust zlib decompresses cleanly back to exact RGBA pixels using system zlib!
+local ok_zlib, ffi_zlib = pcall(function()
+  local f = require("ffi")
+  f.cdef([[
+    int uncompress(unsigned char *dest, unsigned long *destLen, const unsigned char *source, unsigned long sourceLen);
+  ]])
+  return f.load("z")
+end)
+if ok_zlib then
+  checks = checks + 1
+  local zbytes = rust_ffi.zlib_compress(px_rust)
+  local f = require("ffi")
+  local dst = f.new("unsigned char[?]", #px_rust)
+  local dlen = f.new("unsigned long[1]", #px_rust)
+  local rc = ffi_zlib.uncompress(dst, dlen, zbytes, #zbytes)
+  if rc ~= 0 or tonumber(dlen[0]) ~= #px_rust or f.string(dst, #px_rust) ~= px_rust then
+    failures = failures + 1
+    print(string.format("FAIL zlib decompress: rc=%d len=%d expected=%d", rc, tonumber(dlen[0]), #px_rust))
+  else
+    print(string.format("Zlib RGBA compression: %d -> %d bytes (%.1fx ratio, verified by libz)",
+      #px_rust, #zbytes, #px_rust / #zbytes))
+  end
+end
+
+-- 6. Quick speed comparison on real files + rasterizer
 local iters = 30
 local t0 = vim.uv.hrtime()
 for _ = 1, iters do
@@ -192,9 +269,24 @@ for _ = 1, iters do
 end
 local rust_ms = (vim.uv.hrtime() - t1) / 1e6
 
+local r_iters = 50
+local rt0 = vim.uv.hrtime()
+for _ = 1, r_iters do
+  lua_raster.render(gfx_ribbons, gfx_spec)
+end
+local r_lua_ms = (vim.uv.hrtime() - rt0) / 1e6
+
+local rt1 = vim.uv.hrtime()
+for _ = 1, r_iters do
+  rust_ffi.render_ribbons_rgba(gfx_ribbons, gfx_spec)
+end
+local r_rust_ms = (vim.uv.hrtime() - rt1) / 1e6
+
 print(string.format("Fixture pairs: %d | Total parity checks: %d | Failures: %d", pairs_tested, checks, failures))
-print(string.format("Benchmark (%dx word_diff.lua vs smart_align.lua): Lua=%.2fms  Rust-FFI=%.2fms  Speedup=%.1fx",
+print(string.format("Diff benchmark (%dx word_diff.lua vs smart_align.lua): Lua=%.2fms  Rust-FFI=%.2fms  Speedup=%.1fx",
   iters, lua_ms, rust_ms, lua_ms / rust_ms))
+print(string.format("Raster benchmark (%dx 90x864px 4 ribbons): Lua=%.2fms  Rust-FFI=%.2fms  Speedup=%.1fx",
+  r_iters, r_lua_ms, r_rust_ms, r_lua_ms / r_rust_ms))
 
 if failures > 0 then
   os.exit(1)

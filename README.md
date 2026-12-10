@@ -9,12 +9,22 @@ Native Rust core engine, C/FFI bindings, and upcoming standalone terminal VCS & 
   - Smart line alignment (`ByLineRt`: whitespace-agnostic primary matching skipping unimportant lines, `LineChunkOptimizer` boundary sliding, exact second-step realignment, and whitespace-ignoring policy)
   - Word-level diffing and sub-block splitting (`ByWordRt`: tokenization with continuous-script support, `WordChunkOptimizer`, `LineFragmentSplitter`, punctuation delimiter adjustment, intra-line emphasis spans)
   - 3-way merge region model & IntelliJ-style simple conflict auto-resolution (`MergeResolveUtil.tryResolve`)
+- **`diffbandit-gfx`** — Zero-dependency pure Rust graphics & terminal protocol crate:
+  - IntelliJ cubic bezier ribbon geometry (`CTRL_PROXIMITY_X = 0.3`) and 4x-subsampled anti-aliased RGBA rasterizer
+  - Pixel-resolution overview minimap rasterizer (semantic hunk bands, active halo, translucent viewport thumb, cursor indicator, mouse hit-testing)
+  - Ghostty macOS sRGB → Display P3 colorspace conversion
+  - Pure-Rust RFC 1950/1951 zlib compressor & PNG encoder
+  - Kitty Graphics Protocol encoder (`U+10EEEE` Unicode placeholders, 297 row/col diacritics, chunked direct & temp-file transmission, tmux DCS passthrough, DEC 2026 synchronized output)
 - **`diffbandit-ffi`** — C ABI shared/static library (`libdiffbandit_ffi`) enabling LuaJIT FFI consumption by [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and other languages.
 
-## Build & Test
+## Build, Test & Visual Showcase
 
 ```sh
 cargo test
+
+# Live Kitty Graphics visual demo (Ghostty, Kitty, or tmux with allow-passthrough):
+cargo run --release -p diffbandit-gfx --example showcase
+cargo run --release -p diffbandit-gfx --example showcase -- --scroll-right 3 --active 5
 ```
 
 ## License

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/diffbandit-diff",
+    "crates/diffbandit-gfx",
     "crates/diffbandit-ffi",
 ]
 

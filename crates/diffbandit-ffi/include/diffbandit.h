@@ -144,6 +144,78 @@ DbResolveResult *db_merge_resolve_text(
 
 void db_resolve_result_free(DbResolveResult *result);
 
+/* --- Graphics (Bezier Ribbons, P3 Color, Minimap, Kitty Protocol) --- */
+
+typedef struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t _pad;
+} DbRgb;
+
+typedef struct {
+    uint32_t kind;   /* DB_HUNK_ADD / DELETE / CHANGE */
+    uint32_t chunk;
+    double lt;
+    double lb;
+    double rt;
+    double rb;
+    uint8_t active;
+    uint8_t _pad[7];
+} DbRibbon;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cell_w;
+    uint32_t cell_h;
+    double curve_x0;     /* negative = auto-center */
+    double curve_w;      /* <= 0 = full image width */
+    double min_px;       /* <= 0 = auto from insertion_line */
+    double border_px;    /* <= 0 = auto from cell_h */
+    double ins_thickness;/* <= 0 = default 1/18 */
+    double ins_offset;   /* < 0 = default 1/18 */
+    DbRgb add_fill;
+    DbRgb add_border;
+    DbRgb del_fill;
+    DbRgb del_border;
+    DbRgb chg_fill;
+    DbRgb chg_border;
+    uint8_t has_add_border;
+    uint8_t has_del_border;
+    uint8_t has_chg_border;
+    uint8_t display_p3;
+    uint32_t _pad;
+} DbRenderSpec;
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    uint32_t width_px;
+    uint32_t height_px;
+} DbBytesResult;
+
+DbRgb db_srgb_to_display_p3(DbRgb rgb);
+
+DbBytesResult *db_render_ribbons_rgba(
+    const DbRibbon *ribbons,
+    size_t ribbons_len,
+    const DbRenderSpec *spec
+);
+
+DbBytesResult *db_render_ribbons_kitty(
+    const DbRibbon *ribbons,
+    size_t ribbons_len,
+    const DbRenderSpec *spec,
+    uint32_t image_id,
+    bool compress,
+    bool tmux_wrap
+);
+
+DbBytesResult *db_zlib_compress(const uint8_t *ptr, size_t len);
+
+void db_bytes_result_free(DbBytesResult *result);
+
 #ifdef __cplusplus
 }
 #endif
