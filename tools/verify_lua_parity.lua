@@ -15,6 +15,7 @@ package.path = NVIM_REPO .. "/lua/?.lua;" .. NVIM_REPO .. "/lua/?/init.lua;"
   .. RUST_REPO .. "/bindings/lua/?.lua;" .. package.path
 
 local lua_diff = require("diffbandit.diff")
+local lua_smart_align = require("diffbandit.diff.smart_align")
 local lua_simple = require("diffbandit.merge.simple_resolve")
 local lua_text = require("diffbandit.util.text")
 local lua_raster = require("diffbandit.kitty.raster")
@@ -69,9 +70,17 @@ local function check_pair(label, left_text, right_text, opts)
     print("FAIL " .. diff_err)
   end
 
-  -- Also verify compute_hunks_from_lines
+  -- Also verify compute_hunks_from_lines and fast line-only compare_lines
   local ll, lf = lua_text.decode(left_text)
   local rl, rf = lua_text.decode(right_text)
+  local cl_lua = lua_smart_align.compare_lines(ll, rl, opts)
+  local cl_rust = rust_ffi.compare_lines(ll, rl, opts)
+  checks = checks + 1
+  local ok_cl, err_cl = deep_eq(cl_lua, cl_rust, label .. " [compare_lines]")
+  if not ok_cl then
+    failures = failures + 1
+    print("FAIL " .. err_cl)
+  end
   local eol = { left = lf.eol, right = rf.eol }
   local hl_lua = lua_diff.compute_hunks_from_lines(ll, rl, opts, eol)
   local hl_rust = rust_ffi.compute_hunks_from_lines(ll, rl, opts, eol)

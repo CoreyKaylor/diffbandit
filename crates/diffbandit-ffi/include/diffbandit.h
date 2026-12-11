@@ -25,6 +25,18 @@ typedef struct {
 } DbSlice;
 
 typedef struct {
+    uint32_t start1;
+    uint32_t end1;
+    uint32_t start2;
+    uint32_t end2;
+} DbRange;
+
+typedef struct {
+    const DbRange *ranges;
+    size_t len;
+} DbRangesResult;
+
+typedef struct {
     uint32_t kind;
     uint32_t left_start;
     uint32_t left_count;
@@ -102,6 +114,17 @@ typedef struct {
 } DbResolveResult;
 
 uint32_t db_abi_version(void);
+
+/* Fast line-only IntelliJ smart-align diff (0-based half-open ranges, no word diff). */
+DbRangesResult *db_compare_lines(
+    const DbSlice *left_lines,
+    size_t left_count,
+    const DbSlice *right_lines,
+    size_t right_count,
+    bool ignore_whitespace
+);
+
+void db_ranges_result_free(DbRangesResult *result);
 
 DbDiffResult *db_compute_hunks(
     const uint8_t *left_ptr,

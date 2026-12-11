@@ -11,6 +11,18 @@ typedef struct {
 } DbSlice;
 
 typedef struct {
+    uint32_t start1;
+    uint32_t end1;
+    uint32_t start2;
+    uint32_t end2;
+} DbRange;
+
+typedef struct {
+    const DbRange *ranges;
+    size_t len;
+} DbRangesResult;
+
+typedef struct {
     uint32_t kind;
     uint32_t left_start;
     uint32_t left_count;
@@ -88,6 +100,16 @@ typedef struct {
 } DbResolveResult;
 
 uint32_t db_abi_version(void);
+
+DbRangesResult *db_compare_lines(
+    const DbSlice *left_lines,
+    size_t left_count,
+    const DbSlice *right_lines,
+    size_t right_count,
+    bool ignore_whitespace
+);
+
+void db_ranges_result_free(DbRangesResult *result);
 
 DbDiffResult *db_compute_hunks(
     const uint8_t *left_ptr,
@@ -289,6 +311,41 @@ function M.load(lib_path)
   assert(abi == 1, "unsupported diffbandit_ffi ABI version: " .. tostring(abi))
 
   local api = { abi_version = abi }
+
+  function api.compare_lines(left_lines, right_lines, opts)
+    left_lines = left_lines or {}
+    right_lines = right_lines or {}
+    local n1, n2 = #left_lines, #right_lines
+    local s1 = n1 > 0 and ffi.new("DbSlice[?]", n1) or nil
+    local s2 = n2 > 0 and ffi.new("DbSlice[?]", n2) or nil
+    for i = 1, n1 do
+      local str = left_lines[i]
+      s1[i - 1].ptr = str
+      s1[i - 1].len = #str
+    end
+    for i = 1, n2 do
+      local str = right_lines[i]
+      s2[i - 1].ptr = str
+      s2[i - 1].len = #str
+    end
+    local iw = (opts and opts.ignore_whitespace) == true
+    local res = lib.db_compare_lines(s1, n1, s2, n2, iw)
+    if res == nil then
+      return nil, "diffbandit_ffi returned null"
+    end
+    local out = {}
+    for i = 0, tonumber(res.len) - 1 do
+      local r = res.ranges[i]
+      out[i + 1] = {
+        start1 = tonumber(r.start1),
+        end1 = tonumber(r.end1),
+        start2 = tonumber(r.start2),
+        end2 = tonumber(r.end2),
+      }
+    end
+    lib.db_ranges_result_free(res)
+    return out, nil
+  end
 
   function api.compute_hunks(left_text, right_text, opts)
     left_text = left_text or ""

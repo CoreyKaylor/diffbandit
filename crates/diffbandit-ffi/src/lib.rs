@@ -8,6 +8,7 @@ use std::ptr;
 use std::slice;
 
 use diffbandit_diff::merge::{resolve_text, SimpleResolveOptions};
+use diffbandit_diff::smart_align;
 use diffbandit_diff::{
     changed_spans, compute_hunks, compute_hunks_from_lines, DiffOptions, EolFlags, Hunk, HunkKind,
 };
@@ -37,6 +38,27 @@ fn kind_code(kind: HunkKind) -> u32 {
 pub struct DbSlice {
     pub ptr: *const u8,
     pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbRange {
+    pub start1: u32,
+    pub end1: u32,
+    pub start2: u32,
+    pub end2: u32,
+}
+
+#[repr(C)]
+pub struct DbRangesResult {
+    pub ranges: *const DbRange,
+    pub len: usize,
+}
+
+#[repr(C)]
+struct OwnedRangesResult {
+    public: DbRangesResult,
+    _ranges: Vec<DbRange>,
 }
 
 #[repr(C)]
@@ -269,6 +291,83 @@ fn pack_hunks(hunks: Vec<Hunk>) -> *mut DbDiffResult {
 #[no_mangle]
 pub extern "C" fn db_abi_version() -> u32 {
     DB_ABI_VERSION
+}
+
+/// Fast line-only IntelliJ smart-align diff over pre-split UTF-8 line slices.
+///
+/// Returns 0-based half-open change ranges without computing word sub-blocks or
+/// intra-line emphasis spans (ideal for real-time gutter/sign plugins).
+///
+/// # Safety
+/// `left_lines` and `right_lines` (and every contained [`DbSlice`]) must be
+/// valid for reads of their respective lengths. Free with
+/// [`db_ranges_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_compare_lines(
+    left_lines: *const DbSlice,
+    left_count: usize,
+    right_lines: *const DbSlice,
+    right_count: usize,
+    ignore_whitespace: bool,
+) -> *mut DbRangesResult {
+    catch_unwind(|| {
+        let mut left = Vec::with_capacity(left_count);
+        if left_count > 0 {
+            if left_lines.is_null() {
+                return ptr::null_mut();
+            }
+            for s in slice::from_raw_parts(left_lines, left_count) {
+                let Some(line) = bytes_to_str(s.ptr, s.len) else {
+                    return ptr::null_mut();
+                };
+                left.push(line);
+            }
+        }
+        let mut right = Vec::with_capacity(right_count);
+        if right_count > 0 {
+            if right_lines.is_null() {
+                return ptr::null_mut();
+            }
+            for s in slice::from_raw_parts(right_lines, right_count) {
+                let Some(line) = bytes_to_str(s.ptr, s.len) else {
+                    return ptr::null_mut();
+                };
+                right.push(line);
+            }
+        }
+        let ranges: Vec<DbRange> = smart_align::compare_lines(&left, &right, ignore_whitespace)
+            .into_iter()
+            .map(|r| DbRange {
+                start1: r.start1 as u32,
+                end1: r.end1 as u32,
+                start2: r.start2 as u32,
+                end2: r.end2 as u32,
+            })
+            .collect();
+        let owned = Box::new(OwnedRangesResult {
+            public: DbRangesResult {
+                ranges: ranges.as_ptr(),
+                len: ranges.len(),
+            },
+            _ranges: ranges,
+        });
+        Box::into_raw(owned) as *mut DbRangesResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbRangesResult`] returned by [`db_compare_lines`].
+///
+/// # Safety
+/// `result` must be null or a pointer previously returned by [`db_compare_lines`]
+/// that has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn db_ranges_result_free(result: *mut DbRangesResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedRangesResult));
+        });
+    }
 }
 
 /// Compute hunks between raw UTF-8 left and right texts.
