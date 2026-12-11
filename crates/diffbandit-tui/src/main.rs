@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod merge_view;
 mod panel_tree;
 mod screen;
 mod scroll;

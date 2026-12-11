@@ -6,8 +6,18 @@ use diffbandit_gfx::{CellSize, ColorspacePreference};
 use diffbandit_vcs::DiffScope;
 
 #[derive(Debug, Clone)]
+pub struct MergeFilesArg {
+    pub base: PathBuf,
+    pub local: PathBuf,
+    pub remote: PathBuf,
+    pub output: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub struct CliArgs {
     pub scope: DiffScope,
+    pub merge_files: Option<MergeFilesArg>,
+    pub merge_repo_path: Option<String>,
     pub open_log: bool,
     pub force_cells: bool,
     pub colorspace: ColorspacePreference,
@@ -20,6 +30,8 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             scope: DiffScope::WorkingTree,
+            merge_files: None,
+            merge_repo_path: None,
             open_log: false,
             force_cells: false,
             colorspace: ColorspacePreference::Auto,
@@ -42,6 +54,8 @@ USAGE:
   diffbandit log                       Open commit log browser
   diffbandit <A>..<B> | <A>...<B>      Compare two revisions
   diffbandit diff <LEFT> <RIGHT>       Compare two files directly (no repo needed)
+  diffbandit merge <FILE>              Open 3-way merge for a conflicted repo file
+  diffbandit merge <B> <L> <R> [OUT]   3-way merge files (git mergetool / jj merge-editor)
 
 OPTIONS:
   --cells            Disable Kitty graphics and use Unicode cell connectors
@@ -162,6 +176,34 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 left: PathBuf::from(left),
                 right: PathBuf::from(right),
             };
+        }
+        Some("merge") => {
+            if positional.len() >= 4 {
+                let base = PathBuf::from(&positional[1]);
+                let local = PathBuf::from(&positional[2]);
+                let remote = PathBuf::from(&positional[3]);
+                let output = positional
+                    .get(4)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| local.clone());
+                cli.merge_files = Some(MergeFilesArg {
+                    base,
+                    local,
+                    remote,
+                    output,
+                });
+                cli.scope = DiffScope::Files {
+                    left: PathBuf::from(&positional[2]),
+                    right: PathBuf::from(&positional[3]),
+                };
+            } else if let Some(path) = positional.get(1) {
+                cli.merge_repo_path = Some(path.clone());
+                cli.scope = DiffScope::WorkingTree;
+            } else {
+                return Err(
+                    "merge requires <FILE> or <BASE> <LOCAL> <REMOTE> [OUTPUT]".to_string(),
+                );
+            }
         }
         Some(first) => {
             if let Some((a, b)) = first.split_once("...") {

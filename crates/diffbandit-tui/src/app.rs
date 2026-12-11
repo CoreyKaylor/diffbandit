@@ -17,11 +17,12 @@ use diffbandit_gfx::{
     TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
 };
 use diffbandit_vcs::{
-    CommitInfo, DiffScope, FileEntry, FileStatus, LoadedDiff, Repo, RepoSummary, StageState,
-    UndoStack, VcsKind,
+    read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileEntry, FileStatus, LoadedDiff, Repo,
+    RepoSummary, StageState, UndoStack, VcsKind,
 };
 
 use crate::cli::CliArgs;
+use crate::merge_view::{MergePane, MergeView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
@@ -172,6 +173,8 @@ pub struct App {
     pub show_help: bool,
     pub commit_modal: CommitModal,
     pub file_actions_modal: FileActionsModal,
+    pub merge_view: Option<MergeView>,
+    pending_kitty_deletes: String,
 
     pub use_kitty: bool,
     pub in_tmux: bool,
@@ -209,7 +212,7 @@ impl App {
             }
         };
 
-        let sidebar_open = !matches!(cli.scope, DiffScope::Files { .. });
+        let sidebar_open = cli.merge_files.is_none() && !matches!(cli.scope, DiffScope::Files { .. });
         let initial_focus = if sidebar_open {
             Focus::Sidebar
         } else {
@@ -258,6 +261,8 @@ impl App {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            merge_view: None,
+            pending_kitty_deletes: String::new(),
             use_kitty: !cli.force_cells,
             in_tmux,
             colorspace,
@@ -275,7 +280,41 @@ impl App {
             screen: Screen::new(80, 24),
         };
 
+        if let Some(mf) = cli.merge_files {
+            let (base, bb) = read_file_lossy(&mf.base);
+            let (local, lb) = read_file_lossy(&mf.local);
+            let (remote, rb) = read_file_lossy(&mf.remote);
+            let (worktree, _) = read_file_lossy(&mf.output);
+            let blobs = ConflictBlobs {
+                path: mf.output.display().to_string(),
+                base,
+                local,
+                remote,
+                worktree,
+                local_label: format!("LOCAL ({})", mf.local.display()),
+                remote_label: format!("REMOTE ({})", mf.remote.display()),
+                is_binary: bb || lb || rb,
+            };
+            let mv = MergeView::from_conflict(blobs, Some(mf.output));
+            app.status_msg = format!(
+                "3-way merge: {} conflicts (>> local, << remote, gb both, gm simple, w save)",
+                mv.doc.unresolved_count()
+            );
+            app.merge_view = Some(mv);
+            app.focus = Focus::Diff;
+            app.sidebar_open = false;
+            return Ok(app);
+        }
+
         app.refresh_all();
+        if let Some(target_path) = cli.merge_repo_path {
+            if let Some(idx) = app.entries.iter().position(|e| e.path == target_path) {
+                app.selected_file = idx;
+                app.rebuild_panel_rows(true);
+                app.load_selected_file(false);
+                app.focus = Focus::Diff;
+            }
+        }
         if cli.open_log && !app.commits.is_empty() {
             app.focus = Focus::Sidebar;
             app.select_commit(0);
@@ -287,25 +326,34 @@ impl App {
         self.gfx_cache.ribbon_key.clear();
         self.gfx_cache.left_mm_key.clear();
         self.gfx_cache.right_mm_key.clear();
+        if let Some(ref mut mv) = self.merge_view {
+            mv.invalidate_gfx();
+        }
     }
 
     /// Kitty escape sequences to delete all active virtual images cleanly.
     pub fn kitty_cleanup_seq(&mut self) -> String {
-        if !self.gfx_cache.transmitted_any {
-            return String::new();
+        let mut out = String::new();
+        if self.gfx_cache.transmitted_any {
+            self.gfx_cache.transmitted_any = false;
+            self.gfx_cache.ribbon_key.clear();
+            self.gfx_cache.left_mm_key.clear();
+            self.gfx_cache.right_mm_key.clear();
+            let cmds = vec![
+                kitty::delete(ID_RIBBONS),
+                kitty::delete(ID_MM_LEFT),
+                kitty::delete(ID_MM_RIGHT),
+            ];
+            if self.in_tmux {
+                out.push_str(&kitty::wrap_tmux_all(&cmds));
+            } else {
+                out.push_str(&cmds.concat());
+            }
         }
-        self.gfx_cache.transmitted_any = false;
-        self.invalidate_gfx();
-        let cmds = vec![
-            kitty::delete(ID_RIBBONS),
-            kitty::delete(ID_MM_LEFT),
-            kitty::delete(ID_MM_RIGHT),
-        ];
-        if self.in_tmux {
-            kitty::wrap_tmux_all(&cmds)
-        } else {
-            cmds.concat()
+        if let Some(ref mut mv) = self.merge_view {
+            out.push_str(&mv.kitty_cleanup_seq(self.in_tmux));
         }
+        out
     }
 
     pub fn refresh_all(&mut self) {
@@ -420,8 +468,36 @@ impl App {
         self.status_msg = format!("Files panel: {} view", self.panel_view.label());
     }
 
+    fn clear_2way_kitty(&mut self) {
+        if self.gfx_cache.transmitted_any {
+            self.gfx_cache.transmitted_any = false;
+            self.gfx_cache.ribbon_key.clear();
+            self.gfx_cache.left_mm_key.clear();
+            self.gfx_cache.right_mm_key.clear();
+            let cmds = vec![
+                kitty::delete(ID_RIBBONS),
+                kitty::delete(ID_MM_LEFT),
+                kitty::delete(ID_MM_RIGHT),
+            ];
+            if self.in_tmux {
+                self.pending_kitty_deletes
+                    .push_str(&kitty::wrap_tmux_all(&cmds));
+            } else {
+                self.pending_kitty_deletes.push_str(&cmds.concat());
+            }
+        }
+    }
+
+    fn clear_merge_view(&mut self) {
+        if let Some(mut mv) = self.merge_view.take() {
+            self.pending_kitty_deletes
+                .push_str(&mv.kitty_cleanup_seq(self.in_tmux));
+        }
+    }
+
     pub fn load_selected_file(&mut self, preserve_scroll: bool) {
         let Some(entry) = self.entries.get(self.selected_file).cloned() else {
+            self.clear_merge_view();
             self.loaded = None;
             self.left_lines.clear();
             self.right_lines.clear();
@@ -433,6 +509,48 @@ impl App {
             self.invalidate_gfx();
             return;
         };
+
+        if entry.status == FileStatus::Conflicted
+            && self.scope == DiffScope::WorkingTree
+            && self.repo.is_some()
+        {
+            if preserve_scroll
+                && self
+                    .merge_view
+                    .as_ref()
+                    .is_some_and(|mv| mv.path == entry.path)
+            {
+                return;
+            }
+            self.clear_2way_kitty();
+            self.clear_merge_view();
+            let loaded_conflict = self
+                .repo
+                .as_ref()
+                .map(|r| (r.load_conflict(&entry), r.root.join(&entry.path)));
+            if let Some((Ok(blobs), out_path)) = loaded_conflict {
+                let mv = MergeView::from_conflict(blobs, Some(out_path));
+                self.status_msg = format!(
+                    "3-way merge {}: {} unresolved (>> local, << remote, gb both, gm simple, w save)",
+                    entry.path,
+                    mv.doc.unresolved_count()
+                );
+                self.merge_view = Some(mv);
+                self.loaded = None;
+                self.left_lines.clear();
+                self.right_lines.clear();
+                self.left_tokens.clear();
+                self.right_tokens.clear();
+                self.hunks.clear();
+                self.hunk_stage_states.clear();
+                self.current_hunk = 0;
+                return;
+            } else if let Some((Err(err), _)) = loaded_conflict {
+                self.status_msg = format!("conflict load error: {err}");
+            }
+        }
+
+        self.clear_merge_view();
 
         let cache_key = format!("{}::{}", self.scope.label(), entry.path);
         let cached = if let Some(hit) = self.diff_cache.get(&cache_key).cloned() {
@@ -1182,7 +1300,86 @@ impl App {
         }
     }
 
+    fn save_merge_result(&mut self) {
+        let (unresolved, already_confirmed, text, resolved, rel_path, out_path) = {
+            let Some(ref mv) = self.merge_view else {
+                return;
+            };
+            (
+                mv.doc.unresolved_count(),
+                mv.confirm_save_unresolved,
+                mv.doc.result_text(),
+                mv.doc.is_resolved(),
+                mv.path.clone(),
+                mv.output_path.clone(),
+            )
+        };
+
+        if unresolved > 0 && !already_confirmed {
+            if let Some(ref mut mv) = self.merge_view {
+                mv.confirm_save_unresolved = true;
+            }
+            self.status_msg = format!(
+                "{unresolved} unresolved conflict(s) remain — press w again to save anyway"
+            );
+            return;
+        }
+
+        let is_repo_conflict = self.repo.is_some()
+            && self
+                .entries
+                .get(self.selected_file)
+                .is_some_and(|e| e.path == rel_path && e.status == FileStatus::Conflicted);
+
+        if is_repo_conflict {
+            if let Some(ref repo) = self.repo {
+                match repo.save_resolved_conflict(&rel_path, &text, resolved) {
+                    Ok(msg) => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            mv.dirty = false;
+                            mv.confirm_save_unresolved = false;
+                        }
+                        self.status_msg = msg;
+                        if resolved {
+                            self.clear_merge_view();
+                            self.refresh_all();
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("save error: {e}");
+                    }
+                }
+            }
+        } else if let Some(out) = out_path {
+            match std::fs::write(&out, &text) {
+                Ok(()) => {
+                    if let Some(ref mut mv) = self.merge_view {
+                        mv.dirty = false;
+                        mv.confirm_save_unresolved = false;
+                    }
+                    self.status_msg = format!("Saved merge result to {}", out.display());
+                }
+                Err(e) => {
+                    self.status_msg = format!("save error: {e}");
+                }
+            }
+        } else {
+            self.status_msg = "No output path configured for merge result".to_string();
+        }
+    }
+
     fn trigger_editor(&mut self, nvim_diff: bool) {
+        if let Some(ref mv) = self.merge_view {
+            if !nvim_diff {
+                if let Some(path) = mv.output_path.clone() {
+                    self.pending_external = Some(ExternalAction::OpenEditor {
+                        path,
+                        line: mv.result_cursor.max(1),
+                    });
+                    return;
+                }
+            }
+        }
         let line = if self.focus == Focus::Diff {
             self.right_cursor.max(1)
         } else {
@@ -1315,11 +1512,19 @@ impl App {
                 seq.push(ch);
                 match seq.as_str() {
                     "]c" => {
-                        self.next_hunk();
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.next_conflict();
+                        } else {
+                            self.next_hunk();
+                        }
                         return;
                     }
                     "[c" => {
-                        self.prev_hunk();
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.prev_conflict();
+                        } else {
+                            self.prev_hunk();
+                        }
                         return;
                     }
                     "]f" => {
@@ -1331,11 +1536,19 @@ impl App {
                         return;
                     }
                     "]d" => {
-                        self.align_bottom();
+                        if let Some(ref mut mv) = self.merge_view {
+                            mv.align_bottom();
+                        } else {
+                            self.align_bottom();
+                        }
                         return;
                     }
                     "[d" => {
-                        self.align_top();
+                        if let Some(ref mut mv) = self.merge_view {
+                            mv.align_top();
+                        } else {
+                            self.align_top();
+                        }
                         return;
                     }
                     "]s" => {
@@ -1354,6 +1567,8 @@ impl App {
                                 }
                                 SidebarTab::Log => self.select_commit(0),
                             }
+                        } else if let Some(ref mut mv) = self.merge_view {
+                            mv.align_top();
                         } else {
                             self.align_top();
                         }
@@ -1371,6 +1586,44 @@ impl App {
                     }
                     "g?" => {
                         self.show_help = true;
+                        return;
+                    }
+                    "gl" => {
+                        let from_sidebar = self.focus == Focus::Sidebar;
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_local(from_sidebar);
+                        }
+                        return;
+                    }
+                    "gr" => {
+                        let from_sidebar = self.focus == Focus::Sidebar;
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_remote(from_sidebar);
+                        }
+                        return;
+                    }
+                    "gb" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_both(true);
+                        }
+                        return;
+                    }
+                    "gB" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_both(false);
+                        }
+                        return;
+                    }
+                    "gx" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.reset_active();
+                        }
+                        return;
+                    }
+                    "gm" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.resolve_all_simple();
+                        }
                         return;
                     }
                     "gz" => {
@@ -1396,7 +1649,19 @@ impl App {
                         return;
                     }
                     ">>" => {
-                        self.apply_left_hunk();
+                        let from_sidebar = self.focus == Focus::Sidebar;
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_local(from_sidebar);
+                        } else {
+                            self.apply_left_hunk();
+                        }
+                        return;
+                    }
+                    "<<" => {
+                        let from_sidebar = self.focus == Focus::Sidebar;
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.accept_remote(from_sidebar);
+                        }
                         return;
                     }
                     "cc" => {
@@ -1406,7 +1671,18 @@ impl App {
                         return;
                     }
                     "\x17h" => {
-                        if self.focus == Focus::Diff && self.active_side == DiffSide::Right {
+                        if let Some(ref mut mv) = self.merge_view {
+                            if self.focus == Focus::Diff {
+                                match mv.active_pane {
+                                    MergePane::Remote => mv.active_pane = MergePane::Result,
+                                    MergePane::Result => mv.active_pane = MergePane::Local,
+                                    MergePane::Local if self.sidebar_open => {
+                                        self.focus = Focus::Sidebar;
+                                    }
+                                    MergePane::Local => {}
+                                }
+                            }
+                        } else if self.focus == Focus::Diff && self.active_side == DiffSide::Right {
                             self.active_side = DiffSide::Left;
                         } else if self.sidebar_open {
                             self.focus = Focus::Sidebar;
@@ -1414,7 +1690,17 @@ impl App {
                         return;
                     }
                     "\x17l" => {
-                        if self.focus == Focus::Sidebar {
+                        if let Some(ref mut mv) = self.merge_view {
+                            if self.focus == Focus::Sidebar {
+                                self.focus = Focus::Diff;
+                                mv.active_pane = MergePane::Local;
+                            } else {
+                                mv.active_pane = match mv.active_pane {
+                                    MergePane::Local => MergePane::Result,
+                                    MergePane::Result | MergePane::Remote => MergePane::Remote,
+                                };
+                            }
+                        } else if self.focus == Focus::Sidebar {
                             self.focus = Focus::Diff;
                             self.active_side = DiffSide::Left;
                         } else {
@@ -1423,7 +1709,18 @@ impl App {
                         return;
                     }
                     "\x17w" => {
-                        if self.focus == Focus::Sidebar {
+                        if let Some(ref mut mv) = self.merge_view {
+                            if self.focus == Focus::Sidebar {
+                                self.focus = Focus::Diff;
+                                mv.active_pane = MergePane::Local;
+                            } else {
+                                mv.active_pane = match mv.active_pane {
+                                    MergePane::Local => MergePane::Result,
+                                    MergePane::Result => MergePane::Remote,
+                                    MergePane::Remote => MergePane::Local,
+                                };
+                            }
+                        } else if self.focus == Focus::Sidebar {
                             self.focus = Focus::Diff;
                         } else {
                             self.active_side = match self.active_side {
@@ -1448,8 +1745,23 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char(p @ (']' | '[' | 'g' | '>' | 'c' | 'z')) => {
+            KeyCode::Char(p @ (']' | '[' | 'g' | '>' | '<' | 'c' | 'z')) => {
                 self.pending_keys.push(p);
+            }
+            KeyCode::Char('w') if self.merge_view.is_some() => {
+                self.save_merge_result();
+            }
+            KeyCode::Char('s')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && self.merge_view.is_some() =>
+            {
+                self.save_merge_result();
+            }
+            KeyCode::Char('r')
+                if key.modifiers.contains(KeyModifiers::CONTROL) && self.merge_view.is_some() =>
+            {
+                if let Some(ref mut mv) = self.merge_view {
+                    self.status_msg = mv.redo();
+                }
             }
             KeyCode::Char('t') if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files => {
                 self.toggle_panel_view();
@@ -1517,6 +1829,16 @@ impl App {
             }
             KeyCode::Char(' ') => self.toggle_stage(),
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(ref mut mv) = self.merge_view {
+                    if let Some(msg) = mv.undo() {
+                        self.status_msg = msg;
+                        return;
+                    }
+                    if self.focus == Focus::Diff || self.undo_stack.is_empty() {
+                        self.status_msg = "Nothing to undo in merge".to_string();
+                        return;
+                    }
+                }
                 self.perform_undo();
             }
             KeyCode::Char('a') if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files => {
@@ -1528,41 +1850,83 @@ impl App {
             // - In diff:  j/k move cursor line down/up (scrolling with scrolloff); Ctrl-d/u half-page!
             KeyCode::Char('j') | KeyCode::Down => match self.focus {
                 Focus::Sidebar => self.sidebar_move(1),
-                Focus::Diff => self.move_diff_cursor(1),
+                Focus::Diff => {
+                    if let Some(ref mut mv) = self.merge_view {
+                        mv.move_cursor(1);
+                    } else {
+                        self.move_diff_cursor(1);
+                    }
+                }
             },
             KeyCode::Char('k') | KeyCode::Up => match self.focus {
                 Focus::Sidebar => self.sidebar_move(-1),
-                Focus::Diff => self.move_diff_cursor(-1),
+                Focus::Diff => {
+                    if let Some(ref mut mv) = self.merge_view {
+                        mv.move_cursor(-1);
+                    } else {
+                        self.move_diff_cursor(-1);
+                    }
+                }
             },
             KeyCode::Char('J') => {
-                let half = (self.viewport_rows() / 2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(half, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let half = (mv.viewport_rows() / 2).max(1) as isize;
+                    mv.scroll(half);
+                } else {
+                    let half = (self.viewport_rows() / 2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(half, is_left);
+                }
             }
             KeyCode::Char('K') => {
-                let half = (self.viewport_rows() / 2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(-half, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let half = (mv.viewport_rows() / 2).max(1) as isize;
+                    mv.scroll(-half);
+                } else {
+                    let half = (self.viewport_rows() / 2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(-half, is_left);
+                }
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = (self.viewport_rows() / 2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(half, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let half = (mv.viewport_rows() / 2).max(1) as isize;
+                    mv.scroll(half);
+                } else {
+                    let half = (self.viewport_rows() / 2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(half, is_left);
+                }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half = (self.viewport_rows() / 2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(-half, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let half = (mv.viewport_rows() / 2).max(1) as isize;
+                    mv.scroll(-half);
+                } else {
+                    let half = (self.viewport_rows() / 2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(-half, is_left);
+                }
             }
             KeyCode::PageDown => {
-                let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(page, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let page = mv.viewport_rows().saturating_sub(2).max(1) as isize;
+                    mv.scroll(page);
+                } else {
+                    let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(page, is_left);
+                }
             }
             KeyCode::PageUp => {
-                let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
-                let is_left = self.active_side == DiffSide::Left;
-                self.scroll_side(-page, is_left);
+                if let Some(ref mut mv) = self.merge_view {
+                    let page = mv.viewport_rows().saturating_sub(2).max(1) as isize;
+                    mv.scroll(-page);
+                } else {
+                    let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
+                    let is_left = self.active_side == DiffSide::Left;
+                    self.scroll_side(-page, is_left);
+                }
             }
             KeyCode::Char('h') | KeyCode::Left => {
                 if self.focus == Focus::Sidebar
@@ -1581,6 +1945,8 @@ impl App {
                             }
                         }
                     }
+                } else if let Some(ref mut mv) = self.merge_view {
+                    mv.hscroll = mv.hscroll.saturating_sub(4);
                 } else {
                     self.hscroll = self.hscroll.saturating_sub(4);
                 }
@@ -1599,6 +1965,8 @@ impl App {
                         }
                         _ => {}
                     }
+                } else if let Some(ref mut mv) = self.merge_view {
+                    mv.hscroll += 4;
                 } else {
                     self.hscroll += 4;
                 }
@@ -1617,6 +1985,8 @@ impl App {
                             }
                         }
                     }
+                } else if let Some(ref mut mv) = self.merge_view {
+                    mv.align_bottom();
                 } else {
                     self.align_bottom();
                 }
@@ -1686,6 +2056,8 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if self.sidebar_open && self.layout.sidebar.contains(col, row) {
                     self.sidebar_move(1);
+                } else if let Some(ref mut mv) = self.merge_view {
+                    mv.scroll(3);
                 } else if self.layout.left_code.contains(col, row)
                     || self.layout.left_nums.contains(col, row)
                     || self.layout.left_minimap.contains(col, row)
@@ -1698,6 +2070,8 @@ impl App {
             MouseEventKind::ScrollUp => {
                 if self.sidebar_open && self.layout.sidebar.contains(col, row) {
                     self.sidebar_move(-1);
+                } else if let Some(ref mut mv) = self.merge_view {
+                    mv.scroll(-3);
                 } else if self.layout.left_code.contains(col, row)
                     || self.layout.left_nums.contains(col, row)
                     || self.layout.left_minimap.contains(col, row)
@@ -1708,6 +2082,33 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
+                if self.merge_view.is_some() {
+                    if ev.kind == MouseEventKind::Down(MouseButton::Left)
+                        && self.sidebar_open
+                        && self.layout.sidebar_body.contains(col, row)
+                    {
+                        self.focus = Focus::Sidebar;
+                        let offset = (row - self.layout.sidebar_body.y) as usize;
+                        if self.sidebar_tab == SidebarTab::Files {
+                            let row_idx = self.sidebar_scroll + offset;
+                            match self.panel_rows.get(row_idx) {
+                                Some(PanelRow::Dir { .. }) => {
+                                    self.toggle_dir_at_row(row_idx);
+                                }
+                                Some(PanelRow::File { .. }) => {
+                                    self.select_panel_row(row_idx);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                        self.focus = Focus::Diff;
+                        if let Some(ref mut mv) = self.merge_view {
+                            mv.click_at(col, row);
+                        }
+                    }
+                    return;
+                }
                 // Click/drag left pixel minimap
                 if self.layout.left_minimap.contains(col, row) {
                     let rel_row = (row - self.layout.left_minimap.y) as u32;
@@ -1871,8 +2272,8 @@ impl App {
         self.compute_layout(width, height);
         self.screen.resize_and_clear(width, height, self.theme.bg);
 
-        let mut kitty_prefix = String::new();
-        if !self.use_kitty && self.gfx_cache.transmitted_any {
+        let mut kitty_prefix = std::mem::take(&mut self.pending_kitty_deletes);
+        if !self.use_kitty {
             kitty_prefix.push_str(&self.kitty_cleanup_seq());
         }
 
@@ -1880,7 +2281,31 @@ impl App {
         if self.layout.sidebar.w > 0 {
             self.render_sidebar();
         }
-        self.render_diff_area(&mut kitty_prefix);
+        let modal_open = self.show_help || self.commit_modal.open || self.file_actions_modal.open;
+        if let Some(ref mut mv) = self.merge_view {
+            let merge_area = Rect::new(
+                self.layout.diff_header.x,
+                self.layout.diff_header.y,
+                self.layout.diff_header.w,
+                self.layout
+                    .bottom_bar
+                    .y
+                    .saturating_sub(self.layout.diff_header.y),
+            );
+            mv.render(
+                &mut self.screen,
+                &mut kitty_prefix,
+                merge_area,
+                &self.theme,
+                self.cell,
+                self.colorspace,
+                self.use_kitty,
+                self.in_tmux,
+                modal_open,
+            );
+        } else {
+            self.render_diff_area(&mut kitty_prefix);
+        }
         self.render_bottom_bar();
 
         if self.commit_modal.open {
@@ -1916,13 +2341,28 @@ impl App {
             }
             None => " standalone ".to_string(),
         };
-        let scope_lbl = format!(" {} ", self.scope.label());
+        let scope_lbl = if self.merge_view.is_some() {
+            " 3-WAY MERGE ".to_string()
+        } else {
+            format!(" {} ", self.scope.label())
+        };
         let file_stat = if self.entries.is_empty() {
             " 0 files ".to_string()
         } else {
             format!(" file {}/{} ", self.selected_file + 1, self.entries.len())
         };
-        let hunk_stat = if self.hunks.is_empty() {
+        let hunk_stat = if let Some(ref mv) = self.merge_view {
+            format!(
+                " conflict {}/{} ({} unresolved) ",
+                if mv.doc.slots.is_empty() {
+                    0
+                } else {
+                    mv.current_slot + 1
+                },
+                mv.doc.slots.len(),
+                mv.doc.unresolved_count()
+            )
+        } else if self.hunks.is_empty() {
             " 0 hunks ".to_string()
         } else {
             format!(" hunk {}/{} ", self.current_hunk.max(1), self.hunks.len())
@@ -2818,6 +3258,8 @@ impl App {
 
         let left_text = if !self.status_msg.is_empty() {
             format!(" {} ", self.status_msg)
+        } else if self.merge_view.is_some() {
+            " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm auto-simple │ gx reset │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if self.focus == Focus::Sidebar {
             " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ u undo │ cc commit │ J/K scroll │ E nvim │ g? help │ q quit ".to_string()
         } else {
@@ -2979,6 +3421,7 @@ impl App {
             ("Space / >> / u", "Stage/unstage file or hunk │ apply left hunk │ undo"),
             ("a", "Panel: file actions (discard, delete untracked, ignore)"),
             ("cc", "Commit staged changes (Ctrl-A toggles amend + prefill)"),
+            (">>/<< / gb / gm / w", "3-way merge: local/remote/both/simple-auto/save"),
             ("s", "Toggle scroll-lock ON/OFF"),
             ("gf / E", "Open in $EDITOR at line │ hand off to diffbandit.nvim"),
             ("Mouse", "Scroll panes, drag pixel minimaps, click ribbons/files"),
@@ -3402,6 +3845,8 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            merge_view: None,
+            pending_kitty_deletes: String::new(),
             use_kitty: false,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
@@ -3480,6 +3925,428 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
         assert!(!app.commit_modal.amend);
         assert!(app.commit_modal.message.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_three_way_merge_dual_kitty_resolve_undo_and_save() {
+        use crate::merge_view::{ID_MERGE_LEFT, ID_MERGE_RIGHT};
+
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_merge_standalone_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("base.rs");
+        let local = dir.join("local.rs");
+        let remote = dir.join("remote.rs");
+        let output = dir.join("merged.rs");
+
+        // Conflict #1 (line 2): non-overlapping word-level edit (resolvable by `gm`).
+        // Conflict #2 (line 6): true colliding edit (resolved via `gb`).
+        std::fs::write(
+            &base,
+            "fn cfg() {\n    let cfg = (alpha, beta);\n}\nfn sep1() {}\nfn sep2() {}\nlet mode = \"base\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &local,
+            "fn cfg() {\n    let cfg = (ALPHA, beta);\n}\nfn sep1() {}\nfn sep2() {}\nlet mode = \"local\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &remote,
+            "fn cfg() {\n    let cfg = (alpha, BETA);\n}\nfn sep1() {}\nfn sep2() {}\nlet mode = \"remote\";\n",
+        )
+        .unwrap();
+
+        let cli = parse_args([
+            "merge".to_string(),
+            base.display().to_string(),
+            local.display().to_string(),
+            remote.display().to_string(),
+            output.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        assert!(app.merge_view.is_some());
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.slots.len(), 2);
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 2);
+
+        // Render with Kitty enabled -> must transmit BOTH left and right merge bezier images!
+        let frame = app.render(140, 30);
+        assert!(frame.contains(&format!("i={ID_MERGE_LEFT},")));
+        assert!(frame.contains(&format!("i={ID_MERGE_RIGHT},")));
+        assert!(frame.contains(kitty::PLACEHOLDER));
+        // Second identical frame hits dual Kitty cache.
+        let frame2 = app.render(140, 30);
+        assert!(!frame2.contains("\x1b_Ga=T,"));
+
+        // `gm` resolves the simple word-level conflict, leaving 1 unresolved conflict.
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
+        assert!(app
+            .merge_view
+            .as_ref()
+            .unwrap()
+            .doc
+            .result_text()
+            .contains("let cfg = (ALPHA, BETA);"));
+
+        // First `w` while unresolved warns instead of saving.
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(!output.exists());
+        assert!(app.status_msg.contains("unresolved"));
+
+        // Step to the remaining conflict (`]c`), record topline & cursor, then `gb`
+        // resolves it WITHOUT jumping the viewport or resetting cursor!
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        let top_before = app.merge_view.as_ref().unwrap().result_topline;
+        let cur_before = app.merge_view.as_ref().unwrap().result_cursor;
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 0);
+        assert_eq!(app.merge_view.as_ref().unwrap().result_topline, top_before);
+        assert_eq!(app.merge_view.as_ref().unwrap().result_cursor, cur_before);
+
+        // `u` undoes, `Ctrl-r` redoes cleanly.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 0);
+
+        // `w` writes the resolved result to output!
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        let saved = std::fs::read_to_string(&output).unwrap();
+        assert!(saved.contains("let cfg = (ALPHA, BETA);"));
+        assert!(saved.contains("let mode = \"local\";\nlet mode = \"remote\";"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_conflict_opens_merge_view_and_saves_and_stages_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_git_merge_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| -> std::process::Output {
+            Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(run_git(&["init", "-q", "-b", "main"]).status.success());
+        assert!(run_git(&["config", "user.email", "test@example.com"])
+            .status
+            .success());
+        assert!(run_git(&["config", "user.name", "Test User"])
+            .status
+            .success());
+        assert!(run_git(&["config", "commit.gpgsign", "false"])
+            .status
+            .success());
+
+        std::fs::write(dir.join("app.rs"), "fn mode() { \"base\" }\n").unwrap();
+        assert!(run_git(&["add", "app.rs"]).status.success());
+        assert!(run_git(&["commit", "-q", "-m", "base"]).status.success());
+
+        assert!(run_git(&["checkout", "-q", "-b", "feature"]).status.success());
+        std::fs::write(dir.join("app.rs"), "fn mode() { \"remote\" }\n").unwrap();
+        assert!(run_git(&["commit", "-q", "-am", "feature"]).status.success());
+
+        assert!(run_git(&["checkout", "-q", "main"]).status.success());
+        std::fs::write(dir.join("app.rs"), "fn mode() { \"local\" }\n").unwrap();
+        assert!(run_git(&["commit", "-q", "-am", "main"]).status.success());
+
+        // Trigger a real merge conflict.
+        let merge_out = run_git(&["merge", "feature"]);
+        assert!(!merge_out.status.success());
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Diff,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            merge_view: None,
+            pending_kitty_deletes: String::new(),
+            use_kitty: true,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 30),
+        };
+        app.refresh_all();
+
+        // Conflicted file automatically opens 3-way MergeView!
+        assert!(app.merge_view.is_some());
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
+        let frame = app.render(140, 30);
+        assert!(frame.contains("3-WAY MERGE"));
+
+        // Accept REMOTE via `<<` even while Sidebar is focused, then undo with `u`,
+        // then accept REMOTE again and save via `w` -> writes file, stages it, exits MergeView!
+        app.focus = Focus::Sidebar;
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+        assert!(app.merge_view.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("app.rs")).unwrap(),
+            "fn mode() { \"remote\" }\n"
+        );
+        // Next render emits Kitty delete commands for the exited merge connectors!
+        let cleanup_frame = app.render(140, 30);
+        assert!(cleanup_frame.contains("\x1b_Ga=d,d=I,"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_cursor_applies_slot_and_non_conflicting_hunks_without_jumping() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_merge_fluid_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("base.rs");
+        let local = dir.join("local.rs");
+        let remote = dir.join("remote.rs");
+        let output = dir.join("out.rs");
+
+        // Line 2: conflict #1
+        // Line 5: non-conflicting LOCAL-only change (RESULT has LOCAL, differs from REMOTE)
+        // Line 8: conflict #2
+        // Line 11: non-conflicting REMOTE-only change (RESULT has REMOTE, differs from LOCAL)
+        std::fs::write(
+            &base,
+            "l1\nconf1_base\nl3\nl4\nbanner_base\nl6\nl7\nconf2_base\nl9\nl10\ngrace_base\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &local,
+            "l1\nconf1_local\nl3\nl4\nbanner_local\nl6\nl7\nconf2_local\nl9\nl10\ngrace_base\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &remote,
+            "l1\nconf1_remote\nl3\nl4\nbanner_base\nl6\nl7\nconf2_remote\nl9\nl10\ngrace_remote\n",
+        )
+        .unwrap();
+
+        let cli = parse_args([
+            "merge".to_string(),
+            base.display().to_string(),
+            local.display().to_string(),
+            remote.display().to_string(),
+            output.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let _ = app.render(140, 30);
+
+        // Move cursor with `j` down to line 8 (conflict #2) without pressing `]c`.
+        while app.merge_view.as_ref().unwrap().result_cursor < 8 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        assert_eq!(app.merge_view.as_ref().unwrap().current_slot, 1);
+        let top_before = app.merge_view.as_ref().unwrap().result_topline;
+
+        // `<<` applies REMOTE specifically to conflict #2 (leaving conflict #1 untouched!)
+        // and keeps cursor + topline steady.
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        {
+            let mv = app.merge_view.as_ref().unwrap();
+            assert_eq!(mv.result_cursor, 8);
+            assert_eq!(mv.result_topline, top_before);
+            assert!(mv.doc.result_text().contains("conf2_remote"));
+            assert!(mv.doc.result_text().contains("conf1_base"));
+        }
+
+        // Move cursor to line 5 (non-conflicting LOCAL change -> differs from REMOTE)
+        // and press `<<` to pull REMOTE's `banner_base` into RESULT!
+        while app.merge_view.as_ref().unwrap().result_cursor > 5 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        assert!(app
+            .merge_view
+            .as_ref()
+            .unwrap()
+            .doc
+            .result_text()
+            .contains("banner_base"));
+
+        // Move cursor to line 11 (non-conflicting REMOTE change -> differs from LOCAL)
+        // and press `>>` to pull LOCAL's `grace_base` into RESULT!
+        while app.merge_view.as_ref().unwrap().result_cursor < 11 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        assert!(app
+            .merge_view
+            .as_ref()
+            .unwrap()
+            .doc
+            .result_text()
+            .contains("grace_base"));
+
+        // Undo reverts `grace_base` back to `grace_remote`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(app
+            .merge_view
+            .as_ref()
+            .unwrap()
+            .doc
+            .result_text()
+            .contains("grace_remote"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_applies_individual_sub_hunk_inside_clustered_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_merge_subhunk_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("base.rs");
+        let local = dir.join("local.rs");
+        let remote = dir.join("remote.rs");
+        let output = dir.join("out.rs");
+
+        // Mirrors server.rs `impl Default`: REMOTE edits all 5 lines, while LOCAL
+        // has TWO distinct ribbons (lines 2-3 changed, and line 6 inserted after line 5).
+        std::fs::write(&base, "host: base\nport: 8080\ntimeout: 30\nmax: 128\nmetrics: false\n}\n")
+            .unwrap();
+        std::fs::write(
+            &local,
+            "host: base\nport: 9090\ntimeout: 45\nmax: 128\nmetrics: false\nworkers: 4\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &remote,
+            "host: 0.0.0.0\nport: 8443\ntimeout: 60\nmax: 512\nmetrics: true\ntls: yes\n}\n",
+        )
+        .unwrap();
+
+        let cli = parse_args([
+            "merge".to_string(),
+            base.display().to_string(),
+            local.display().to_string(),
+            remote.display().to_string(),
+            output.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let _ = app.render(140, 30);
+
+        // Move cursor to line 5 (`metrics: false` — anchor of `workers: 4`) and press `>>`.
+        while app.merge_view.as_ref().unwrap().result_cursor < 5 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+
+        let res = app.merge_view.as_ref().unwrap().doc.result_text();
+        // ONLY `workers: 4` was inserted; `port: 8080` and `timeout: 30` were NOT overwritten!
+        assert!(res.contains("workers: 4"));
+        assert!(res.contains("port: 8080"));
+        assert!(res.contains("timeout: 30"));
+        assert!(!res.contains("port: 9090"));
+
+        // Undo, switch to LOCAL pane (`Ctrl-w h`), jump directly onto LOCAL line 6 (`workers: 4`),
+        // and press `>>` -> ALSO inserts ONLY `workers: 4`!
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(!app
+            .merge_view
+            .as_ref()
+            .unwrap()
+            .doc
+            .result_text()
+            .contains("workers: 4"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(
+            app.merge_view.as_ref().unwrap().active_pane,
+            MergePane::Local
+        );
+        app.merge_view.as_mut().unwrap().local_cursor = 6;
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        let res2 = app.merge_view.as_ref().unwrap().doc.result_text();
+        assert!(res2.contains("workers: 4"));
+        assert!(res2.contains("port: 8080"));
+        assert!(!res2.contains("port: 9090"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

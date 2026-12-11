@@ -889,6 +889,47 @@ impl MergeDocument {
         self.apply_slot_inner(slot_idx, &rep, ConflictChoice::Unresolved)
     }
 
+    /// Apply an arbitrary line-range replacement in `result` coordinates (e.g.
+    /// pulling a non-conflicting change from `LOCAL` or `REMOTE` into `RESULT`)
+    /// with full undo/redo support and automatic conflict-slot coordinate shifting.
+    pub fn apply_result_range(
+        &mut self,
+        start: usize,
+        count: usize,
+        replacement: &[String],
+    ) -> bool {
+        self.push_undo();
+        let new_count = replacement.len();
+        let delta = new_count as isize - count as isize;
+        self.result_lines = text::replace_range(&self.result_lines, start, count, replacement);
+
+        let edit_end = if count > 0 {
+            start + count - 1
+        } else {
+            start
+        };
+        for slot in &mut self.slots {
+            if slot.result_count == 0 {
+                if slot.result_start > edit_end
+                    || (count == 0 && slot.result_start > start)
+                {
+                    slot.result_start = (slot.result_start as isize + delta).max(0) as usize;
+                }
+            } else {
+                let s_end = slot.result_start + slot.result_count - 1;
+                if slot.result_start > edit_end
+                    || (count == 0 && slot.result_start > start)
+                {
+                    slot.result_start = (slot.result_start as isize + delta).max(1) as usize;
+                } else if s_end >= start && slot.result_start <= edit_end {
+                    slot.result_count = (slot.result_count as isize + delta).max(0) as usize;
+                    slot.choice = ConflictChoice::Manual;
+                }
+            }
+        }
+        true
+    }
+
     /// Attempt IntelliJ word-level simple resolution on a single conflict slot.
     pub fn resolve_simple(&mut self, slot_idx: usize, opts: SimpleResolveOptions) -> bool {
         let Some(slot) = self.slots.get(slot_idx) else {
