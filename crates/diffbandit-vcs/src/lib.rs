@@ -246,11 +246,36 @@ pub struct BranchInfo {
     pub name: String,
     pub refname: String,
     pub short_hash: String,
+    pub age: String,
+    pub author: String,
     pub upstream: Option<String>,
     pub track: String,
+    pub ahead_upstream: usize,
+    pub behind_upstream: usize,
     pub subject: String,
     pub is_current: bool,
     pub is_remote: bool,
+}
+
+/// Origin, divergence, mini-DAG fork commits, and changed-file summary for a branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchDetails {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+    pub ahead_upstream: usize,
+    pub behind_upstream: usize,
+    pub base_ref: String,
+    pub merge_base_hash: Option<String>,
+    pub merge_base_short: Option<String>,
+    pub merge_base_subject: String,
+    pub merge_base_age: String,
+    pub ahead_base: usize,
+    pub behind_base: usize,
+    pub is_merged: bool,
+    pub divergence_commits: Vec<CommitInfo>,
+    pub changed_files: Vec<CommitFileStat>,
 }
 
 /// One Git stash entry (`stash@{0}`, etc.).
@@ -776,6 +801,14 @@ impl Repo {
         }
     }
 
+    pub fn branch_details(&self, branch: &BranchInfo) -> Result<BranchDetails, String> {
+        match self.kind {
+            VcsKind::Git => git::branch_details(&self.root, branch),
+            VcsKind::Jj => jj::branch_details(&self.root, branch),
+            VcsKind::Files => Err("branch details require a repository".to_string()),
+        }
+    }
+
     pub fn checkout_branch(&self, name: &str, is_remote: bool) -> Result<String, String> {
         match self.kind {
             VcsKind::Git => git::checkout_branch(&self.root, name, is_remote),
@@ -1198,5 +1231,39 @@ mod tests {
         tr.repo.fetch().unwrap();
 
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn git_branch_details_origin_and_divergence() {
+        let tr = make_temp_git_repo();
+        // Advance feature branch by 2 commits, and main by 1 commit after fork.
+        tr.repo.create_branch("feat/graph").unwrap();
+        std::fs::write(tr.dir.join("graph.rs"), "pub fn a() {}\n").unwrap();
+        git_cmd(&tr.dir, &["add", "graph.rs"]);
+        git_cmd(&tr.dir, &["commit", "-q", "-m", "feat: add graph"]);
+        std::fs::write(tr.dir.join("graph.rs"), "pub fn a() {}\npub fn b() {}\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "feat: add second fn"]);
+
+        tr.repo.checkout_branch("main", false).unwrap();
+        std::fs::write(tr.dir.join("app.txt"), "one\nMAIN_CHANGE\nthree\nfour\nfive\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "main: advance trunk"]);
+
+        let branches = tr.repo.list_branches().unwrap();
+        let feat = branches.iter().find(|b| b.name == "feat/graph").unwrap();
+        assert!(!feat.age.is_empty());
+        assert_eq!(feat.author, "Test User");
+
+        let det = tr.repo.branch_details(feat).unwrap();
+        assert_eq!(det.base_ref, "main");
+        assert_eq!(det.ahead_base, 2);
+        assert_eq!(det.behind_base, 1);
+        assert!(!det.is_merged);
+        assert!(det.merge_base_short.is_some());
+        assert_eq!(det.merge_base_subject, "initial commit");
+        // Divergence mini-DAG has 2 feat commits + 1 main commit + 1 merge-base = 4 commits.
+        assert_eq!(det.divergence_commits.len(), 4);
+        assert_eq!(det.changed_files.len(), 1);
+        assert_eq!(det.changed_files[0].path, "graph.rs");
+        assert_eq!(det.changed_files[0].added, 2);
     }
 }

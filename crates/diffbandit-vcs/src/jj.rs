@@ -569,14 +569,40 @@ pub fn list_bookmarks(root: &Path) -> Result<Vec<BranchInfo>, String> {
             refname: name.clone(),
             name,
             short_hash: parts.get(2).copied().unwrap_or("").to_string(),
+            age: String::new(),
+            author: String::new(),
             upstream: None,
             track: String::new(),
+            ahead_upstream: 0,
+            behind_upstream: 0,
             subject: parts.get(3).copied().unwrap_or("").to_string(),
             is_current: false,
             is_remote,
         });
     }
     Ok(out_list)
+}
+
+pub fn branch_details(root: &Path, branch: &BranchInfo) -> Result<crate::BranchDetails, String> {
+    let divergence_commits = list_commits(root, 12).unwrap_or_default();
+    Ok(crate::BranchDetails {
+        name: branch.name.clone(),
+        is_current: branch.is_current,
+        is_remote: branch.is_remote,
+        upstream: branch.upstream.clone(),
+        ahead_upstream: 0,
+        behind_upstream: 0,
+        base_ref: "trunk()".to_string(),
+        merge_base_hash: None,
+        merge_base_short: None,
+        merge_base_subject: String::new(),
+        merge_base_age: String::new(),
+        ahead_base: 0,
+        behind_base: 0,
+        is_merged: false,
+        divergence_commits,
+        changed_files: Vec::new(),
+    })
 }
 
 pub fn checkout_bookmark(root: &Path, name: &str) -> Result<String, String> {

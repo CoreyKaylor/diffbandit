@@ -21,6 +21,7 @@ use diffbandit_vcs::{
     LoadedDiff, Repo, RepoSummary, StageState, StashInfo, UndoStack, VcsKind,
 };
 
+use crate::branches_view::{BranchFocus, BranchesView};
 use crate::cli::CliArgs;
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
@@ -201,6 +202,7 @@ pub struct App {
     pub focus: Focus,
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
+    pub return_tab: Option<SidebarTab>,
     pub show_help: bool,
     pub commit_modal: CommitModal,
     pub file_actions_modal: FileActionsModal,
@@ -208,6 +210,7 @@ pub struct App {
     pending_confirm: Option<PendingConfirm>,
     pub merge_view: Option<MergeView>,
     pub log_view: LogView,
+    pub branches_view: BranchesView,
     pub search: SearchState,
     pending_kitty_deletes: String,
 
@@ -299,6 +302,7 @@ impl App {
             } else {
                 SidebarTab::Files
             },
+            return_tab: None,
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
@@ -306,6 +310,7 @@ impl App {
             pending_confirm: None,
             merge_view: None,
             log_view: LogView::new(),
+            branches_view: BranchesView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: !cli.force_cells,
@@ -374,6 +379,7 @@ impl App {
             mv.invalidate_gfx();
         }
         self.log_view.invalidate_gfx();
+        self.branches_view.invalidate_gfx();
     }
 
     /// Kitty escape sequences to delete all active virtual images cleanly.
@@ -399,6 +405,7 @@ impl App {
             out.push_str(&mv.kitty_cleanup_seq(self.in_tmux));
         }
         out.push_str(&self.log_view.kitty_cleanup_seq(self.in_tmux));
+        out.push_str(&self.branches_view.kitty_cleanup_seq(self.in_tmux));
         out
     }
 
@@ -465,6 +472,10 @@ impl App {
         if self.sidebar_tab == SidebarTab::Log {
             if let Some(ref repo) = self.repo {
                 self.log_view.reload(repo);
+            }
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            if let Some(ref repo) = self.repo {
+                self.branches_view.reload(repo);
             }
         }
     }
@@ -570,6 +581,7 @@ impl App {
         }
         self.clear_2way_kitty();
         self.clear_merge_view();
+        self.leave_branches_view();
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Log;
         self.focus = Focus::Sidebar;
@@ -586,6 +598,72 @@ impl App {
         }
     }
 
+    fn leave_branches_view(&mut self) {
+        let seq = self.branches_view.kitty_cleanup_seq(self.in_tmux);
+        if !seq.is_empty() {
+            self.pending_kitty_deletes.push_str(&seq);
+        }
+    }
+
+    fn compare_selected_branch_in_diff(&mut self, preferred_path: Option<String>) {
+        let Some(br) = self.branches_view.selected_branch().cloned() else {
+            return;
+        };
+        let base_ref = self
+            .branches_view
+            .selected_details()
+            .map(|(d, _)| d.base_ref.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        if br.name == base_ref {
+            self.status_msg = format!(
+                "{} is the base trunk branch with no upstream — press 1 to view working tree",
+                br.name
+            );
+            return;
+        }
+        let scope = DiffScope::Range {
+            left: base_ref.clone(),
+            right: br.name.clone(),
+            merge_base: true,
+        };
+        let entries = match self.repo.as_ref().map(|r| r.list_entries(&scope)) {
+            Some(Ok(list)) => list,
+            Some(Err(e)) => {
+                self.status_msg = format!("branch compare error: {e}");
+                return;
+            }
+            None => return,
+        };
+        if entries.is_empty() {
+            self.status_msg = format!(
+                "No diff between {base_ref} and {} (merged / in sync) — press Space to checkout",
+                br.name
+            );
+            return;
+        }
+        self.leave_branches_view();
+        self.return_tab = Some(SidebarTab::Branches);
+        self.scope = scope;
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = Focus::Sidebar;
+        self.diff_cache.clear();
+        self.entries = entries;
+        self.selected_file = preferred_path
+            .as_deref()
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(0);
+        self.rebuild_panel_rows(true);
+        self.load_selected_file(false);
+        if preferred_path.is_some() {
+            self.focus = Focus::Diff;
+        }
+        self.status_msg = format!(
+            "Comparing {base_ref}...{} — Esc to return to Branches",
+            br.name
+        );
+    }
+
     fn open_selected_log_commit_in_diff(&mut self) {
         let Some(commit) = self.log_view.selected_commit().cloned() else {
             return;
@@ -594,6 +672,7 @@ impl App {
             .then(|| self.log_view.selected_file_path())
             .flatten();
         self.leave_log_view();
+        self.return_tab = Some(SidebarTab::Log);
         self.scope = DiffScope::Commit(commit.hash.clone());
         self.sidebar_tab = SidebarTab::Files;
         self.sidebar_open = true;
@@ -613,7 +692,7 @@ impl App {
                         self.focus = Focus::Diff;
                     }
                     self.status_msg = format!(
-                        "Inspecting commit {} ({}) — press 2 or L to return to Commit Graph",
+                        "Inspecting commit {} ({}) — Esc to return to Commit Graph",
                         commit.short_hash, commit.subject
                     );
                 }
@@ -621,6 +700,40 @@ impl App {
                     self.status_msg = format!("commit load error: {e}");
                 }
             }
+        }
+    }
+
+    fn return_to_previous_view(&mut self) -> bool {
+        let Some(prev) = self.return_tab.take() else {
+            return false;
+        };
+        self.search.clear();
+        match prev {
+            SidebarTab::Log => {
+                self.clear_2way_kitty();
+                self.clear_merge_view();
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Log;
+                self.focus = Focus::Sidebar;
+                self.log_view.invalidate_gfx();
+                self.invalidate_gfx();
+                true
+            }
+            SidebarTab::Branches => {
+                self.clear_2way_kitty();
+                self.clear_merge_view();
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Branches;
+                self.focus = Focus::Sidebar;
+                self.branches_view.invalidate_gfx();
+                self.invalidate_gfx();
+                true
+            }
+            SidebarTab::Stashes => {
+                self.open_stashes_tab();
+                true
+            }
+            SidebarTab::Files => false,
         }
     }
 
@@ -863,19 +976,18 @@ impl App {
         if self.repo.is_none() {
             return;
         }
+        self.clear_2way_kitty();
+        self.clear_merge_view();
+        self.leave_log_view();
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Branches;
         self.focus = Focus::Sidebar;
         if let Some(ref repo) = self.repo {
-            if let Ok(list) = repo.list_branches() {
-                self.branches = list;
-                self.selected_branch = self
-                    .selected_branch
-                    .min(self.branches.len().saturating_sub(1));
+            self.branches_view.reload(repo);
+            self.branches = self.branches_view.branches.clone();
+            if let Some(bi) = self.branches_view.selected_branch_index() {
+                self.selected_branch = bi;
             }
-        }
-        if !self.branches.is_empty() {
-            self.select_branch(self.selected_branch);
         }
         self.invalidate_gfx();
     }
@@ -901,14 +1013,22 @@ impl App {
         self.invalidate_gfx();
     }
 
+    fn current_selected_branch(&self) -> Option<BranchInfo> {
+        if self.sidebar_tab == SidebarTab::Branches {
+            self.branches_view
+                .selected_branch()
+                .cloned()
+                .or_else(|| self.branches.get(self.selected_branch).cloned())
+        } else {
+            self.branches.get(self.selected_branch).cloned()
+        }
+    }
+
     fn checkout_selected_branch(&mut self) {
-        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+        let Some(br) = self.current_selected_branch() else {
             return;
         };
         if br.is_current {
-            self.sidebar_tab = SidebarTab::Files;
-            self.scope = self.base_scope.clone();
-            self.refresh_all();
             self.status_msg = format!("Already on branch {}", br.name);
             return;
         }
@@ -916,7 +1036,6 @@ impl App {
         match repo.checkout_branch(&br.name, br.is_remote) {
             Ok(msg) => {
                 self.status_msg = msg;
-                self.sidebar_tab = SidebarTab::Files;
                 self.scope = self.base_scope.clone();
                 self.refresh_all();
             }
@@ -925,12 +1044,13 @@ impl App {
     }
 
     fn merge_selected_branch(&mut self) {
-        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+        let Some(br) = self.current_selected_branch() else {
             return;
         };
         let Some(ref repo) = self.repo else { return };
         match repo.merge_branch(&br.name) {
             Ok(msg) => {
+                self.leave_branches_view();
                 self.status_msg = msg;
                 self.sidebar_tab = SidebarTab::Files;
                 self.scope = self.base_scope.clone();
@@ -941,7 +1061,7 @@ impl App {
     }
 
     fn delete_selected_branch(&mut self, force: bool) {
-        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+        let Some(br) = self.current_selected_branch() else {
             return;
         };
         if br.is_remote {
@@ -968,9 +1088,6 @@ impl App {
             Ok(msg) => {
                 self.status_msg = msg;
                 self.refresh_all();
-                if !self.branches.is_empty() {
-                    self.select_branch(self.selected_branch);
-                }
             }
             Err(e) => self.status_msg = format!("delete branch failed: {e}"),
         }
@@ -1065,6 +1182,7 @@ impl App {
                 self.status_msg = msg;
                 self.scope = self.base_scope.clone();
                 if matches!(kind, PromptKind::NewBranch) {
+                    self.leave_branches_view();
                     self.sidebar_tab = SidebarTab::Files;
                 }
                 self.refresh_all();
@@ -2147,6 +2265,11 @@ impl App {
             self.handle_log_view_key(key);
             return;
         }
+        // Full-width Branches & Origin/Divergence workspace handles its own keys.
+        if self.sidebar_tab == SidebarTab::Branches {
+            self.handle_branches_view_key(key);
+            return;
+        }
 
         // Clear pending boundary confirmation on any unrelated key.
         if !matches!(key.code, KeyCode::Char(']' | '[' | 'c')) {
@@ -2474,6 +2597,9 @@ impl App {
                 self.search.clear();
                 self.status_msg.clear();
             }
+            KeyCode::Esc | KeyCode::Backspace if self.return_tab.is_some() => {
+                self.return_to_previous_view();
+            }
             KeyCode::Char(p @ (']' | '[' | 'g' | '>' | '<' | 'c' | 'z')) => {
                 self.pending_keys.push(p);
             }
@@ -2520,6 +2646,7 @@ impl App {
                 self.open_log_view();
             }
             KeyCode::Char('1') => {
+                self.return_tab = None;
                 self.sidebar_open = true;
                 self.sidebar_tab = SidebarTab::Files;
                 self.scope = self.base_scope.clone();
@@ -2750,6 +2877,7 @@ impl App {
                 SidebarTab::Stashes => {
                     if !self.stashes.is_empty() {
                         self.select_stash(self.selected_stash);
+                        self.return_tab = Some(SidebarTab::Stashes);
                         self.sidebar_tab = SidebarTab::Files;
                     }
                 }
@@ -2917,6 +3045,187 @@ impl App {
         }
     }
 
+    fn handle_branches_view_key(&mut self, key: KeyEvent) {
+        if !matches!(key.code, KeyCode::Char('d' | 'D')) {
+            self.pending_confirm = None;
+        }
+
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gg" => {
+                        self.branches_view.jump_top(self.repo.as_ref());
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "gz" => {
+                        self.pending_keys = seq;
+                        return;
+                    }
+                    "gzk" => {
+                        self.use_kitty = !self.use_kitty;
+                        self.status_msg = if self.use_kitty {
+                            "Renderer: Kitty Graphics bezier fork diagram".to_string()
+                        } else {
+                            "Renderer: Unicode cell fork diagram".to_string()
+                        };
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    "\x17h" => {
+                        self.branches_view.focus = BranchFocus::Branches;
+                        return;
+                    }
+                    "\x17l" => {
+                        self.branches_view.focus = BranchFocus::Files;
+                        return;
+                    }
+                    "\x17w" => {
+                        self.branches_view.focus = match self.branches_view.focus {
+                            BranchFocus::Branches => BranchFocus::Files,
+                            BranchFocus::Files => BranchFocus::Branches,
+                        };
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        let vis_rows = (self.branches_view.layout.list_body.h as usize).max(10);
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.branches_view.move_selection(1, self.repo.as_ref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.branches_view.move_selection(-1, self.repo.as_ref());
+            }
+            KeyCode::Char('J') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.branches_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('K') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.branches_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.branches_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.branches_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::PageDown => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.branches_view.move_selection(page, self.repo.as_ref());
+            }
+            KeyCode::PageUp => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.branches_view.move_selection(-page, self.repo.as_ref());
+            }
+            KeyCode::Char('G') => {
+                self.branches_view.jump_bottom(self.repo.as_ref());
+            }
+            KeyCode::Tab => {
+                self.branches_view.focus = match self.branches_view.focus {
+                    BranchFocus::Branches => BranchFocus::Files,
+                    BranchFocus::Files => BranchFocus::Branches,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.branches_view.focus = BranchFocus::Branches;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.branches_view.focus = BranchFocus::Files;
+            }
+            KeyCode::Enter => {
+                let path = (self.branches_view.focus == BranchFocus::Files)
+                    .then(|| self.branches_view.selected_file_path())
+                    .flatten();
+                self.compare_selected_branch_in_diff(path);
+            }
+            KeyCode::Char(' ') => {
+                self.checkout_selected_branch();
+            }
+            KeyCode::Char('c') => {
+                self.compare_selected_branch_in_diff(None);
+            }
+            KeyCode::Char('n') => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::NewBranch),
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('m') => {
+                self.merge_selected_branch();
+            }
+            KeyCode::Char('d') => {
+                self.delete_selected_branch(false);
+            }
+            KeyCode::Char('D') => {
+                self.delete_selected_branch(true);
+            }
+            KeyCode::Char('Z') if self.repo.is_some() => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::NewStash {
+                        include_untracked: false,
+                    }),
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('f') if self.repo.is_some() => {
+                self.run_remote_sync("fetch");
+            }
+            KeyCode::Char('p') if self.repo.is_some() => {
+                self.run_remote_sync("pull");
+            }
+            KeyCode::Char('P') if self.repo.is_some() => {
+                self.run_remote_sync("push");
+            }
+            KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
+                self.leave_branches_view();
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.focus = Focus::Sidebar;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') | KeyCode::Char('L') => {
+                self.open_log_view();
+            }
+            KeyCode::Char('4') | KeyCode::Char('S') => {
+                self.leave_branches_view();
+                self.open_stashes_tab();
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed branches".to_string();
+            }
+            _ => {}
+        }
+    }
+
     fn select_panel_row(&mut self, row_idx: usize) {
         let Some(row) = self.panel_rows.get(row_idx) else {
             return;
@@ -2999,6 +3308,21 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.log_view.click_at(col, row, self.repo.as_ref());
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.sidebar_tab == SidebarTab::Branches {
+            match ev.kind {
+                MouseEventKind::ScrollDown => {
+                    self.branches_view.move_selection(3, self.repo.as_ref());
+                }
+                MouseEventKind::ScrollUp => {
+                    self.branches_view.move_selection(-3, self.repo.as_ref());
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.branches_view.click_at(col, row, self.repo.as_ref());
                 }
                 _ => {}
             }
@@ -3260,6 +3584,19 @@ impl App {
                 self.in_tmux,
                 modal_open,
             );
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            self.branches_view.render(
+                &mut self.screen,
+                &mut kitty_prefix,
+                full_body,
+                &self.theme,
+                self.cell,
+                self.colorspace,
+                self.use_kitty,
+                self.in_tmux,
+                modal_open,
+            );
         } else {
             if self.layout.sidebar.w > 0 {
                 self.render_sidebar();
@@ -3329,6 +3666,8 @@ impl App {
         };
         let scope_lbl = if self.sidebar_tab == SidebarTab::Log {
             " COMMIT GRAPH ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            " BRANCHES ".to_string()
         } else if self.merge_view.is_some() {
             " 3-WAY MERGE ".to_string()
         } else {
@@ -3344,6 +3683,16 @@ impl App {
                     self.log_view.commits.len()
                 )
             }
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            if self.branches_view.branches.is_empty() {
+                " 0 branches ".to_string()
+            } else {
+                format!(
+                    " branch {}/{} ",
+                    self.branches_view.selected_branch_index().unwrap_or(0) + 1,
+                    self.branches_view.branches.len()
+                )
+            }
         } else if self.entries.is_empty() {
             " 0 files ".to_string()
         } else {
@@ -3357,6 +3706,19 @@ impl App {
                     let del: usize = d.files.iter().map(|f| f.removed).sum();
                     let noun = if d.files.len() == 1 { "file" } else { "files" };
                     format!(" {} {noun} +{add} -{del} ", d.files.len())
+                })
+                .unwrap_or_default()
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            self.branches_view
+                .selected_details()
+                .map(|(d, _)| {
+                    if d.name == d.base_ref {
+                        " trunk ".to_string()
+                    } else if d.is_merged {
+                        format!(" merged into {} ", d.base_ref)
+                    } else {
+                        format!(" +{} -{} vs {} ", d.ahead_base, d.behind_base, d.base_ref)
+                    }
                 })
                 .unwrap_or_default()
         } else if let Some(ref mv) = self.merge_view {
@@ -4480,8 +4842,18 @@ impl App {
             }
         } else if self.sidebar_tab == SidebarTab::Log {
             " j/k nav │ Tab focus details │ Enter open diff │ a all/HEAD │ gzk kitty/cells │ f/p/P sync │ 1:Files 3:Br 4:St │ Esc back │ q quit ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Branches {
+            " j/k nav │ Enter view diff │ Space checkout │ n new │ m merge │ d/D del │ Tab files │ f/p/P sync │ gzk kitty │ 1:Files 2:Log 4:St │ q quit ".to_string()
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
+        } else if let Some(prev) = self.return_tab {
+            let back_lbl = match prev {
+                SidebarTab::Log => "Esc back to Commit Graph",
+                SidebarTab::Branches => "Esc back to Branches",
+                SidebarTab::Stashes => "Esc back to Stashes",
+                SidebarTab::Files => "Esc back",
+            };
+            format!(" {back_lbl} │ j/k nav │ ]c/[c hunk │ ]f/[f file │ / search │ 1:Files 2:Log 3:Br 4:St │ q quit ")
         } else if self.focus == Focus::Sidebar {
             match self.sidebar_tab {
                 SidebarTab::Branches => " j/k nav │ Enter checkout │ c compare │ n new │ m merge │ d/D delete │ f fetch │ p pull │ P push │ 1-4 tabs │ q quit ".to_string(),
@@ -4682,7 +5054,7 @@ impl App {
             ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
             ("C/L/B/S, 1-4", "Tabs: 1:Files │ 2:Commit Graph │ 3:Branches │ 4:Stashes"),
             ("Log Graph (2)", "j/k nav │ Tab details │ Enter open diff │ a all/HEAD"),
-            ("Branches (3)", "Enter checkout │ c compare │ n new │ m merge │ d/D del"),
+            ("Branches (3)", "Enter view diff │ Space checkout │ n new │ m merge │ d/D del"),
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
             ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
@@ -5118,6 +5490,7 @@ mod tests {
             focus: Focus::Diff,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
+            return_tab: None,
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
@@ -5125,6 +5498,7 @@ mod tests {
             pending_confirm: None,
             merge_view: None,
             log_view: LogView::new(),
+            branches_view: BranchesView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -5396,6 +5770,7 @@ mod tests {
             focus: Focus::Diff,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
+            return_tab: None,
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
@@ -5403,6 +5778,7 @@ mod tests {
             pending_confirm: None,
             merge_view: None,
             log_view: LogView::new(),
+            branches_view: BranchesView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -5834,6 +6210,7 @@ mod tests {
             focus: Focus::Sidebar,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
+            return_tab: None,
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
@@ -5841,6 +6218,7 @@ mod tests {
             pending_confirm: None,
             merge_view: None,
             log_view: LogView::new(),
+            branches_view: BranchesView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -5902,25 +6280,19 @@ mod tests {
             .unwrap()
             .contains("stashed"));
 
-        // Switch back to `main` via Branches tab (`3`, `j`, `Enter`), then delete `feat/demo` (`d`, `d`).
+        // Switch back to `main` via Branches workspace (`3`, select `main`, `Space`), then delete `feat/demo` (`d`, `d`).
         std::fs::write(dir.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-        let main_idx = app
-            .branches
-            .iter()
-            .position(|b| b.name == "main")
-            .unwrap();
-        app.selected_branch = main_idx;
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app
+            .branches_view
+            .select_branch_by_name("main", app.repo.as_ref()));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
         assert_eq!(app.repo_summary.branch, "main");
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
-        let feat_idx = app
-            .branches
-            .iter()
-            .position(|b| b.name == "feat/demo")
-            .unwrap();
-        app.selected_branch = feat_idx;
+        // Staying in Branches workspace makes deleting the old branch immediate!
+        assert_eq!(app.sidebar_tab, SidebarTab::Branches);
+        assert!(app
+            .branches_view
+            .select_branch_by_name("feat/demo", app.repo.as_ref()));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(app.status_msg.contains("confirm"));
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
@@ -6034,6 +6406,7 @@ mod tests {
             focus: Focus::Sidebar,
             sidebar_open: true,
             sidebar_tab: SidebarTab::Files,
+            return_tab: None,
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
@@ -6041,6 +6414,7 @@ mod tests {
             pending_confirm: None,
             merge_view: None,
             log_view: LogView::new(),
+            branches_view: BranchesView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -6125,6 +6499,190 @@ mod tests {
         assert!(app.entries.iter().any(|e| e.path == "bezier.rs"));
         let diff_frame = app.render(140, 32);
         assert!(diff_frame.contains(&format!("\x1b_Ga=d,d=I,i={ID_COMMIT_GRAPH}")));
+
+        // Esc pops cleanly back to Commit Graph on the exact same commit!
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Log);
+        assert_eq!(app.log_view.selected, bz_idx);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_width_branches_workspace_bezier_fork_and_compare_roundtrip() {
+        use crate::branches_view::ID_BRANCH_GRAPH;
+
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_branches_ws_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@example.com"]);
+        run_git(&["config", "user.name", "Dev Author"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join("base.rs"), "pub fn base() -> u32 { 1 }\n").unwrap();
+        run_git(&["add", "base.rs"]);
+        run_git(&["commit", "-q", "-m", "fork origin baseline"]);
+
+        // Diverging feature branch (2 commits ahead)
+        run_git(&["checkout", "-q", "-b", "feature/curves"]);
+        std::fs::write(dir.join("curves.rs"), "pub fn bezier() {}\n").unwrap();
+        run_git(&["add", "curves.rs"]);
+        run_git(&["commit", "-q", "-m", "feat: add bezier evaluator"]);
+        std::fs::write(dir.join("curves.rs"), "pub fn bezier() {}\npub fn aa() {}\n").unwrap();
+        run_git(&["commit", "-q", "-am", "feat: add aa ramp"]);
+
+        // Main advances 1 commit after fork
+        run_git(&["checkout", "-q", "main"]);
+        std::fs::write(dir.join("base.rs"), "pub fn base() -> u32 { 2 }\n").unwrap();
+        run_git(&["commit", "-q", "-am", "main: advance after fork"]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: true,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 32),
+        };
+        app.refresh_all();
+
+        // Press `3` -> Full-width Branches Workspace, then `j` to `feature/curves`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Branches);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(
+            app.branches_view.selected_branch().map(|b| b.name.as_str()),
+            Some("feature/curves")
+        );
+
+        let frame = app.render(140, 32);
+        assert!(frame.contains("BRANCHES"));
+        assert!(frame.contains("Local Branches (2)"));
+        assert!(frame.contains("feature/curves"));
+        assert!(frame.contains("[fork]"));
+        assert!(frame.contains("curves.rs"));
+        assert!(frame.contains(&format!("i={ID_BRANCH_GRAPH},")));
+        assert!(frame.contains(kitty::PLACEHOLDER));
+
+        // Second identical frame hits Kitty cache.
+        let frame2 = app.render(140, 32);
+        assert!(!frame2.contains("\x1b_Ga=T,"));
+
+        // Pressing `Enter` directly on `feature/curves` in the Branches list opens its 2-way diff
+        // and `Esc` pops right back to Branches on the exact same branch!
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert!(app.entries.iter().any(|e| e.path == "curves.rs"));
+        let diff_frame_direct = app.render(140, 32);
+        assert!(diff_frame_direct.contains(&format!("\x1b_Ga=d,d=I,i={ID_BRANCH_GRAPH}")));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Branches);
+        assert_eq!(
+            app.branches_view.selected_branch().map(|b| b.name.as_str()),
+            Some("feature/curves")
+        );
+        let _ = app.render(140, 32);
+
+        // `Tab` focuses changed files, `Enter` opens 2-way Kitty diff for `main...feature/curves`
+        // directly on `curves.rs` and deletes `ID_BRANCH_GRAPH`!
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.branches_view.focus, BranchFocus::Files);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert_eq!(app.focus, Focus::Diff);
+        assert!(app.entries.iter().any(|e| e.path == "curves.rs"));
+        let diff_frame = app.render(140, 32);
+        assert!(diff_frame.contains(&format!("\x1b_Ga=d,d=I,i={ID_BRANCH_GRAPH}")));
+
+        // Esc pops cleanly back to Branches on the exact same branch!
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Branches);
+        assert_eq!(
+            app.branches_view.selected_branch().map(|b| b.name.as_str()),
+            Some("feature/curves")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

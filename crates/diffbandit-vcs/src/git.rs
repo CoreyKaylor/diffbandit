@@ -1090,24 +1090,28 @@ fn has_in_progress_operation(root: &Path) -> bool {
         || gd.join("REVERT_HEAD").exists()
 }
 
-fn format_track(raw: &str) -> String {
+fn parse_track(raw: &str) -> (String, usize, usize) {
     let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
-        return String::new();
+        return (String::new(), 0, 0);
     }
     if trimmed == "gone" {
-        return "gone".to_string();
+        return ("gone".to_string(), 0, 0);
     }
     let mut parts = Vec::new();
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
     for piece in trimmed.split(',') {
         let p = piece.trim();
         if let Some(n) = p.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
             parts.push(format!("↑{}", n.trim()));
         } else if let Some(n) = p.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
             parts.push(format!("↓{}", n.trim()));
         }
     }
-    parts.join(" ")
+    (parts.join(" "), ahead, behind)
 }
 
 /// List local and remote branches (matches `diffbandit.nvim`'s `for-each-ref`
@@ -1117,7 +1121,7 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
         root,
         &[
             "for-each-ref",
-            "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:track)%09%(contents:subject)",
+            "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(committerdate:unix)%09%(authorname)%09%(upstream:short)%09%(upstream:track)%09%(contents:subject)",
             "refs/heads",
             "refs/remotes",
         ],
@@ -1139,19 +1143,32 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
         }
         let is_remote = refname.starts_with("refs/remotes/");
         let short_hash = parts[3].to_string();
-        let upstream = parts
+        let age = parts
             .get(4)
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        let author = parts.get(5).copied().unwrap_or("").trim().to_string();
+        let upstream = parts
+            .get(6)
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let track = parts.get(5).map(|s| format_track(s)).unwrap_or_default();
-        let subject = parts.get(6).copied().unwrap_or("").to_string();
+        let (track, ahead_upstream, behind_upstream) = parts
+            .get(7)
+            .map(|s| parse_track(s))
+            .unwrap_or_else(|| (String::new(), 0, 0));
+        let subject = parts.get(8).copied().unwrap_or("").to_string();
         branches.push(BranchInfo {
             name,
             refname,
             short_hash,
+            age,
+            author,
             upstream,
             track,
+            ahead_upstream,
+            behind_upstream,
             subject,
             is_current,
             is_remote,
@@ -1164,6 +1181,234 @@ pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(branches)
+}
+
+fn ref_exists(root: &Path, rev: &str) -> bool {
+    run_git(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).is_ok()
+}
+
+/// Resolve the repository's default/trunk branch (matching `diffbandit.nvim`'s
+/// `git.default_branch`: prefer local `main`/`master` when present, else `origin/HEAD`).
+fn default_branch_ref(root: &Path) -> String {
+    if let Ok(sym) = run_git_str(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        let sym = sym.trim();
+        if let Some(short_local) = sym.strip_prefix("origin/") {
+            if ref_exists(root, short_local) {
+                return short_local.to_string();
+            }
+        }
+        if !sym.is_empty() && ref_exists(root, sym) {
+            return sym.to_string();
+        }
+    }
+    for cand in ["main", "master", "origin/main", "origin/master"] {
+        if ref_exists(root, cand) {
+            return cand.to_string();
+        }
+    }
+    current_branch(root).unwrap_or_else(|| "HEAD".to_string())
+}
+
+fn parse_commit_records(out: &str) -> Vec<CommitInfo> {
+    let mut commits = Vec::new();
+    for rec in out.split('\x1e') {
+        let rec = rec.trim_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = rec.split('\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let parents: Vec<String> = parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let age = parts[3]
+            .trim()
+            .parse::<i64>()
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        let refs = parse_refs_list(parts[5]);
+        let is_head = refs.iter().any(|r| r == "HEAD" || r.starts_with("HEAD -> "));
+        commits.push(CommitInfo {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            parents,
+            age,
+            author: parts[4].to_string(),
+            refs,
+            is_head,
+            subject: parts[6].to_string(),
+        });
+    }
+    commits
+}
+
+/// Inspect one branch's origin (merge-base fork point), ahead/behind divergence
+/// against trunk or upstream, mini-DAG commits for the Kitty Bezier fork diagram,
+/// and changed files since the fork point.
+pub fn branch_details(root: &Path, branch: &BranchInfo) -> Result<crate::BranchDetails, String> {
+    let default_ref = default_branch_ref(root);
+    let base_ref = if branch.name == default_ref {
+        if let Some(ref up) = branch.upstream {
+            if ref_exists(root, up) {
+                up.clone()
+            } else {
+                default_ref.clone()
+            }
+        } else {
+            default_ref.clone()
+        }
+    } else if branch.is_remote {
+        // For `origin/main`, compare against local `main` if it exists; else default_ref.
+        let stripped = branch
+            .name
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or(&branch.name);
+        if stripped != branch.name && ref_exists(root, stripped) {
+            stripped.to_string()
+        } else {
+            default_ref.clone()
+        }
+    } else {
+        default_ref.clone()
+    };
+
+    let merge_base_hash = run_git_str(root, &["merge-base", &base_ref, &branch.name])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (mut behind_base, mut ahead_base) = (0usize, 0usize);
+    if branch.name != base_ref {
+        if let Ok(lr) = run_git_str(
+            root,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{base_ref}...{}", branch.name),
+            ],
+        ) {
+            let mut nums = lr.split_whitespace();
+            behind_base = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            ahead_base = nums.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        }
+    }
+
+    let (merge_base_short, merge_base_age, merge_base_subject) =
+        if let Some(ref mb) = merge_base_hash {
+            if let Ok(meta) = run_git_str(
+                root,
+                &["show", "--no-patch", "--format=%h%x1f%at%x1f%s", mb],
+            ) {
+                let parts: Vec<&str> = meta.trim_end_matches('\n').splitn(3, '\x1f').collect();
+                let sh = parts.first().map(|s| s.to_string());
+                let age = parts
+                    .get(1)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .map(compact_age_from_unix)
+                    .unwrap_or_default();
+                let subj = parts.get(2).copied().unwrap_or("").to_string();
+                (sh, age, subj)
+            } else {
+                (None, String::new(), String::new())
+            }
+        } else {
+            (None, String::new(), String::new())
+        };
+
+    let is_merged = branch.name != base_ref && merge_base_hash.is_some() && ahead_base == 0;
+
+    // Mini-DAG of branch + base_ref converging cleanly into their exact
+    // merge-base fork point (excluding all ancestors below merge-base via `^@`).
+    let mut log_args: Vec<String> = vec![
+        "log".to_string(),
+        "--topo-order".to_string(),
+        "-n14".to_string(),
+        "--format=%H%x1f%h%x1f%P%x1f%at%x1f%an%x1f%D%x1f%s%x1e".to_string(),
+        branch.name.clone(),
+    ];
+    if branch.name != base_ref {
+        log_args.push(base_ref.clone());
+        if let Some(ref mb) = merge_base_hash {
+            if ref_exists(root, &format!("{mb}^1")) {
+                log_args.push("--not".to_string());
+                log_args.push(format!("{mb}^@"));
+            }
+        }
+    }
+    let log_arg_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+    let divergence_commits = run_git_str(root, &log_arg_refs)
+        .map(|s| parse_commit_records(&s))
+        .unwrap_or_default();
+
+    // Changed files introduced on `branch` relative to `merge_base` (matches `base...branch`).
+    let changed_files = if let Some(ref mb) = merge_base_hash {
+        if branch.name != base_ref && ahead_base > 0 {
+            let status_bytes = run_git(
+                root,
+                &["diff", "--name-status", "-z", "-M", mb, &branch.name],
+            )
+            .unwrap_or_default();
+            let status_entries = parse_name_status_z(&status_bytes);
+            let numstat_str =
+                run_git_str(root, &["diff", "--numstat", "-M", mb, &branch.name])
+                    .unwrap_or_default();
+            let mut num_by_path: std::collections::HashMap<String, (usize, usize, bool)> =
+                std::collections::HashMap::new();
+            for line in numstat_str.lines() {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() >= 3 {
+                    let is_bin = cols[0] == "-" || cols[1] == "-";
+                    let add = cols[0].parse::<usize>().unwrap_or(0);
+                    let del = cols[1].parse::<usize>().unwrap_or(0);
+                    num_by_path.insert(cols[2].to_string(), (add, del, is_bin));
+                }
+            }
+            status_entries
+                .into_iter()
+                .map(|e| {
+                    let (added, removed, is_binary) =
+                        num_by_path.get(&e.path).copied().unwrap_or((0, 0, false));
+                    CommitFileStat {
+                        status: e.status.code(),
+                        path: e.path,
+                        old_path: e.old_path,
+                        added,
+                        removed,
+                        is_binary,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    Ok(crate::BranchDetails {
+        name: branch.name.clone(),
+        is_current: branch.is_current,
+        is_remote: branch.is_remote,
+        upstream: branch.upstream.clone(),
+        ahead_upstream: branch.ahead_upstream,
+        behind_upstream: branch.behind_upstream,
+        base_ref,
+        merge_base_hash,
+        merge_base_short,
+        merge_base_subject,
+        merge_base_age,
+        ahead_base,
+        behind_base,
+        is_merged,
+        divergence_commits,
+        changed_files,
+    })
 }
 
 pub fn checkout_branch(root: &Path, name: &str, is_remote: bool) -> Result<String, String> {

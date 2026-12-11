@@ -1,6 +1,7 @@
 //! DiffBandit interactive standalone terminal VCS & diff workbench.
 
 mod app;
+mod branches_view;
 mod cli;
 mod log_view;
 mod merge_view;
