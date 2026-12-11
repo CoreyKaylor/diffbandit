@@ -204,7 +204,8 @@ fn fill_ribbon(
     shape: &CurveShape,
     ribbon: &Ribbon,
     ch: f64,
-    color: Rgb,
+    left_color: Rgb,
+    right_color: Rgb,
     min_px: f64,
     line: InsertionPx,
 ) {
@@ -217,6 +218,7 @@ fn fill_ribbon(
     let h_f = h as f64;
     let mut tops = [0.0f64; SUBSAMPLES];
     let mut bots = [0.0f64; SUBSAMPLES];
+    let has_gradient = left_color != right_color;
 
     for x in 0..w {
         let mut lo = f64::INFINITY;
@@ -224,8 +226,10 @@ fn fill_ribbon(
         let mut max_top = f64::NEG_INFINITY;
         let mut min_bot = f64::INFINITY;
         let base = x * SUBSAMPLES;
+        let mut s_sum = 0.0;
         for k in 0..SUBSAMPLES {
             let s = shape.s[base + k];
+            s_sum += s;
             let (top, bot) = thicken(lt + dt * s, lb + db * s, min_px);
             tops[k] = top;
             bots[k] = bot;
@@ -242,6 +246,11 @@ fn fill_ribbon(
                 min_bot = bot;
             }
         }
+        let col_color = if has_gradient {
+            left_color.mix(right_color, s_sum / SUBSAMPLES as f64)
+        } else {
+            left_color
+        };
         if hi > 0.0 && lo < h_f {
             let full_lo = max_top.ceil() as isize;
             let full_hi = min_bot.floor() as isize - 1;
@@ -266,7 +275,7 @@ fn fill_ribbon(
                     }
                     sum / SUBSAMPLES as f64
                 };
-                blend_over(buf, (py * w + x) * 4, color, cov);
+                blend_over(buf, (py * w + x) * 4, col_color, cov);
             }
         }
     }
@@ -361,6 +370,18 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
             HunkKind::Delete => spec.palette.delete,
             HunkKind::Change => spec.palette.change,
         };
+        let left_is_ins = ribbon.lb <= ribbon.lt;
+        let right_is_ins = ribbon.rb <= ribbon.rt;
+        let left_color = if left_is_ins {
+            colors.insertion.unwrap_or(colors.fill)
+        } else {
+            colors.fill
+        };
+        let right_color = if right_is_ins {
+            colors.insertion.unwrap_or(colors.fill)
+        } else {
+            colors.fill
+        };
         fill_ribbon(
             &mut img.pixels,
             wu,
@@ -368,19 +389,22 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
             &shape,
             ribbon,
             ch,
-            colors.fill,
+            left_color,
+            right_color,
             min_px,
             line,
         );
         if ribbon.active {
             if let Some(border) = colors.border {
+                let (lt_px, lb_px) = side_extent(ribbon.lt, ribbon.lb, ch, line);
+                let (rt_px, rb_px) = side_extent(ribbon.rt, ribbon.rb, ch, line);
                 stroke_edge(
                     &mut img.pixels,
                     wu,
                     hu,
                     &shape,
-                    ribbon.lt * ch,
-                    ribbon.rt * ch,
+                    lt_px,
+                    rt_px,
                     border,
                     border_px,
                 );
@@ -389,8 +413,8 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
                     wu,
                     hu,
                     &shape,
-                    ribbon.lb * ch,
-                    ribbon.rb * ch,
+                    lb_px,
+                    rb_px,
                     border,
                     border_px,
                 );

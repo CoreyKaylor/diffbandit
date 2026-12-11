@@ -1,0 +1,15 @@
+[package]
+name = "diffbandit-vcs"
+description = "Unified Git and Jujutsu (jj) backend for DiffBandit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+diffbandit-diff = { path = "../diffbandit-diff" }
+
+[lints]
+workspace = true

@@ -15,16 +15,24 @@ Native Rust core engine, C/FFI bindings, and upcoming standalone terminal VCS & 
   - Ghostty macOS sRGB → Display P3 colorspace conversion
   - Pure-Rust RFC 1950/1951 zlib compressor & PNG encoder
   - Kitty Graphics Protocol encoder (`U+10EEEE` Unicode placeholders, 297 row/col diacritics, chunked direct & temp-file transmission, tmux DCS passthrough, DEC 2026 synchronized output)
+- **`diffbandit-vcs`** — Unified Git and Jujutsu (`jj`) backend (status, working-tree/staged/compare/range/commit diffs, commit log, file & hunk staging, discard, commit/amend).
+- **`diffbandit-tui`** — Standalone interactive `diffbandit` TUI binary (sidebar Files/Log panels, IntelliJ scroll-locked side-by-side diff, live Kitty bezier ribbons & clickable pixel-resolution minimaps, mouse support, commit modal, `$EDITOR` & `diffbandit.nvim` handoff).
 - **`diffbandit-ffi`** — C ABI shared/static library (`libdiffbandit_ffi`) enabling LuaJIT FFI consumption by [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and other languages.
 
-## Build, Test & Visual Showcase
+## Build, Test & Run
 
 ```sh
 cargo test
+cargo build --release
+
+# Run the standalone interactive TUI inside any Git or Jujutsu repo:
+./target/release/diffbandit
+./target/release/diffbandit log
+./target/release/diffbandit show HEAD
+./target/release/diffbandit diff left.rs right.rs
 
 # Live Kitty Graphics visual demo (Ghostty, Kitty, or tmux with allow-passthrough):
 cargo run --release -p diffbandit-gfx --example showcase
-cargo run --release -p diffbandit-gfx --example showcase -- --scroll-right 3 --active 5
 ```
 
 ## License

@@ -1,0 +1,499 @@
+//! Git CLI plumbing backend.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use diffbandit_diff::Hunk;
+
+use crate::{
+    is_binary_bytes, read_file_lossy, CommitInfo, DiffScope, FileEntry, FileStatus, LoadedDiff,
+    StageState,
+};
+
+fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to run git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git {:?} exited with {}", args, out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+fn run_git_str(root: &Path, args: &[&str]) -> Result<String, String> {
+    let bytes = run_git(root, args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn find_root(start: &Path) -> Result<PathBuf, String> {
+    let s = run_git_str(start, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(s.trim()))
+}
+
+pub fn current_branch(root: &Path) -> Option<String> {
+    if let Ok(b) = run_git_str(root, &["symbolic-ref", "--short", "HEAD"]) {
+        let t = b.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    run_git_str(root, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_base_branch(root: &Path) -> String {
+    if let Ok(s) = run_git_str(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    for candidate in ["main", "master"] {
+        if run_git(root, &["rev-parse", "--verify", "--quiet", candidate]).is_ok() {
+            return candidate.to_string();
+        }
+    }
+    "HEAD".to_string()
+}
+
+fn resolve_compare_base(root: &Path, base: Option<&str>, direct: bool) -> String {
+    let target = base
+        .map(String::from)
+        .unwrap_or_else(|| default_base_branch(root));
+    if direct {
+        return target;
+    }
+    run_git_str(root, &["merge-base", &target, "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or(target)
+}
+
+fn status_from_char(c: char) -> FileStatus {
+    match c {
+        'A' => FileStatus::Added,
+        'D' => FileStatus::Deleted,
+        'R' | 'C' => FileStatus::Renamed,
+        'U' => FileStatus::Conflicted,
+        '?' => FileStatus::Untracked,
+        _ => FileStatus::Modified,
+    }
+}
+
+fn parse_porcelain_v1_z(bytes: &[u8], staged_only: bool) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0).peekable();
+    while let Some(rec) = parts.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let x = rec[0] as char;
+        let y = rec[1] as char;
+        let path = String::from_utf8_lossy(&rec[3..]).into_owned();
+        let old_path = if matches!(x, 'R' | 'C') {
+            parts.next().map(|p| String::from_utf8_lossy(p).into_owned())
+        } else {
+            None
+        };
+
+        if x == '?' && y == '?' {
+            if !staged_only {
+                entries.push(FileEntry {
+                    path,
+                    old_path: None,
+                    status: FileStatus::Untracked,
+                    stage: StageState::Untracked,
+                });
+            }
+            continue;
+        }
+
+        let is_unmerged = matches!((x, y), ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D'));
+        let has_staged = x != ' ' && x != '?';
+        let has_unstaged = y != ' ' && y != '?';
+
+        if staged_only && !has_staged {
+            continue;
+        }
+
+        let status = if is_unmerged {
+            FileStatus::Conflicted
+        } else if staged_only {
+            status_from_char(x)
+        } else if has_unstaged {
+            status_from_char(y)
+        } else {
+            status_from_char(x)
+        };
+
+        let stage = if has_staged && has_unstaged {
+            StageState::Partial
+        } else if has_staged {
+            StageState::Staged
+        } else {
+            StageState::Unstaged
+        };
+
+        entries.push(FileEntry {
+            path,
+            old_path,
+            status,
+            stage,
+        });
+    }
+    entries
+}
+
+fn parse_name_status_z(bytes: &[u8]) -> Vec<FileEntry> {
+    let mut entries = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0);
+    while let Some(status_bytes) = parts.next() {
+        if status_bytes.is_empty() {
+            continue;
+        }
+        let status_str = String::from_utf8_lossy(status_bytes);
+        let first = status_str.chars().next().unwrap_or('M');
+        let status = status_from_char(first);
+        if matches!(first, 'R' | 'C') {
+            let Some(old_b) = parts.next() else { break };
+            let Some(new_b) = parts.next() else { break };
+            entries.push(FileEntry {
+                path: String::from_utf8_lossy(new_b).into_owned(),
+                old_path: Some(String::from_utf8_lossy(old_b).into_owned()),
+                status,
+                stage: StageState::ReadOnly,
+            });
+        } else {
+            let Some(path_b) = parts.next() else { break };
+            entries.push(FileEntry {
+                path: String::from_utf8_lossy(path_b).into_owned(),
+                old_path: None,
+                status,
+                stage: StageState::ReadOnly,
+            });
+        }
+    }
+    entries
+}
+
+pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, String> {
+    match scope {
+        DiffScope::WorkingTree => {
+            let out = run_git(root, &["status", "--porcelain=v1", "-z", "-uall"])?;
+            Ok(parse_porcelain_v1_z(&out, false))
+        }
+        DiffScope::Staged => {
+            let out = run_git(root, &["status", "--porcelain=v1", "-z"])?;
+            Ok(parse_porcelain_v1_z(&out, true))
+        }
+        DiffScope::Compare { base, direct } => {
+            let rev = resolve_compare_base(root, base.as_deref(), *direct);
+            let out = run_git(root, &["diff", "--name-status", "-z", "-M", &rev])?;
+            let mut entries = parse_name_status_z(&out);
+            for e in &mut entries {
+                e.stage = StageState::Unstaged;
+            }
+            // Include untracked files as well.
+            if let Ok(untracked) = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+                for p in untracked.split(|&b| b == 0) {
+                    if !p.is_empty() {
+                        entries.push(FileEntry {
+                            path: String::from_utf8_lossy(p).into_owned(),
+                            old_path: None,
+                            status: FileStatus::Untracked,
+                            stage: StageState::Untracked,
+                        });
+                    }
+                }
+            }
+            Ok(entries)
+        }
+        DiffScope::Range {
+            left,
+            right,
+            merge_base,
+        } => {
+            let range = if *merge_base {
+                format!("{left}...{right}")
+            } else {
+                format!("{left}..{right}")
+            };
+            let out = run_git(root, &["diff", "--name-status", "-z", "-M", &range])?;
+            Ok(parse_name_status_z(&out))
+        }
+        DiffScope::Commit(rev) => {
+            let out = run_git(
+                root,
+                &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "-M", "--root", rev],
+            )?;
+            Ok(parse_name_status_z(&out))
+        }
+        DiffScope::Files { .. } => Ok(Vec::new()),
+    }
+}
+
+fn read_git_object(root: &Path, spec: &str) -> (String, bool) {
+    match run_git(root, &["show", spec]) {
+        Ok(bytes) => {
+            if is_binary_bytes(&bytes) {
+                (format!("[binary blob: {} bytes]\n", bytes.len()), true)
+            } else {
+                (String::from_utf8_lossy(&bytes).into_owned(), false)
+            }
+        }
+        Err(_) => (String::new(), false),
+    }
+}
+
+pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<LoadedDiff, String> {
+    let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+    match scope {
+        DiffScope::WorkingTree => {
+            let (left_text, lb) = if entry.status == FileStatus::Untracked {
+                (String::new(), false)
+            } else {
+                read_git_object(root, &format!("HEAD:{left_path}"))
+            };
+            let full = root.join(&entry.path);
+            let (right_text, rb) = if entry.status == FileStatus::Deleted {
+                (String::new(), false)
+            } else {
+                read_file_lossy(&full)
+            };
+            Ok(LoadedDiff {
+                left_text,
+                right_text,
+                left_label: if entry.status == FileStatus::Untracked {
+                    format!("(untracked) {}", entry.path)
+                } else {
+                    format!("HEAD  {left_path}")
+                },
+                right_label: format!("worktree  {}", entry.path),
+                editable_path: full.exists().then_some(full),
+                is_binary: lb || rb,
+            })
+        }
+        DiffScope::Staged => {
+            let (left_text, lb) = read_git_object(root, &format!("HEAD:{left_path}"));
+            let (right_text, rb) = read_git_object(root, &format!(":{}", entry.path));
+            Ok(LoadedDiff {
+                left_text,
+                right_text,
+                left_label: format!("HEAD  {left_path}"),
+                right_label: format!("index  {}", entry.path),
+                editable_path: None,
+                is_binary: lb || rb,
+            })
+        }
+        DiffScope::Compare { base, direct } => {
+            let rev = resolve_compare_base(root, base.as_deref(), *direct);
+            let short = run_git_str(root, &["rev-parse", "--short", &rev])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| rev.clone());
+            let (left_text, lb) = if entry.status == FileStatus::Untracked {
+                (String::new(), false)
+            } else {
+                read_git_object(root, &format!("{rev}:{left_path}"))
+            };
+            let full = root.join(&entry.path);
+            let (right_text, rb) = read_file_lossy(&full);
+            Ok(LoadedDiff {
+                left_text,
+                right_text,
+                left_label: format!("{short}  {left_path}"),
+                right_label: format!("worktree  {}", entry.path),
+                editable_path: full.exists().then_some(full),
+                is_binary: lb || rb,
+            })
+        }
+        DiffScope::Range {
+            left,
+            right,
+            merge_base,
+        } => {
+            let left_rev = if *merge_base {
+                run_git_str(root, &["merge-base", left, right])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| left.clone())
+            } else {
+                left.clone()
+            };
+            let (left_text, lb) = read_git_object(root, &format!("{left_rev}:{left_path}"));
+            let (right_text, rb) = read_git_object(root, &format!("{right}:{}", entry.path));
+            Ok(LoadedDiff {
+                left_text,
+                right_text,
+                left_label: format!("{left}  {left_path}"),
+                right_label: format!("{right}  {}", entry.path),
+                editable_path: None,
+                is_binary: lb || rb,
+            })
+        }
+        DiffScope::Commit(rev) => {
+            let parent = format!("{rev}^");
+            let has_parent = run_git(root, &["rev-parse", "--verify", "--quiet", &parent]).is_ok();
+            let (left_text, lb) = if has_parent {
+                read_git_object(root, &format!("{parent}:{left_path}"))
+            } else {
+                (String::new(), false)
+            };
+            let (right_text, rb) = read_git_object(root, &format!("{rev}:{}", entry.path));
+            Ok(LoadedDiff {
+                left_text,
+                right_text,
+                left_label: if has_parent {
+                    format!("{rev}^  {left_path}")
+                } else {
+                    format!("(root)  {left_path}")
+                },
+                right_label: format!("{rev}  {}", entry.path),
+                editable_path: None,
+                is_binary: lb || rb,
+            })
+        }
+        DiffScope::Files { .. } => Err("file scope handled at repo level".to_string()),
+    }
+}
+
+pub fn list_commits(root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String> {
+    let max_arg = format!("-n{limit}");
+    let out = run_git_str(
+        root,
+        &[
+            "log",
+            &max_arg,
+            "--format=%H%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s%x1e",
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for rec in out.split('\x1e') {
+        let rec = rec.trim_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = rec.split('\x1f').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        commits.push(CommitInfo {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            age: parts[2].to_string(),
+            author: parts[3].to_string(),
+            refs: parts[4].to_string(),
+            subject: parts[5].to_string(),
+        });
+    }
+    Ok(commits)
+}
+
+pub fn toggle_stage_file(root: &Path, entry: &FileEntry) -> Result<String, String> {
+    match entry.stage {
+        StageState::Staged => {
+            // Unstage back to HEAD (or remove from index if repo has no commits yet).
+            if run_git(root, &["restore", "--staged", "--", &entry.path]).is_err() {
+                run_git(root, &["rm", "--cached", "-q", "--", &entry.path])?;
+            }
+            Ok(format!("Unstaged {}", entry.path))
+        }
+        StageState::Unstaged | StageState::Partial | StageState::Untracked => {
+            run_git(root, &["add", "--", &entry.path])?;
+            Ok(format!("Staged {}", entry.path))
+        }
+        StageState::ReadOnly => Err("read-only review: staging disabled".to_string()),
+    }
+}
+
+/// Apply a single hunk patch to the Git index (`git apply --cached`).
+pub fn apply_hunk_index(
+    root: &Path,
+    entry: &FileEntry,
+    hunk: &Hunk,
+    left_lines: &[String],
+    right_lines: &[String],
+    unstage: bool,
+) -> Result<String, String> {
+    if entry.stage == StageState::Untracked {
+        run_git(root, &["add", "--", &entry.path])?;
+        return Ok(format!("Staged untracked file {}", entry.path));
+    }
+
+    let old_start = hunk.left.start;
+    let new_start = hunk.right.start;
+
+    let mut patch = format!(
+        "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -{os},{oc} +{ns},{nc} @@\n",
+        p = entry.path,
+        os = old_start,
+        oc = hunk.left.count,
+        ns = new_start,
+        nc = hunk.right.count,
+    );
+    for i in hunk.left.start..(hunk.left.start + hunk.left.count) {
+        if let Some(line) = left_lines.get(i.saturating_sub(1)) {
+            patch.push('-');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    for i in hunk.right.start..(hunk.right.start + hunk.right.count) {
+        if let Some(line) = right_lines.get(i.saturating_sub(1)) {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .arg("apply")
+        .arg("--cached")
+        .arg("--unidiff-zero");
+    if unstage {
+        cmd.arg("--reverse");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn git apply: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .map_err(|e| format!("failed to feed patch: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    if out.status.success() {
+        Ok(if unstage {
+            format!("Unstaged hunk #{}", hunk.index)
+        } else {
+            format!("Staged hunk #{}", hunk.index)
+        })
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String, String> {
+    let mut args = vec!["commit", "-m", message];
+    if amend {
+        args.push("--amend");
+    }
+    let out = run_git_str(root, &args)?;
+    let first_line = out.lines().next().unwrap_or("Committed").trim();
+    Ok(first_line.to_string())
+}

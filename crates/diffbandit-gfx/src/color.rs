@@ -155,11 +155,16 @@ pub fn detect_image_colorspace(
     }
 }
 
-/// Fill + active-border colors for one semantic diff kind.
+/// Fill, active-border, and optional higher-contrast insertion-edge colors for
+/// one semantic diff kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RibbonColors {
     pub fill: Rgb,
     pub border: Option<Rgb>,
+    /// Optional higher-contrast color used at the thin insertion edge of an
+    /// add/delete ribbon (smoothly blending into `fill` along the bezier curve
+    /// so thin insertion lines stay crisp against dark terminal backgrounds).
+    pub insertion: Option<Rgb>,
 }
 
 /// Semantic color palette for add, delete, and change ribbons.
@@ -179,33 +184,41 @@ impl RibbonPalette {
                 add: RibbonColors {
                     fill: self.add.fill.to_display_p3(),
                     border: self.add.border.map(Rgb::to_display_p3),
+                    insertion: self.add.insertion.map(Rgb::to_display_p3),
                 },
                 delete: RibbonColors {
                     fill: self.delete.fill.to_display_p3(),
                     border: self.delete.border.map(Rgb::to_display_p3),
+                    insertion: self.delete.insertion.map(Rgb::to_display_p3),
                 },
                 change: RibbonColors {
                     fill: self.change.fill.to_display_p3(),
                     border: self.change.border.map(Rgb::to_display_p3),
+                    insertion: self.change.insertion.map(Rgb::to_display_p3),
                 },
             },
         }
     }
 
     /// Catppuccin Mocha-inspired dark semantic palette (great default for demos/TUIs).
+    /// Uses a single uniform color per kind across underline, insertion neck,
+    /// bezier ribbon, and target band for a completely fluid continuous flow.
     pub const fn dark_default() -> Self {
         Self {
             add: RibbonColors {
-                fill: Rgb::from_hex(0x2d4a3e),
-                border: Some(Rgb::from_hex(0xa6e3a1)),
+                fill: Rgb::from_hex(0x2b5942),
+                border: Some(Rgb::from_hex(0x2b5942)),
+                insertion: None,
             },
             delete: RibbonColors {
-                fill: Rgb::from_hex(0x4c2c38),
-                border: Some(Rgb::from_hex(0xf38ba8)),
+                fill: Rgb::from_hex(0x5e2e3d),
+                border: Some(Rgb::from_hex(0x5e2e3d)),
+                insertion: None,
             },
             change: RibbonColors {
-                fill: Rgb::from_hex(0x2a3b57),
-                border: Some(Rgb::from_hex(0x89b4fa)),
+                fill: Rgb::from_hex(0x2a4365),
+                border: Some(Rgb::from_hex(0x2a4365)),
+                insertion: None,
             },
         }
     }

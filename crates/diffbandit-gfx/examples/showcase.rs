@@ -20,8 +20,8 @@ use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
     detect_image_colorspace, kitty_core_cols, kitty_divider_px, marks_from_hunks, render_minimap,
     render_ribbons, ribbons_from_hunks, zlib, CellSize, ColorspacePreference, ImageColorspace,
-    MinimapPalette, MinimapSide, MinimapSpec, RenderSpec, Rgb, RibbonPalette, TerminalEnv,
-    Viewport, KITTY_DIVIDER_LINES,
+    InsertionLineSpec, MinimapPalette, MinimapSide, MinimapSpec, RenderSpec, Rgb, RibbonPalette,
+    TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
 };
 
 const LEFT_SAMPLE: &str = "\
@@ -246,8 +246,8 @@ fn render_code_cell(
     };
 
     let ul_color = anchor_ul.map(|k| match k {
-        HunkKind::Add => palette.add.fill,
-        HunkKind::Delete => palette.delete.fill,
+        HunkKind::Add => palette.add.insertion.unwrap_or(palette.add.fill),
+        HunkKind::Delete => palette.delete.insertion.unwrap_or(palette.delete.fill),
         HunkKind::Change => palette.change.fill,
     });
 
@@ -348,6 +348,10 @@ fn main() -> io::Result<()> {
     let img_palette = srgb_palette.convert(colorspace);
     let mut rspec = RenderSpec::new(gutter_cols, args.rows as u32, cell, img_palette);
     rspec.curve_w = Some(curve_w);
+    rspec.insertion_line = InsertionLineSpec {
+        thickness: 1.0 / 14.0,
+        offset: 1.0 / 18.0,
+    };
 
     let t_gfx = Instant::now();
     let ribbon_img = render_ribbons(&ribbons, &rspec);
@@ -493,8 +497,8 @@ fn main() -> io::Result<()> {
         out.push_str(&num_fg);
         if let Some(k) = l_ul {
             let uc = match k {
-                HunkKind::Add => srgb_palette.add.fill,
-                HunkKind::Delete => srgb_palette.delete.fill,
+                HunkKind::Add => srgb_palette.add.insertion.unwrap_or(srgb_palette.add.fill),
+                HunkKind::Delete => srgb_palette.delete.insertion.unwrap_or(srgb_palette.delete.fill),
                 HunkKind::Change => srgb_palette.change.fill,
             };
             out.push_str(&ul_sgr(uc));
@@ -517,8 +521,8 @@ fn main() -> io::Result<()> {
         out.push_str(&num_fg);
         if let Some(k) = r_ul {
             let uc = match k {
-                HunkKind::Add => srgb_palette.add.fill,
-                HunkKind::Delete => srgb_palette.delete.fill,
+                HunkKind::Add => srgb_palette.add.insertion.unwrap_or(srgb_palette.add.fill),
+                HunkKind::Delete => srgb_palette.delete.insertion.unwrap_or(srgb_palette.delete.fill),
                 HunkKind::Change => srgb_palette.change.fill,
             };
             out.push_str(&ul_sgr(uc));

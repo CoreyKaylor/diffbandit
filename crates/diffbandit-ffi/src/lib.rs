@@ -609,14 +609,17 @@ fn decode_render_spec(s: &DbRenderSpec) -> RenderSpec {
         add: RibbonColors {
             fill: s.add_fill.into(),
             border: (s.has_add_border != 0).then(|| s.add_border.into()),
+            insertion: None,
         },
         delete: RibbonColors {
             fill: s.del_fill.into(),
             border: (s.has_del_border != 0).then(|| s.del_border.into()),
+            insertion: None,
         },
         change: RibbonColors {
             fill: s.chg_fill.into(),
             border: (s.has_chg_border != 0).then(|| s.chg_border.into()),
+            insertion: None,
         },
     };
     if s.display_p3 != 0 {

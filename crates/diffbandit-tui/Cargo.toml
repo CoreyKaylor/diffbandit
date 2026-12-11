@@ -1,0 +1,22 @@
+[package]
+name = "diffbandit-tui"
+description = "Interactive terminal diff, merge, and Git/Jujutsu workbench powered by IntelliJ alignment and Kitty Graphics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "diffbandit"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.28"
+diffbandit-diff = { path = "../diffbandit-diff" }
+diffbandit-gfx = { path = "../diffbandit-gfx" }
+diffbandit-vcs = { path = "../diffbandit-vcs" }
+
+[lints]
+workspace = true

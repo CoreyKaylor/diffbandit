@@ -1,0 +1,2506 @@
+//! Interactive TUI application state, layout, rendering, Kitty image cache,
+//! mouse/keyboard handling (aligned with `diffbandit.nvim`), commit modal, and
+//! `$EDITOR` / `diffbandit.nvim` handoff.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use diffbandit_diff::{compute_hunks, text, DiffOptions, Hunk, HunkKind};
+use diffbandit_gfx::kitty::{self, TransmitOptions};
+use diffbandit_gfx::{
+    detect_image_colorspace, geometry_key, kitty_core_cols, kitty_divider_px, line_for_pixel_y,
+    marks_from_hunks, render_minimap, render_ribbons, ribbons_from_hunks, zlib, CellSize,
+    ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb, Ribbon,
+    TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
+};
+use diffbandit_vcs::{CommitInfo, DiffScope, FileEntry, LoadedDiff, Repo, VcsKind};
+
+use crate::cli::CliArgs;
+use crate::screen::{Rect, Screen, Style};
+use crate::scroll;
+use crate::syntax::{self, Lang};
+use crate::theme::Theme;
+
+const ID_RIBBONS: u32 = 0x0044_4211;
+const ID_MM_LEFT: u32 = 0x0044_4212;
+const ID_MM_RIGHT: u32 = 0x0044_4213;
+
+const SCROLLOFF: usize = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Sidebar,
+    Diff,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTab {
+    Files,
+    Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryDir {
+    Next,
+    Prev,
+}
+
+/// Requested external editor handoff (handled by `main.rs` which suspends raw mode).
+#[derive(Debug, Clone)]
+pub enum ExternalAction {
+    OpenEditor { path: PathBuf, line: usize },
+    OpenNvimDiff { root: PathBuf, scope: DiffScope, file: Option<String>, line: usize },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LayoutRects {
+    pub top_bar: Rect,
+    pub sidebar: Rect,
+    pub sidebar_body: Rect,
+    pub diff_header: Rect,
+    pub left_minimap: Rect,
+    pub left_code: Rect,
+    pub left_nums: Rect,
+    pub gutter: Rect,
+    pub right_nums: Rect,
+    pub right_code: Rect,
+    pub right_minimap: Rect,
+    pub bottom_bar: Rect,
+}
+
+#[derive(Default)]
+struct GfxCache {
+    ribbon_key: String,
+    left_mm_key: String,
+    right_mm_key: String,
+    transmitted_any: bool,
+}
+
+#[derive(Default)]
+pub struct CommitModal {
+    pub open: bool,
+    pub message: String,
+    pub amend: bool,
+}
+
+pub struct App {
+    pub repo: Option<Repo>,
+    pub scope: DiffScope,
+    pub base_scope: DiffScope,
+    pub entries: Vec<FileEntry>,
+    pub selected_file: usize,
+    pub sidebar_scroll: usize,
+
+    pub commits: Vec<CommitInfo>,
+    pub selected_commit: usize,
+    pub log_scroll: usize,
+
+    pub loaded: Option<LoadedDiff>,
+    pub left_lines: Vec<String>,
+    pub right_lines: Vec<String>,
+    pub hunks: Vec<Hunk>,
+    pub current_hunk: usize, // 1-based (0 = none)
+
+    pub left_topline: usize,  // 1-based
+    pub right_topline: usize, // 1-based
+    pub left_cursor: usize,   // 1-based
+    pub right_cursor: usize,  // 1-based
+    pub active_side: DiffSide,
+    pub hscroll: usize,
+    pub scroll_lock: bool,
+
+    pub focus: Focus,
+    pub sidebar_open: bool,
+    pub sidebar_tab: SidebarTab,
+    pub show_help: bool,
+    pub commit_modal: CommitModal,
+
+    pub use_kitty: bool,
+    pub in_tmux: bool,
+    pub colorspace: ImageColorspace,
+    pub cell: CellSize,
+    pub theme: Theme,
+    pub status_msg: String,
+    pub pending_keys: String,
+    pending_file_boundary: Option<(BoundaryDir, usize)>,
+    /// Cursor position `(left_cursor, right_cursor)` recorded when DiffBandit
+    /// jumped to `current_hunk`. While the cursor remains here, `]c`/`[c` step
+    /// sequentially from `current_hunk` without skipping; once moved away,
+    /// `]c`/`[c` jump to the next/previous hunk relative to the cursor.
+    chunk_anchor: Option<(usize, usize)>,
+    pub should_quit: bool,
+    pub pending_external: Option<ExternalAction>,
+
+    pub layout: LayoutRects,
+    pub visible_ribbons: Vec<Ribbon>,
+    gfx_cache: GfxCache,
+    screen: Screen,
+}
+
+impl App {
+    pub fn new(cli: CliArgs, cell: CellSize, in_tmux: bool, outer_term: Option<&str>) -> Result<Self, String> {
+        let env = TerminalEnv::from_process(outer_term);
+        let colorspace = detect_image_colorspace(cli.colorspace, env);
+
+        let (repo, scope) = match &cli.scope {
+            DiffScope::Files { .. } => (None, cli.scope.clone()),
+            _ => {
+                let cwd = std::env::current_dir().map_err(|e| format!("cwd error: {e}"))?;
+                let r = Repo::discover(&cwd)?;
+                (Some(r), cli.scope.clone())
+            }
+        };
+
+        let sidebar_open = !matches!(cli.scope, DiffScope::Files { .. });
+        let initial_focus = if sidebar_open {
+            Focus::Sidebar
+        } else {
+            Focus::Diff
+        };
+
+        let mut app = Self {
+            repo,
+            base_scope: scope.clone(),
+            scope,
+            entries: Vec::new(),
+            selected_file: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            hunks: Vec::new(),
+            current_hunk: 0,
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: initial_focus,
+            sidebar_open,
+            sidebar_tab: if cli.open_log {
+                SidebarTab::Log
+            } else {
+                SidebarTab::Files
+            },
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            use_kitty: !cli.force_cells,
+            in_tmux,
+            colorspace,
+            cell: cli.cell_px.unwrap_or(cell),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(80, 24),
+        };
+
+        app.refresh_all();
+        if cli.open_log && !app.commits.is_empty() {
+            app.focus = Focus::Sidebar;
+            app.select_commit(0);
+        }
+        Ok(app)
+    }
+
+    pub fn invalidate_gfx(&mut self) {
+        self.gfx_cache.ribbon_key.clear();
+        self.gfx_cache.left_mm_key.clear();
+        self.gfx_cache.right_mm_key.clear();
+    }
+
+    /// Kitty escape sequences to delete all active virtual images cleanly.
+    pub fn kitty_cleanup_seq(&mut self) -> String {
+        if !self.gfx_cache.transmitted_any {
+            return String::new();
+        }
+        self.gfx_cache.transmitted_any = false;
+        self.invalidate_gfx();
+        let cmds = vec![
+            kitty::delete(ID_RIBBONS),
+            kitty::delete(ID_MM_LEFT),
+            kitty::delete(ID_MM_RIGHT),
+        ];
+        if self.in_tmux {
+            kitty::wrap_tmux_all(&cmds)
+        } else {
+            cmds.concat()
+        }
+    }
+
+    pub fn refresh_all(&mut self) {
+        let prev_path = self.entries.get(self.selected_file).map(|e| e.path.clone());
+        if let Some(ref mut repo) = self.repo {
+            repo.refresh_branch();
+            match repo.list_commits(200) {
+                Ok(c) => self.commits = c,
+                Err(_) => self.commits.clear(),
+            }
+            match repo.list_entries(&self.scope) {
+                Ok(list) => self.entries = list,
+                Err(err) => {
+                    self.entries.clear();
+                    self.status_msg = format!("error: {err}");
+                }
+            }
+        } else if let DiffScope::Files { right, .. } = &self.scope {
+            self.entries = vec![FileEntry {
+                path: right.display().to_string(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Modified,
+                stage: diffbandit_vcs::StageState::ReadOnly,
+            }];
+        }
+
+        if let Some(prev) = prev_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == prev) {
+                self.selected_file = idx;
+            } else {
+                self.selected_file = self.selected_file.min(self.entries.len().saturating_sub(1));
+            }
+        } else {
+            self.selected_file = 0;
+        }
+
+        self.load_selected_file(false);
+    }
+
+    pub fn load_selected_file(&mut self, preserve_scroll: bool) {
+        let Some(entry) = self.entries.get(self.selected_file).cloned() else {
+            self.loaded = None;
+            self.left_lines.clear();
+            self.right_lines.clear();
+            self.hunks.clear();
+            self.current_hunk = 0;
+            self.invalidate_gfx();
+            return;
+        };
+
+        let res = match (&self.repo, &self.scope) {
+            (Some(repo), _) => repo.load_diff(&self.scope, &entry),
+            (None, DiffScope::Files { left, right }) => diffbandit_vcs::load_file_pair(left, right),
+            _ => Err("no repository".to_string()),
+        };
+
+        match res {
+            Ok(loaded) => {
+                let (ll, _) = text::decode(&loaded.left_text);
+                let (rl, _) = text::decode(&loaded.right_text);
+                let hunks = compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
+                self.left_lines = ll;
+                self.right_lines = rl;
+                self.hunks = hunks;
+                self.loaded = Some(loaded);
+
+                // Default to right pane unless right is empty (deleted file).
+                self.active_side = if self.right_lines.is_empty() && !self.left_lines.is_empty() {
+                    DiffSide::Left
+                } else {
+                    DiffSide::Right
+                };
+
+                if !preserve_scroll {
+                    self.hscroll = 0;
+                    if !self.hunks.is_empty() {
+                        self.current_hunk = 1;
+                        self.jump_to_current_hunk();
+                    } else {
+                        self.current_hunk = 0;
+                        self.left_topline = 1;
+                        self.right_topline = 1;
+                        self.left_cursor = 1;
+                        self.right_cursor = 1;
+                    }
+                } else {
+                    self.clamp_cursors_and_toplines();
+                    if self.hunks.is_empty() {
+                        self.current_hunk = 0;
+                    } else if self.current_hunk == 0 || self.current_hunk > self.hunks.len() {
+                        self.current_hunk = 1;
+                    }
+                }
+                self.invalidate_gfx();
+            }
+            Err(err) => {
+                self.status_msg = format!("load error: {err}");
+            }
+        }
+    }
+
+    fn clamp_cursors_and_toplines(&mut self) {
+        let lmax = self.left_lines.len().max(1);
+        let rmax = self.right_lines.len().max(1);
+        self.left_topline = self.left_topline.clamp(1, lmax);
+        self.right_topline = self.right_topline.clamp(1, rmax);
+        self.left_cursor = self.left_cursor.clamp(1, lmax);
+        self.right_cursor = self.right_cursor.clamp(1, rmax);
+    }
+
+    fn select_commit(&mut self, index: usize) {
+        if index >= self.commits.len() {
+            return;
+        }
+        self.selected_commit = index;
+        let hash = self.commits[index].hash.clone();
+        self.scope = DiffScope::Commit(hash);
+        if let Some(ref repo) = self.repo {
+            match repo.list_entries(&self.scope) {
+                Ok(list) => {
+                    self.entries = list;
+                    self.selected_file = 0;
+                    self.load_selected_file(false);
+                }
+                Err(e) => self.status_msg = format!("commit load error: {e}"),
+            }
+        }
+    }
+
+    fn viewport_rows(&self) -> usize {
+        let h = self.layout.left_code.h as usize;
+        if h == 0 {
+            24
+        } else {
+            h
+        }
+    }
+
+    fn jump_to_current_hunk(&mut self) {
+        let Some(h) = self.hunks.get(self.current_hunk.saturating_sub(1)) else {
+            return;
+        };
+        let rows = self.viewport_rows();
+        let (lt, rt) = scroll::align_for_hunk(h, rows, self.left_lines.len(), self.right_lines.len());
+        self.left_topline = lt;
+        self.right_topline = rt;
+        self.left_cursor = h.left.start.clamp(1, self.left_lines.len().max(1));
+        self.right_cursor = h.right.start.clamp(1, self.right_lines.len().max(1));
+        self.chunk_anchor = Some((self.left_cursor, self.right_cursor));
+    }
+
+    fn hunk_target_from_cursor(&self, dir: BoundaryDir) -> Option<usize> {
+        // When still sitting at the last jumped-to hunk's anchor (or driving from
+        // the panel without scrolling away), step strictly sequentially from
+        // `current_hunk` so no hunk is ever skipped.
+        if self.chunk_anchor == Some((self.left_cursor, self.right_cursor)) {
+            return None;
+        }
+        let use_left = self.active_side == DiffSide::Left || self.right_lines.is_empty();
+        let cursor = if use_left {
+            self.left_cursor
+        } else {
+            self.right_cursor
+        };
+        let hunk_row = |h: &Hunk| -> usize {
+            let side = if use_left { h.left } else { h.right };
+            if side.count > 0 {
+                side.start
+            } else {
+                (side.start + 1).max(1)
+            }
+        };
+
+        match dir {
+            BoundaryDir::Next => {
+                for h in &self.hunks {
+                    if hunk_row(h) > cursor {
+                        return Some(h.index);
+                    }
+                }
+                Some(self.hunks.len() + 1)
+            }
+            BoundaryDir::Prev => {
+                for h in self.hunks.iter().rev() {
+                    if hunk_row(h) < cursor {
+                        return Some(h.index);
+                    }
+                }
+                Some(0)
+            }
+        }
+    }
+
+    fn confirm_file_boundary(&mut self, dir: BoundaryDir) {
+        if self.entries.len() <= 1 {
+            self.pending_file_boundary = None;
+            self.status_msg = match dir {
+                BoundaryDir::Next => "already at last hunk".to_string(),
+                BoundaryDir::Prev => "already at first hunk".to_string(),
+            };
+            return;
+        }
+
+        let target = match dir {
+            BoundaryDir::Next => {
+                if self.selected_file + 1 >= self.entries.len() {
+                    self.pending_file_boundary = None;
+                    self.status_msg = "already at last changed file".to_string();
+                    return;
+                }
+                self.selected_file + 1
+            }
+            BoundaryDir::Prev => {
+                if self.selected_file == 0 {
+                    self.pending_file_boundary = None;
+                    self.status_msg = "already at first changed file".to_string();
+                    return;
+                }
+                self.selected_file - 1
+            }
+        };
+
+        if self.pending_file_boundary == Some((dir, self.selected_file)) {
+            self.pending_file_boundary = None;
+            self.selected_file = target;
+            self.load_selected_file(false);
+            if dir == BoundaryDir::Prev && !self.hunks.is_empty() {
+                self.current_hunk = self.hunks.len();
+                self.jump_to_current_hunk();
+            }
+            return;
+        }
+
+        self.pending_file_boundary = Some((dir, self.selected_file));
+        self.status_msg = match dir {
+            BoundaryDir::Next => {
+                "end of this file; press ]c again for next changed file".to_string()
+            }
+            BoundaryDir::Prev => {
+                "start of this file; press [c again for previous changed file".to_string()
+            }
+        };
+    }
+
+    fn next_hunk(&mut self) {
+        if self.hunks.is_empty() {
+            self.confirm_file_boundary(BoundaryDir::Next);
+            return;
+        }
+        if let Some(target) = self.hunk_target_from_cursor(BoundaryDir::Next) {
+            if target <= self.hunks.len() {
+                self.pending_file_boundary = None;
+                self.current_hunk = target;
+                self.jump_to_current_hunk();
+                return;
+            }
+            self.confirm_file_boundary(BoundaryDir::Next);
+            return;
+        }
+        if self.current_hunk >= self.hunks.len() {
+            self.confirm_file_boundary(BoundaryDir::Next);
+            return;
+        }
+        self.pending_file_boundary = None;
+        self.current_hunk += 1;
+        self.jump_to_current_hunk();
+    }
+
+    fn prev_hunk(&mut self) {
+        if self.hunks.is_empty() {
+            self.confirm_file_boundary(BoundaryDir::Prev);
+            return;
+        }
+        if let Some(target) = self.hunk_target_from_cursor(BoundaryDir::Prev) {
+            if target >= 1 {
+                self.pending_file_boundary = None;
+                self.current_hunk = target;
+                self.jump_to_current_hunk();
+                return;
+            }
+            self.confirm_file_boundary(BoundaryDir::Prev);
+            return;
+        }
+        if self.current_hunk <= 1 {
+            self.confirm_file_boundary(BoundaryDir::Prev);
+            return;
+        }
+        self.pending_file_boundary = None;
+        self.current_hunk -= 1;
+        self.jump_to_current_hunk();
+    }
+
+    fn next_file(&mut self) {
+        self.pending_file_boundary = None;
+        if self.entries.is_empty() {
+            return;
+        }
+        if self.selected_file + 1 >= self.entries.len() {
+            self.status_msg = "already at last changed file".to_string();
+            return;
+        }
+        self.selected_file += 1;
+        self.load_selected_file(false);
+    }
+
+    fn prev_file(&mut self) {
+        self.pending_file_boundary = None;
+        if self.entries.is_empty() {
+            return;
+        }
+        if self.selected_file == 0 {
+            self.status_msg = "already at first changed file".to_string();
+            return;
+        }
+        self.selected_file -= 1;
+        self.load_selected_file(false);
+    }
+
+    fn align_top(&mut self) {
+        self.left_topline = 1;
+        self.right_topline = 1;
+        self.left_cursor = 1;
+        self.right_cursor = 1;
+        self.update_active_hunk_from_cursor();
+    }
+
+    fn align_bottom(&mut self) {
+        let rows = self.viewport_rows();
+        let lmax = self.left_lines.len().max(1);
+        let rmax = self.right_lines.len().max(1);
+        self.left_cursor = lmax;
+        self.right_cursor = rmax;
+        self.left_topline = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        self.right_topline = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        self.update_active_hunk_from_cursor();
+    }
+
+    /// `]s`: snap the opposite pane so it aligns with the active pane's cursor line.
+    fn snap_other_pane(&mut self) {
+        let is_left = self.active_side == DiffSide::Left;
+        let (src_cursor, src_top, dst_max) = if is_left {
+            (self.left_cursor, self.left_topline, self.right_lines.len().max(1))
+        } else {
+            (self.right_cursor, self.right_topline, self.left_lines.len().max(1))
+        };
+        let screen_row = src_cursor.saturating_sub(src_top);
+        let mapped = scroll::map_line(&self.hunks, src_cursor as f64, is_left, dst_max) as usize;
+        let new_other_top = mapped.saturating_sub(screen_row).clamp(1, dst_max);
+        if is_left {
+            self.right_cursor = mapped;
+            self.right_topline = new_other_top;
+        } else {
+            self.left_cursor = mapped;
+            self.left_topline = new_other_top;
+        }
+    }
+
+    /// Move the cursor inside the active diff pane by `delta` lines (j = +1 down,
+    /// k = -1 up), scrolling the viewport with `SCROLLOFF` and syncing the
+    /// opposite pane when `scroll_lock` is enabled.
+    fn move_diff_cursor(&mut self, delta: isize) {
+        let is_left = self.active_side == DiffSide::Left;
+        let rows = self.viewport_rows();
+        let (cur, top, max_l) = if is_left {
+            (self.left_cursor, self.left_topline, self.left_lines.len().max(1))
+        } else {
+            (self.right_cursor, self.right_topline, self.right_lines.len().max(1))
+        };
+
+        let next_cur = (cur as isize + delta).clamp(1, max_l as isize) as usize;
+        let eff_off = SCROLLOFF.min(rows / 2);
+        let mut next_top = top;
+        if next_cur < next_top + eff_off {
+            next_top = next_cur.saturating_sub(eff_off).max(1);
+        } else if next_cur + eff_off >= next_top + rows {
+            let max_top = max_l.saturating_sub(rows.saturating_sub(1)).max(1);
+            next_top = (next_cur + eff_off + 1).saturating_sub(rows).clamp(1, max_top);
+        }
+
+        let top_changed = next_top != top;
+        if is_left {
+            self.left_cursor = next_cur;
+            self.left_topline = next_top;
+        } else {
+            self.right_cursor = next_cur;
+            self.right_topline = next_top;
+        }
+
+        if self.scroll_lock {
+            let other_max = if is_left {
+                self.right_lines.len().max(1)
+            } else {
+                self.left_lines.len().max(1)
+            };
+            let mapped_cur =
+                scroll::map_line(&self.hunks, next_cur as f64, is_left, other_max) as usize;
+            if is_left {
+                self.right_cursor = mapped_cur;
+            } else {
+                self.left_cursor = mapped_cur;
+            }
+            if top_changed {
+                let delta_other = scroll::locked_delta(&self.hunks, top, next_top, is_left, other_max);
+                if is_left {
+                    self.right_topline =
+                        (self.right_topline as isize + delta_other).clamp(1, other_max as isize)
+                            as usize;
+                } else {
+                    self.left_topline =
+                        (self.left_topline as isize + delta_other).clamp(1, other_max as isize)
+                            as usize;
+                }
+            }
+        }
+
+        self.update_active_hunk_from_cursor();
+    }
+
+    /// Scroll a diff viewport directly (used by mouse wheel, `Ctrl-d`/`Ctrl-u`,
+    /// `PageDown`/`PageUp`, and panel `J`/`K`).
+    fn scroll_side(&mut self, delta: isize, is_left: bool) {
+        let rows = self.viewport_rows();
+        let (primary, other, primary_max, other_max) = if is_left {
+            (
+                self.left_topline,
+                self.right_topline,
+                self.left_lines.len().max(1),
+                self.right_lines.len().max(1),
+            )
+        } else {
+            (
+                self.right_topline,
+                self.left_topline,
+                self.right_lines.len().max(1),
+                self.left_lines.len().max(1),
+            )
+        };
+        let next = (primary as isize + delta).clamp(1, primary_max as isize) as usize;
+        let actual_delta = next as isize - primary as isize;
+        let next_other = if self.scroll_lock {
+            let delta_other = scroll::locked_delta(&self.hunks, primary, next, is_left, other_max);
+            (other as isize + delta_other).clamp(1, other_max as isize) as usize
+        } else {
+            other
+        };
+
+        if is_left {
+            self.left_topline = next;
+            self.left_cursor = (self.left_cursor as isize + actual_delta)
+                .clamp(next as isize, (next + rows.saturating_sub(1)).min(primary_max) as isize)
+                as usize;
+            self.right_topline = next_other;
+            if self.scroll_lock {
+                self.right_cursor =
+                    scroll::map_line(&self.hunks, self.left_cursor as f64, true, other_max) as usize;
+            }
+        } else {
+            self.right_topline = next;
+            self.right_cursor = (self.right_cursor as isize + actual_delta)
+                .clamp(next as isize, (next + rows.saturating_sub(1)).min(primary_max) as isize)
+                as usize;
+            self.left_topline = next_other;
+            if self.scroll_lock {
+                self.left_cursor =
+                    scroll::map_line(&self.hunks, self.right_cursor as f64, false, other_max)
+                        as usize;
+            }
+        }
+        self.update_active_hunk_from_cursor();
+    }
+
+    fn update_active_hunk_from_cursor(&mut self) {
+        // User scrolled or moved cursor manually: detach from last hunk-jump anchor
+        // so the next ]c/[c steps cleanly from the cursor position without skipping!
+        self.chunk_anchor = None;
+        if self.hunks.is_empty() {
+            return;
+        }
+        let is_left = self.active_side == DiffSide::Left || self.right_lines.is_empty();
+        let cur = if is_left {
+            self.left_cursor
+        } else {
+            self.right_cursor
+        };
+        // Only highlight a hunk as active when the cursor actually enters it.
+        for h in &self.hunks {
+            let side = if is_left { h.left } else { h.right };
+            if side.count > 0 && cur >= side.start && cur < side.start + side.count {
+                self.current_hunk = h.index;
+                return;
+            }
+            if side.count == 0 && cur == side.start.max(1) {
+                self.current_hunk = h.index;
+                return;
+            }
+        }
+    }
+
+    fn toggle_stage(&mut self) {
+        let Some(ref repo) = self.repo else {
+            self.status_msg = "Not in a repository".to_string();
+            return;
+        };
+        let Some(entry) = self.entries.get(self.selected_file).cloned() else {
+            return;
+        };
+
+        if self.focus == Focus::Sidebar || self.hunks.is_empty() {
+            match repo.toggle_stage_file(&entry) {
+                Ok(msg) => {
+                    self.status_msg = msg;
+                    self.refresh_all();
+                }
+                Err(e) => self.status_msg = format!("stage error: {e}"),
+            }
+        } else if let Some(hunk) = self.hunks.get(self.current_hunk.saturating_sub(1)).cloned() {
+            let unstage = matches!(self.scope, DiffScope::Staged);
+            match repo.stage_hunk(&entry, &hunk, &self.left_lines, &self.right_lines, unstage) {
+                Ok(msg) => {
+                    self.status_msg = msg;
+                    self.refresh_all();
+                }
+                Err(e) => self.status_msg = format!("hunk stage error: {e}"),
+            }
+        }
+    }
+
+    fn apply_left_hunk(&mut self) {
+        if self.scope.is_read_only() {
+            self.status_msg = "Read-only review: cannot apply hunk".to_string();
+            return;
+        }
+        let Some(ref repo) = self.repo else { return };
+        let Some(ref loaded) = self.loaded else { return };
+        let Some(ref path) = loaded.editable_path else {
+            self.status_msg = "No editable working-tree file".to_string();
+            return;
+        };
+        let Some(hunk) = self.hunks.get(self.current_hunk.saturating_sub(1)).cloned() else {
+            return;
+        };
+        match repo.apply_left_hunk_to_file(path, &hunk, &self.left_lines, &loaded.right_text) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("apply error: {e}"),
+        }
+    }
+
+    fn trigger_editor(&mut self, nvim_diff: bool) {
+        let line = if self.focus == Focus::Diff {
+            self.right_cursor.max(1)
+        } else {
+            self.hunks
+                .get(self.current_hunk.saturating_sub(1))
+                .map_or(self.right_cursor.max(1), |h| h.right.start.max(1))
+        };
+
+        if nvim_diff {
+            let root = self
+                .repo
+                .as_ref()
+                .map(|r| r.root.clone())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let file = self.entries.get(self.selected_file).map(|e| e.path.clone());
+            self.pending_external = Some(ExternalAction::OpenNvimDiff {
+                root,
+                scope: self.scope.clone(),
+                file,
+                line,
+            });
+            return;
+        }
+
+        if let Some(path) = self.loaded.as_ref().and_then(|l| l.editable_path.clone()) {
+            self.pending_external = Some(ExternalAction::OpenEditor { path, line });
+        } else {
+            self.status_msg = "Current diff has no editable file on disk".to_string();
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return;
+        }
+
+        // Commit modal captures all input while open.
+        if self.commit_modal.open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.commit_modal.open = false;
+                }
+                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.commit_modal.amend = !self.commit_modal.amend;
+                }
+                KeyCode::Enter => {
+                    let msg = self.commit_modal.message.clone();
+                    let amend = self.commit_modal.amend;
+                    if let Some(ref repo) = self.repo {
+                        match repo.commit(&msg, amend) {
+                            Ok(summary) => {
+                                self.commit_modal.open = false;
+                                self.commit_modal.message.clear();
+                                self.commit_modal.amend = false;
+                                self.status_msg = summary;
+                                self.refresh_all();
+                            }
+                            Err(e) => self.status_msg = format!("commit failed: {e}"),
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.commit_modal.message.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.commit_modal.message.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if self.show_help {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                self.show_help = false;
+                self.invalidate_gfx();
+            }
+            return;
+        }
+
+        // Clear pending boundary confirmation on any unrelated key.
+        if !matches!(key.code, KeyCode::Char(']' | '[' | 'c')) {
+            self.pending_file_boundary = None;
+        }
+
+        // Handle pending multi-key sequences (`]c`, `[c`, `]f`, `[f`, `]d`, `[d`, `]s`,
+        // `gg`, `gf`, `g?`, `gzp`, `gzk`, `>>`, `cc`, `<C-w>h/l/w`).
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "]c" => {
+                        self.next_hunk();
+                        return;
+                    }
+                    "[c" => {
+                        self.prev_hunk();
+                        return;
+                    }
+                    "]f" => {
+                        self.next_file();
+                        return;
+                    }
+                    "[f" => {
+                        self.prev_file();
+                        return;
+                    }
+                    "]d" => {
+                        self.align_bottom();
+                        return;
+                    }
+                    "[d" => {
+                        self.align_top();
+                        return;
+                    }
+                    "]s" => {
+                        self.snap_other_pane();
+                        return;
+                    }
+                    "gg" => {
+                        if self.focus == Focus::Sidebar {
+                            match self.sidebar_tab {
+                                SidebarTab::Files => {
+                                    self.selected_file = 0;
+                                    self.load_selected_file(false);
+                                }
+                                SidebarTab::Log => self.select_commit(0),
+                            }
+                        } else {
+                            self.align_top();
+                        }
+                        return;
+                    }
+                    "gf" => {
+                        self.trigger_editor(false);
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "gz" => {
+                        self.pending_keys = seq;
+                        return;
+                    }
+                    "gzp" => {
+                        self.sidebar_open = !self.sidebar_open;
+                        if !self.sidebar_open {
+                            self.focus = Focus::Diff;
+                        }
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    "gzk" => {
+                        self.use_kitty = !self.use_kitty;
+                        self.status_msg = if self.use_kitty {
+                            "Renderer: Kitty Graphics bezier ribbons + pixel minimap".to_string()
+                        } else {
+                            "Renderer: Unicode cell fallback".to_string()
+                        };
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    ">>" => {
+                        self.apply_left_hunk();
+                        return;
+                    }
+                    "cc" => {
+                        if self.repo.is_some() {
+                            self.commit_modal.open = true;
+                        }
+                        return;
+                    }
+                    "\x17h" => {
+                        if self.focus == Focus::Diff && self.active_side == DiffSide::Right {
+                            self.active_side = DiffSide::Left;
+                        } else if self.sidebar_open {
+                            self.focus = Focus::Sidebar;
+                        }
+                        return;
+                    }
+                    "\x17l" => {
+                        if self.focus == Focus::Sidebar {
+                            self.focus = Focus::Diff;
+                            self.active_side = DiffSide::Left;
+                        } else {
+                            self.active_side = DiffSide::Right;
+                        }
+                        return;
+                    }
+                    "\x17w" => {
+                        if self.focus == Focus::Sidebar {
+                            self.focus = Focus::Diff;
+                        } else {
+                            self.active_side = match self.active_side {
+                                DiffSide::Left => DiffSide::Right,
+                                DiffSide::Right => DiffSide::Left,
+                            };
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        // Ctrl-w window prefix (matches Vim/Neovim pane switching)
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char(p @ (']' | '[' | 'g' | '>' | 'c')) => {
+                self.pending_keys.push(p);
+            }
+            KeyCode::Tab => {
+                if self.sidebar_open {
+                    self.focus = match self.focus {
+                        Focus::Sidebar => Focus::Diff,
+                        Focus::Diff => Focus::Sidebar,
+                    };
+                } else {
+                    self.active_side = match self.active_side {
+                        DiffSide::Left => DiffSide::Right,
+                        DiffSide::Right => DiffSide::Left,
+                    };
+                }
+            }
+            KeyCode::Char('C') => {
+                if self.repo.is_some() {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Files;
+                    self.focus = Focus::Sidebar;
+                    self.invalidate_gfx();
+                }
+            }
+            KeyCode::Char('L') => {
+                if self.repo.is_some() {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Log;
+                    self.focus = Focus::Sidebar;
+                    if !self.commits.is_empty() {
+                        self.select_commit(self.selected_commit);
+                    }
+                    self.invalidate_gfx();
+                }
+            }
+            KeyCode::Char('1') => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') => {
+                if self.repo.is_some() {
+                    self.sidebar_open = true;
+                    self.sidebar_tab = SidebarTab::Log;
+                    self.focus = Focus::Sidebar;
+                    if !self.commits.is_empty() {
+                        self.select_commit(self.selected_commit);
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                self.scroll_lock = !self.scroll_lock;
+                self.status_msg = if self.scroll_lock {
+                    "Scroll lock: ON".to_string()
+                } else {
+                    "Scroll lock: OFF (scroll left/right independently to see bezier curves stretch)"
+                        .to_string()
+                };
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed repository".to_string();
+            }
+            KeyCode::Char(' ') => self.toggle_stage(),
+            KeyCode::Char('E') => self.trigger_editor(true),
+            // Navigation: matches diffbandit.nvim!
+            // - In panel: j/k move file/commit selection; J/K scroll previewed diff half a page!
+            // - In diff:  j/k move cursor line down/up (scrolling with scrolloff); Ctrl-d/u half-page!
+            KeyCode::Char('j') | KeyCode::Down => match self.focus {
+                Focus::Sidebar => self.sidebar_move(1),
+                Focus::Diff => self.move_diff_cursor(1),
+            },
+            KeyCode::Char('k') | KeyCode::Up => match self.focus {
+                Focus::Sidebar => self.sidebar_move(-1),
+                Focus::Diff => self.move_diff_cursor(-1),
+            },
+            KeyCode::Char('J') => {
+                let half = (self.viewport_rows() / 2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(half, is_left);
+            }
+            KeyCode::Char('K') => {
+                let half = (self.viewport_rows() / 2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(-half, is_left);
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (self.viewport_rows() / 2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(half, is_left);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (self.viewport_rows() / 2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(-half, is_left);
+            }
+            KeyCode::PageDown => {
+                let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(page, is_left);
+            }
+            KeyCode::PageUp => {
+                let page = self.viewport_rows().saturating_sub(2).max(1) as isize;
+                let is_left = self.active_side == DiffSide::Left;
+                self.scroll_side(-page, is_left);
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.hscroll = self.hscroll.saturating_sub(4);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.hscroll += 4;
+            }
+            KeyCode::Char('G') => {
+                if self.focus == Focus::Sidebar {
+                    match self.sidebar_tab {
+                        SidebarTab::Files => {
+                            if !self.entries.is_empty() {
+                                self.selected_file = self.entries.len() - 1;
+                                self.load_selected_file(false);
+                            }
+                        }
+                        SidebarTab::Log => {
+                            if !self.commits.is_empty() {
+                                self.select_commit(self.commits.len() - 1);
+                            }
+                        }
+                    }
+                } else {
+                    self.align_bottom();
+                }
+            }
+            KeyCode::Enter if self.focus == Focus::Sidebar => {
+                if self.sidebar_tab == SidebarTab::Log {
+                    self.sidebar_tab = SidebarTab::Files;
+                } else {
+                    self.focus = Focus::Diff;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sidebar_move(&mut self, delta: isize) {
+        match self.sidebar_tab {
+            SidebarTab::Files => {
+                if self.entries.is_empty() {
+                    return;
+                }
+                let next = (self.selected_file as isize + delta)
+                    .clamp(0, self.entries.len() as isize - 1) as usize;
+                if next != self.selected_file {
+                    self.selected_file = next;
+                    self.load_selected_file(false);
+                }
+            }
+            SidebarTab::Log => {
+                if self.commits.is_empty() {
+                    return;
+                }
+                let next = (self.selected_commit as isize + delta)
+                    .clamp(0, self.commits.len() as isize - 1) as usize;
+                if next != self.selected_commit {
+                    self.select_commit(next);
+                }
+            }
+        }
+    }
+
+    pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        if self.commit_modal.open || self.show_help {
+            return;
+        }
+        let col = ev.column;
+        let row = ev.row;
+
+        match ev.kind {
+            MouseEventKind::ScrollDown => {
+                if self.sidebar_open && self.layout.sidebar.contains(col, row) {
+                    self.sidebar_move(1);
+                } else if self.layout.left_code.contains(col, row)
+                    || self.layout.left_nums.contains(col, row)
+                    || self.layout.left_minimap.contains(col, row)
+                {
+                    self.scroll_side(3, true);
+                } else {
+                    self.scroll_side(3, false);
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if self.sidebar_open && self.layout.sidebar.contains(col, row) {
+                    self.sidebar_move(-1);
+                } else if self.layout.left_code.contains(col, row)
+                    || self.layout.left_nums.contains(col, row)
+                    || self.layout.left_minimap.contains(col, row)
+                {
+                    self.scroll_side(-3, true);
+                } else {
+                    self.scroll_side(-3, false);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
+                // Click/drag left pixel minimap
+                if self.layout.left_minimap.contains(col, row) {
+                    let rel_row = (row - self.layout.left_minimap.y) as u32;
+                    let py = rel_row * self.cell.h + self.cell.h / 2;
+                    let height_px = (self.layout.left_minimap.h as u32) * self.cell.h;
+                    let target = line_for_pixel_y(py, height_px, self.left_lines.len());
+                    let half = self.viewport_rows() / 3;
+                    let delta = target.saturating_sub(half).max(1) as isize - self.left_topline as isize;
+                    self.scroll_side(delta, true);
+                    self.left_cursor = target;
+                    return;
+                }
+                // Click/drag right pixel minimap
+                if self.layout.right_minimap.contains(col, row) {
+                    let rel_row = (row - self.layout.right_minimap.y) as u32;
+                    let py = rel_row * self.cell.h + self.cell.h / 2;
+                    let height_px = (self.layout.right_minimap.h as u32) * self.cell.h;
+                    let target = line_for_pixel_y(py, height_px, self.right_lines.len());
+                    let half = self.viewport_rows() / 3;
+                    let delta = target.saturating_sub(half).max(1) as isize - self.right_topline as isize;
+                    self.scroll_side(delta, false);
+                    self.right_cursor = target;
+                    return;
+                }
+                if ev.kind == MouseEventKind::Down(MouseButton::Left) {
+                    // Click sidebar item
+                    if self.sidebar_open && self.layout.sidebar_body.contains(col, row) {
+                        self.focus = Focus::Sidebar;
+                        let offset = (row - self.layout.sidebar_body.y) as usize;
+                        match self.sidebar_tab {
+                            SidebarTab::Files => {
+                                let idx = self.sidebar_scroll + offset;
+                                if idx < self.entries.len() {
+                                    self.selected_file = idx;
+                                    self.load_selected_file(false);
+                                }
+                            }
+                            SidebarTab::Log => {
+                                let idx = self.log_scroll + offset;
+                                if idx < self.commits.len() {
+                                    self.select_commit(idx);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    // Click a ribbon in the center bezier gutter to activate that hunk!
+                    if self.layout.gutter.contains(col, row) {
+                        self.focus = Focus::Diff;
+                        let ry = (row - self.layout.gutter.y) as f64 + 0.5;
+                        for r in self.visible_ribbons.iter().rev() {
+                            let top = r.lt.min(r.rt) - 0.5;
+                            let bot = r.lb.max(r.rb) + 0.5;
+                            if ry >= top && ry <= bot {
+                                self.current_hunk = r.chunk;
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    // Click left code pane -> focus left & set cursor line
+                    if self.layout.left_code.contains(col, row)
+                        || self.layout.left_nums.contains(col, row)
+                    {
+                        self.focus = Focus::Diff;
+                        self.active_side = DiffSide::Left;
+                        let clicked = self.left_topline + (row - self.layout.left_code.y) as usize;
+                        self.left_cursor = clicked.clamp(1, self.left_lines.len().max(1));
+                        self.update_active_hunk_from_cursor();
+                        return;
+                    }
+                    // Click right code pane -> focus right & set cursor line
+                    if self.layout.right_code.contains(col, row)
+                        || self.layout.right_nums.contains(col, row)
+                    {
+                        self.focus = Focus::Diff;
+                        self.active_side = DiffSide::Right;
+                        let clicked = self.right_topline + (row - self.layout.right_code.y) as usize;
+                        self.right_cursor = clicked.clamp(1, self.right_lines.len().max(1));
+                        self.update_active_hunk_from_cursor();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn compute_layout(&mut self, width: u16, height: u16) {
+        let top_bar = Rect::new(0, 0, width, 1);
+        let bottom_bar = Rect::new(0, height.saturating_sub(1), width, 1);
+        let body_y = 1;
+        let body_h = height.saturating_sub(2);
+
+        let sidebar_w = if self.sidebar_open && width >= 68 {
+            (width / 4).clamp(24, 38)
+        } else {
+            0
+        };
+        let sidebar = Rect::new(0, body_y, sidebar_w, body_h);
+        let sidebar_body = Rect::new(
+            sidebar.x + 1,
+            sidebar.y + 2,
+            sidebar.w.saturating_sub(2),
+            sidebar.h.saturating_sub(3),
+        );
+
+        let diff_x = sidebar_w;
+        let diff_w = width.saturating_sub(sidebar_w);
+        let diff_header = Rect::new(diff_x, body_y, diff_w, 1);
+        let pane_y = body_y + 1;
+        let pane_h = body_h.saturating_sub(1);
+
+        let num_w: u16 = 5;
+        let mm_w: u16 = if diff_w >= 40 { 1 } else { 0 };
+        let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, self.cell).max(3) as u16;
+        let gutter_w = (core_cols + 2).min(diff_w.saturating_sub(10).max(3));
+
+        let fixed = mm_w * 2 + num_w * 2 + gutter_w;
+        let avail = diff_w.saturating_sub(fixed);
+        let left_code_w = avail / 2;
+        let right_code_w = avail.saturating_sub(left_code_w);
+
+        let mut x = diff_x;
+        let left_minimap = Rect::new(x, pane_y, mm_w, pane_h);
+        x += mm_w;
+        let left_code = Rect::new(x, pane_y, left_code_w, pane_h);
+        x += left_code_w;
+        let left_nums = Rect::new(x, pane_y, num_w, pane_h);
+        x += num_w;
+        let gutter = Rect::new(x, pane_y, gutter_w, pane_h);
+        x += gutter_w;
+        let right_nums = Rect::new(x, pane_y, num_w, pane_h);
+        x += num_w;
+        let right_code = Rect::new(x, pane_y, right_code_w, pane_h);
+        x += right_code_w;
+        let right_minimap = Rect::new(x, pane_y, mm_w, pane_h);
+
+        self.layout = LayoutRects {
+            top_bar,
+            sidebar,
+            sidebar_body,
+            diff_header,
+            left_minimap,
+            left_code,
+            left_nums,
+            gutter,
+            right_nums,
+            right_code,
+            right_minimap,
+            bottom_bar,
+        };
+    }
+
+    /// Render the complete frame and return the atomic ANSI + Kitty Graphics byte string.
+    pub fn render(&mut self, width: u16, height: u16) -> String {
+        self.compute_layout(width, height);
+        self.screen.resize_and_clear(width, height, self.theme.bg);
+
+        let mut kitty_prefix = String::new();
+        if !self.use_kitty && self.gfx_cache.transmitted_any {
+            kitty_prefix.push_str(&self.kitty_cleanup_seq());
+        }
+
+        self.render_top_bar();
+        if self.layout.sidebar.w > 0 {
+            self.render_sidebar();
+        }
+        self.render_diff_area(&mut kitty_prefix);
+        self.render_bottom_bar();
+
+        if self.commit_modal.open {
+            self.render_commit_modal();
+        } else if self.show_help {
+            self.render_help_modal();
+        }
+
+        self.screen.render_ansi(&kitty_prefix)
+    }
+
+    fn render_top_bar(&mut self) {
+        let bar = self.layout.top_bar;
+        let base = Style::default().fg(self.theme.fg).bg(self.theme.bg_bar);
+        self.screen.fill_rect(bar, base);
+
+        let vcs_badge = match &self.repo {
+            Some(r) => format!(" {} ", r.kind.label()),
+            None => " Files ".to_string(),
+        };
+        let repo_name = match &self.repo {
+            Some(r) => format!(" {} ({}) ", r.name(), r.branch),
+            None => " standalone ".to_string(),
+        };
+        let scope_lbl = format!(" {} ", self.scope.label());
+        let file_stat = if self.entries.is_empty() {
+            " 0 files ".to_string()
+        } else {
+            format!(" file {}/{} ", self.selected_file + 1, self.entries.len())
+        };
+        let hunk_stat = if self.hunks.is_empty() {
+            " 0 hunks ".to_string()
+        } else {
+            format!(" hunk {}/{} ", self.current_hunk.max(1), self.hunks.len())
+        };
+        let lock_stat = if self.scroll_lock { " lock:ON " } else { " lock:OFF " };
+        let gfx_stat = if self.use_kitty { " kitty " } else { " cells " };
+
+        let mut x = 0u16;
+        x += self.screen.put_str(
+            x,
+            0,
+            bar.w.saturating_sub(x),
+            " DiffBandit ",
+            Style::default()
+                .fg(self.theme.bg_bar)
+                .bg(self.theme.accent)
+                .bold(),
+        );
+        x += self.screen.put_str(
+            x,
+            0,
+            bar.w.saturating_sub(x),
+            &vcs_badge,
+            Style::default()
+                .fg(self.theme.bg_bar)
+                .bg(self.theme.accent_alt)
+                .bold(),
+        );
+        x += self.screen.put_str(
+            x,
+            0,
+            bar.w.saturating_sub(x),
+            &repo_name,
+            Style::default().fg(self.theme.fg).bg(self.theme.bg_bar).bold(),
+        );
+        x += self.screen.put_str(
+            x,
+            0,
+            bar.w.saturating_sub(x),
+            &scope_lbl,
+            Style::default().fg(self.theme.fg_muted).bg(self.theme.bg_alt),
+        );
+        x += 1;
+        x += self.screen.put_str(x, 0, bar.w.saturating_sub(x), &file_stat, base);
+        x += self.screen.put_str(
+            x,
+            0,
+            bar.w.saturating_sub(x),
+            &hunk_stat,
+            Style::default().fg(self.theme.warn).bg(self.theme.bg_bar),
+        );
+        let right_info = format!("{lock_stat}{gfx_stat}");
+        let rx = bar.w.saturating_sub(right_info.len() as u16);
+        if rx > x {
+            self.screen.put_str(
+                rx,
+                0,
+                bar.w.saturating_sub(rx),
+                lock_stat,
+                Style::default()
+                    .fg(if self.scroll_lock {
+                        self.theme.ok
+                    } else {
+                        self.theme.warn
+                    })
+                    .bg(self.theme.bg_bar),
+            );
+            self.screen.put_str(
+                rx + lock_stat.len() as u16,
+                0,
+                bar.w,
+                gfx_stat,
+                Style::default().fg(self.theme.accent).bg(self.theme.bg_bar),
+            );
+        }
+    }
+
+    fn render_sidebar(&mut self) {
+        let sb = self.layout.sidebar;
+        let bg = Style::default().bg(self.theme.bg_alt);
+        self.screen.fill_rect(sb, bg);
+
+        let border_color = if self.focus == Focus::Sidebar {
+            self.theme.border_focused
+        } else {
+            self.theme.border
+        };
+        let title = match self.sidebar_tab {
+            SidebarTab::Files => format!("1:Files ({}) │ 2:Log", self.entries.len()),
+            SidebarTab::Log => format!("1:Files │ 2:Log ({})", self.commits.len()),
+        };
+        self.screen.draw_box(
+            sb,
+            &title,
+            Style::default().fg(border_color).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(if self.focus == Focus::Sidebar {
+                    self.theme.accent
+                } else {
+                    self.theme.fg_muted
+                })
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+
+        let body = self.layout.sidebar_body;
+        let max_rows = body.h as usize;
+        if max_rows == 0 || body.w == 0 {
+            return;
+        }
+
+        match self.sidebar_tab {
+            SidebarTab::Files => {
+                if self.selected_file < self.sidebar_scroll {
+                    self.sidebar_scroll = self.selected_file;
+                } else if self.selected_file >= self.sidebar_scroll + max_rows {
+                    self.sidebar_scroll = self.selected_file + 1 - max_rows;
+                }
+
+                if self.entries.is_empty() {
+                    self.screen.put_str(
+                        body.x + 1,
+                        body.y + 1,
+                        body.w.saturating_sub(2),
+                        "Working tree clean",
+                        Style::default().fg(self.theme.ok).bg(self.theme.bg_alt),
+                    );
+                    return;
+                }
+
+                for row in 0..max_rows {
+                    let idx = self.sidebar_scroll + row;
+                    let Some(entry) = self.entries.get(idx) else { break };
+                    let y = body.y + row as u16;
+                    let selected = idx == self.selected_file;
+                    let row_bg = if selected {
+                        self.theme.bg_selected
+                    } else {
+                        self.theme.bg_alt
+                    };
+                    self.screen
+                        .fill_rect(Rect::new(body.x, y, body.w, 1), Style::default().bg(row_bg));
+
+                    let status_color = match entry.status {
+                        diffbandit_vcs::FileStatus::Added
+                        | diffbandit_vcs::FileStatus::Untracked => self.theme.ok,
+                        diffbandit_vcs::FileStatus::Deleted
+                        | diffbandit_vcs::FileStatus::Conflicted => self.theme.error,
+                        _ => self.theme.accent,
+                    };
+                    let marker = if selected { "▎" } else { " " };
+                    self.screen.put_str(
+                        body.x,
+                        y,
+                        1,
+                        marker,
+                        Style::default().fg(self.theme.accent).bg(row_bg),
+                    );
+                    let prefix = format!("{} {} ", entry.stage.glyph(), entry.status.code());
+                    let pw = self.screen.put_str(
+                        body.x + 1,
+                        y,
+                        body.w.saturating_sub(1),
+                        &prefix,
+                        Style::default().fg(status_color).bg(row_bg),
+                    );
+                    self.screen.put_str(
+                        body.x + 1 + pw,
+                        y,
+                        body.w.saturating_sub(1 + pw),
+                        &entry.path,
+                        Style::default()
+                            .fg(if selected { self.theme.fg } else { self.theme.fg_muted })
+                            .bg(row_bg),
+                    );
+                }
+            }
+            SidebarTab::Log => {
+                if self.selected_commit < self.log_scroll {
+                    self.log_scroll = self.selected_commit;
+                } else if self.selected_commit >= self.log_scroll + max_rows {
+                    self.log_scroll = self.selected_commit + 1 - max_rows;
+                }
+
+                for row in 0..max_rows {
+                    let idx = self.log_scroll + row;
+                    let Some(commit) = self.commits.get(idx) else { break };
+                    let y = body.y + row as u16;
+                    let selected = idx == self.selected_commit;
+                    let row_bg = if selected {
+                        self.theme.bg_selected
+                    } else {
+                        self.theme.bg_alt
+                    };
+                    self.screen
+                        .fill_rect(Rect::new(body.x, y, body.w, 1), Style::default().bg(row_bg));
+                    let hash = format!("{} ", commit.short_hash);
+                    let hw = self.screen.put_str(
+                        body.x,
+                        y,
+                        body.w,
+                        &hash,
+                        Style::default().fg(self.theme.warn).bg(row_bg),
+                    );
+                    self.screen.put_str(
+                        body.x + hw,
+                        y,
+                        body.w.saturating_sub(hw),
+                        &commit.subject,
+                        Style::default()
+                            .fg(if selected { self.theme.fg } else { self.theme.fg_muted })
+                            .bg(row_bg),
+                    );
+                }
+            }
+        }
+    }
+
+    fn render_diff_area(&mut self, kitty_prefix: &mut String) {
+        let hdr = self.layout.diff_header;
+        let hdr_style = Style::default()
+            .fg(self.theme.fg_muted)
+            .bg(self.theme.bg_alt)
+            .bold();
+        self.screen.fill_rect(hdr, hdr_style);
+
+        let (left_lbl, right_lbl) = match &self.loaded {
+            Some(l) => (l.left_label.as_str(), l.right_label.as_str()),
+            None => ("(no file selected)", ""),
+        };
+        let left_focused = self.focus == Focus::Diff && self.active_side == DiffSide::Left;
+        let right_focused = self.focus == Focus::Diff && self.active_side == DiffSide::Right;
+        self.screen.put_str(
+            self.layout.left_code.x + 1,
+            hdr.y,
+            self.layout.left_code.w.saturating_sub(1),
+            left_lbl,
+            if left_focused {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.bg_alt)
+                    .bold()
+            } else {
+                hdr_style
+            },
+        );
+        self.screen.put_str(
+            self.layout.gutter.x + self.layout.gutter.w / 2,
+            hdr.y,
+            1,
+            "≈",
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+        );
+        self.screen.put_str(
+            self.layout.right_code.x + 1,
+            hdr.y,
+            self.layout.right_code.w.saturating_sub(1),
+            right_lbl,
+            if right_focused {
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.bg_alt)
+                    .bold()
+            } else {
+                hdr_style
+            },
+        );
+
+        let rows = self.layout.left_code.h as usize;
+        if rows == 0 {
+            return;
+        }
+
+        let lang = self
+            .entries
+            .get(self.selected_file)
+            .map(|e| Lang::from_path(&e.path))
+            .unwrap_or(Lang::Plain);
+
+        let active_chunk = (self.current_hunk > 0).then_some(self.current_hunk);
+        let view = Viewport {
+            left_topline: self.left_topline as f64,
+            right_topline: self.right_topline as f64,
+            rows,
+            active_chunk,
+            mirror: false,
+        };
+        self.visible_ribbons = ribbons_from_hunks(&self.hunks, view);
+
+        // Render both document panes + line number strips.
+        self.render_code_pane(true, lang);
+        self.render_code_pane(false, lang);
+
+        // Render center bezier ribbon gutter + pixel minimaps (Kitty or cell fallback).
+        if self.use_kitty && !self.show_help && !self.commit_modal.open {
+            self.render_kitty_gfx(kitty_prefix, rows, active_chunk);
+        } else {
+            self.render_cell_gutter(rows);
+            self.render_cell_minimaps(rows, active_chunk);
+        }
+    }
+
+    fn render_code_pane(&mut self, is_left: bool, lang: Lang) {
+        let code_rect = if is_left {
+            self.layout.left_code
+        } else {
+            self.layout.right_code
+        };
+        let num_rect = if is_left {
+            self.layout.left_nums
+        } else {
+            self.layout.right_nums
+        };
+        let topline = if is_left {
+            self.left_topline
+        } else {
+            self.right_topline
+        };
+        let cursor_line = if is_left {
+            self.left_cursor
+        } else {
+            self.right_cursor
+        };
+        let pane_focused = self.focus == Focus::Diff
+            && ((is_left && self.active_side == DiffSide::Left)
+                || (!is_left && self.active_side == DiffSide::Right));
+        let lines = if is_left {
+            &self.left_lines
+        } else {
+            &self.right_lines
+        };
+
+        for row in 0..(code_rect.h as usize) {
+            let line_num = topline + row;
+            let y = code_rect.y + row as u16;
+            let Some(line) = lines.get(line_num - 1) else {
+                self.screen.fill_rect(
+                    Rect::new(code_rect.x, y, code_rect.w, 1),
+                    Style::default().bg(self.theme.bg),
+                );
+                self.screen.fill_rect(
+                    Rect::new(num_rect.x, y, num_rect.w, 1),
+                    Style::default().bg(self.theme.bg),
+                );
+                continue;
+            };
+
+            let mut inside_hunk: Option<&Hunk> = None;
+            let mut anchor_ul: Option<HunkKind> = None;
+            for h in &self.hunks {
+                let side = if is_left { h.left } else { h.right };
+                if side.count > 0 && line_num >= side.start && line_num < side.start + side.count {
+                    inside_hunk = Some(h);
+                } else if side.count == 0 && side.start == line_num {
+                    anchor_ul = Some(h.kind);
+                }
+            }
+
+            let base_band_bg = match inside_hunk {
+                Some(h) => match h.kind {
+                    HunkKind::Add => self.theme.ribbons.add.fill,
+                    HunkKind::Delete => self.theme.ribbons.delete.fill,
+                    HunkKind::Change => self.theme.ribbons.change.fill,
+                },
+                None => self.theme.bg,
+            };
+            let is_cursor_row = pane_focused && line_num == cursor_line;
+            let band_bg = if is_cursor_row {
+                base_band_bg.mix(self.theme.fg, 0.08)
+            } else {
+                base_band_bg
+            };
+
+            let ul_color = anchor_ul.map(|k| match k {
+                HunkKind::Add => self
+                    .theme
+                    .ribbons
+                    .add
+                    .insertion
+                    .unwrap_or(self.theme.ribbons.add.fill),
+                HunkKind::Delete => self
+                    .theme
+                    .ribbons
+                    .delete
+                    .insertion
+                    .unwrap_or(self.theme.ribbons.delete.fill),
+                HunkKind::Change => self.theme.ribbons.change.fill,
+            });
+
+            // Line number cell (highlighted on cursor row)
+            let num_str = if is_left {
+                format!("{line_num:>4} ")
+            } else {
+                format!(" {line_num:>4}")
+            };
+            let mut num_style = Style::default()
+                .fg(if is_cursor_row {
+                    self.theme.warn
+                } else if inside_hunk.is_some_and(|h| h.index == self.current_hunk) {
+                    self.theme.fg
+                } else {
+                    self.theme.fg_dim
+                })
+                .bg(band_bg);
+            if is_cursor_row {
+                num_style = num_style.bold();
+            }
+            if let Some(uc) = ul_color {
+                num_style = num_style.ul(uc);
+            }
+            self.screen
+                .put_str(num_rect.x, y, num_rect.w, &num_str, num_style);
+
+            // Intra-line emphasis spans
+            let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
+            if let Some(inner) = inside_hunk.and_then(|h| h.inner_spans.as_ref()) {
+                let list = if is_left {
+                    inner.left.get(&line_num)
+                } else {
+                    inner.right.get(&line_num)
+                };
+                if let Some(ls) = list {
+                    let c = if is_left {
+                        self.theme.emph_delete
+                    } else {
+                        self.theme.emph_change
+                    };
+                    for sp in ls {
+                        spans.push((sp.start, sp.end, c));
+                    }
+                }
+                if !is_left {
+                    if let Some(&col) = inner.add_start.get(&line_num) {
+                        spans.push((col, line.len().max(col), self.theme.emph_add));
+                    }
+                }
+            }
+
+            let syn = syntax::highlight_line(line, lang, &self.theme);
+            let mut col_idx = 0usize;
+            let mut written = 0u16;
+            let mut byte_idx = 0usize;
+            for ch in line.chars() {
+                let ch_w = if ch == '\t' { 4 - (col_idx % 4) } else { 1 };
+                let col1 = byte_idx + 1;
+                let cell_bg = spans
+                    .iter()
+                    .find(|&&(s, e, _)| col1 >= s && col1 <= e)
+                    .map_or(band_bg, |&(_, _, c)| c);
+                let fg = syn.get(byte_idx).copied().unwrap_or(self.theme.fg);
+                let mut st = Style::default().fg(fg).bg(cell_bg);
+                if let Some(uc) = ul_color {
+                    st = st.ul(uc);
+                }
+
+                for _ in 0..ch_w {
+                    if col_idx >= self.hscroll && written < code_rect.w {
+                        let g = if ch == '\t' || ch.is_control() {
+                            " ".to_string()
+                        } else {
+                            ch.to_string()
+                        };
+                        self.screen.set_cell(code_rect.x + written, y, g, st);
+                        written += 1;
+                    }
+                    col_idx += 1;
+                }
+                byte_idx += ch.len_utf8();
+                if written >= code_rect.w {
+                    break;
+                }
+            }
+
+            // Fill remaining line width with semantic band bg (+ underline if insertion anchor)
+            let mut pad_st = Style::default().bg(band_bg);
+            if let Some(uc) = ul_color {
+                pad_st = pad_st.ul(uc);
+            }
+            for c in written..code_rect.w {
+                self.screen.set_cell(code_rect.x + c, y, " ", pad_st);
+            }
+        }
+    }
+
+    fn render_kitty_gfx(
+        &mut self,
+        kitty_prefix: &mut String,
+        rows: usize,
+        active_chunk: Option<usize>,
+    ) {
+        let g = self.layout.gutter;
+        let ribbon_key = format!(
+            "{}x{}@{}x{}:{}",
+            g.w,
+            g.h,
+            self.cell.w,
+            self.cell.h,
+            geometry_key(&self.visible_ribbons, self.cell.h)
+        );
+        if ribbon_key != self.gfx_cache.ribbon_key && g.w > 0 && g.h > 0 {
+            let img_pal = self.theme.ribbons.convert(self.colorspace);
+            let mut spec = RenderSpec::new(g.w as u32, g.h as u32, self.cell, img_pal);
+            spec.curve_w = Some(kitty_divider_px(KITTY_DIVIDER_LINES, self.cell));
+            spec.insertion_line = InsertionLineSpec {
+                thickness: 1.0 / 14.0,
+                offset: 1.0 / 18.0,
+            };
+            let img = render_ribbons(&self.visible_ribbons, &spec);
+            let payload = zlib::compress_zlib(&img.pixels);
+            let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
+                ID_RIBBONS,
+                img.width,
+                img.height,
+                g.w as u32,
+                g.h as u32,
+                &payload,
+                true,
+            ));
+            if self.in_tmux {
+                kitty_prefix.push_str(&kitty::wrap_tmux_all(&chunks));
+            } else {
+                for c in chunks {
+                    kitty_prefix.push_str(&c);
+                }
+            }
+            self.gfx_cache.ribbon_key = ribbon_key;
+            self.gfx_cache.transmitted_any = true;
+        }
+        self.screen
+            .put_kitty_placeholders(g, ID_RIBBONS, self.theme.bg);
+
+        // Left & right pixel-resolution overview minimaps
+        let mm_pal = self.theme.minimap.convert(self.colorspace);
+        for (is_left, rect, img_id) in [
+            (true, self.layout.left_minimap, ID_MM_LEFT),
+            (false, self.layout.right_minimap, ID_MM_RIGHT),
+        ] {
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            let total = if is_left {
+                self.left_lines.len()
+            } else {
+                self.right_lines.len()
+            };
+            let top = if is_left {
+                self.left_topline
+            } else {
+                self.right_topline
+            };
+            let cursor = if is_left {
+                Some(self.left_cursor)
+            } else {
+                Some(self.right_cursor)
+            };
+            let key = format!(
+                "{}:{}x{}@{}x{}:{}:{}:{}:{:?}:{:?}",
+                self.selected_file,
+                rect.w,
+                rect.h,
+                self.cell.w,
+                self.cell.h,
+                total,
+                top,
+                rows,
+                cursor,
+                active_chunk
+            );
+            let cache_slot = if is_left {
+                &mut self.gfx_cache.left_mm_key
+            } else {
+                &mut self.gfx_cache.right_mm_key
+            };
+            if key != *cache_slot {
+                let side = if is_left {
+                    MinimapSide::Left
+                } else {
+                    MinimapSide::Right
+                };
+                let marks = marks_from_hunks(&self.hunks, side, active_chunk);
+                let img = render_minimap(
+                    &marks,
+                    &MinimapSpec {
+                        cols: rect.w as u32,
+                        rows: rect.h as u32,
+                        cell: self.cell,
+                        total_lines: total.max(1),
+                        viewport_top: top as f64,
+                        viewport_lines: rows as f64,
+                        cursor_line: cursor,
+                        palette: mm_pal,
+                    },
+                );
+                let payload = zlib::compress_zlib(&img.pixels);
+                let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
+                    img_id,
+                    img.width,
+                    img.height,
+                    rect.w as u32,
+                    rect.h as u32,
+                    &payload,
+                    true,
+                ));
+                if self.in_tmux {
+                    kitty_prefix.push_str(&kitty::wrap_tmux_all(&chunks));
+                } else {
+                    for c in chunks {
+                        kitty_prefix.push_str(&c);
+                    }
+                }
+                *cache_slot = key;
+                self.gfx_cache.transmitted_any = true;
+            }
+            self.screen
+                .put_kitty_placeholders(rect, img_id, self.theme.bg);
+        }
+    }
+
+    /// Clean Unicode cell connector fallback when `--cells` or `gzk` is active.
+    fn render_cell_gutter(&mut self, rows: usize) {
+        let g = self.layout.gutter;
+        self.screen
+            .fill_rect(g, Style::default().fg(self.theme.border).bg(self.theme.bg));
+        for row in 0..rows {
+            let y = g.y + row as u16;
+            let ry = row as f64 + 0.5;
+            let mut hit: Option<&Ribbon> = None;
+            for r in &self.visible_ribbons {
+                let top = r.lt.min(r.rt);
+                let bot = r.lb.max(r.rb);
+                if ry >= top && ry <= bot {
+                    hit = Some(r);
+                }
+            }
+            if let Some(r) = hit {
+                let col = match r.kind {
+                    HunkKind::Add => self.theme.ribbons.add.fill,
+                    HunkKind::Delete => self.theme.ribbons.delete.fill,
+                    HunkKind::Change => self.theme.ribbons.change.fill,
+                };
+                let fg = match r.kind {
+                    HunkKind::Add => self.theme.ok,
+                    HunkKind::Delete => self.theme.error,
+                    HunkKind::Change => self.theme.accent,
+                };
+                let glyph = if r.active { "━" } else { "─" };
+                for c in 0..g.w {
+                    self.screen.set_cell(
+                        g.x + c,
+                        y,
+                        glyph,
+                        Style::default().fg(fg).bg(col),
+                    );
+                }
+            } else if g.w >= 3 {
+                self.screen.set_cell(
+                    g.x + g.w / 2,
+                    y,
+                    "│",
+                    Style::default().fg(self.theme.border).bg(self.theme.bg),
+                );
+            }
+        }
+    }
+
+    fn render_cell_minimaps(&mut self, rows: usize, active_chunk: Option<usize>) {
+        for (is_left, rect) in [
+            (true, self.layout.left_minimap),
+            (false, self.layout.right_minimap),
+        ] {
+            if rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            let total = if is_left {
+                self.left_lines.len().max(1)
+            } else {
+                self.right_lines.len().max(1)
+            };
+            let side = if is_left {
+                MinimapSide::Left
+            } else {
+                MinimapSide::Right
+            };
+            let marks = marks_from_hunks(&self.hunks, side, active_chunk);
+            for r in 0..rows {
+                let y = rect.y + r as u16;
+                let line_lo = (r * total) / rows + 1;
+                let line_hi = ((r + 1) * total) / rows + 1;
+                let mark = marks
+                    .iter()
+                    .find(|m| m.start_line <= line_hi && m.start_line + m.line_count >= line_lo);
+                let st = match mark {
+                    Some(m) => {
+                        let fg = match m.kind {
+                            HunkKind::Add => self.theme.ok,
+                            HunkKind::Delete => self.theme.error,
+                            HunkKind::Change => self.theme.accent,
+                        };
+                        Style::default().fg(fg).bg(self.theme.bg_alt)
+                    }
+                    None => Style::default().fg(self.theme.border).bg(self.theme.bg_alt),
+                };
+                self.screen
+                    .set_cell(rect.x, y, if mark.is_some() { "┃" } else { " " }, st);
+            }
+        }
+    }
+
+    fn render_bottom_bar(&mut self) {
+        let bar = self.layout.bottom_bar;
+        let st = Style::default().fg(self.theme.fg_muted).bg(self.theme.bg_bar);
+        self.screen.fill_rect(bar, st);
+
+        let left_text = if !self.status_msg.is_empty() {
+            format!(" {} ", self.status_msg)
+        } else if self.focus == Focus::Sidebar {
+            " j/k files │ J/K scroll diff │ Enter diff │ ]c/[c hunk │ ]f/[f file │ Space stage │ cc commit │ gf edit │ E nvim │ gzp panel │ g? help │ q quit ".to_string()
+        } else {
+            " j/k cursor │ Ctrl-d/u scroll │ ]c/[c hunk │ ]f/[f file │ [d/]d top/bot │ >> apply │ Space stage │ C panel │ s lock │ gf edit │ E nvim │ g? help │ q quit ".to_string()
+        };
+        let fg = if self.status_msg.starts_with("error") || self.status_msg.contains("failed") {
+            self.theme.error
+        } else if !self.status_msg.is_empty() {
+            self.theme.ok
+        } else {
+            self.theme.fg_muted
+        };
+        self.screen
+            .put_str(0, bar.y, bar.w, &left_text, Style::default().fg(fg).bg(self.theme.bg_bar));
+
+        // Show pending multi-key chord (Vim-style showcmd) on bottom right.
+        if !self.pending_keys.is_empty() {
+            let disp = self.pending_keys.replace('\x17', "^W");
+            let tag = format!(" {disp} ");
+            let rx = bar.w.saturating_sub(tag.len() as u16);
+            self.screen.put_str(
+                rx,
+                bar.y,
+                tag.len() as u16,
+                &tag,
+                Style::default()
+                    .fg(self.theme.bg_bar)
+                    .bg(self.theme.warn)
+                    .bold(),
+            );
+        }
+    }
+
+    fn render_commit_modal(&mut self) {
+        let w = (self.screen.width * 3 / 5).clamp(40, 76).min(self.screen.width);
+        let h = 7u16.min(self.screen.height);
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        let bg = Style::default().bg(self.theme.bg_alt);
+        self.screen.fill_rect(rect, bg);
+        let title = if self.commit_modal.amend {
+            "Commit Message [AMEND] (Enter commit, Ctrl-A toggle amend, Esc cancel)"
+        } else {
+            "Commit Message (Enter commit, Ctrl-A amend, Esc cancel)"
+        };
+        self.screen.draw_box(
+            rect,
+            title,
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(self.theme.warn)
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+        let input = format!("> {}▌", self.commit_modal.message);
+        self.screen.put_str(
+            rect.x + 2,
+            rect.y + 3,
+            rect.w.saturating_sub(4),
+            &input,
+            Style::default().fg(self.theme.fg).bg(self.theme.bg_selected),
+        );
+    }
+
+    fn render_help_modal(&mut self) {
+        let w = 72u16.min(self.screen.width.saturating_sub(2));
+        let h = 24u16.min(self.screen.height.saturating_sub(2));
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        self.screen
+            .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
+        self.screen.draw_box(
+            rect,
+            "DiffBandit Keys — aligned with diffbandit.nvim (Esc / ? to close)",
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(self.theme.fg)
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+        let rows = [
+            ("j / k", "Panel: next/prev file │ Diff: move cursor down/up"),
+            ("J / K", "Scroll diff half a page down / up (works from panel!)"),
+            ("Ctrl-d / Ctrl-u", "Scroll diff half a page down / up"),
+            ("]c / [c", "Next / previous hunk (works from panel & diff)"),
+            ("]f / [f", "Next / previous changed file (panel & diff)"),
+            ("[d / ]d, gg / G", "Align both panes to top / bottom"),
+            ("]s", "Snap opposite pane to cursor line"),
+            ("Enter / Tab", "Focus diff from panel │ toggle sidebar/diff focus"),
+            ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
+            ("C / L, 1 / 2", "Focus Files panel / Focus Commit Log"),
+            ("gzp / gzk", "Toggle panel visibility │ toggle Kitty vs cells"),
+            ("Space / >>", "Stage/unstage file or hunk │ apply left hunk"),
+            ("cc", "Commit staged changes (Ctrl-A toggles amend)"),
+            ("s", "Toggle scroll-lock ON/OFF"),
+            ("gf / E", "Open in $EDITOR at line │ hand off to diffbandit.nvim"),
+            ("Mouse", "Scroll panes, drag pixel minimaps, click ribbons/files"),
+            ("R / g? / q", "Refresh │ Help │ Quit"),
+        ];
+        for (i, (k, desc)) in rows.iter().enumerate() {
+            let ry = rect.y + 2 + i as u16;
+            if ry >= rect.y + rect.h - 1 {
+                break;
+            }
+            self.screen.put_str(
+                rect.x + 2,
+                ry,
+                18,
+                k,
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.bg_alt)
+                    .bold(),
+            );
+            self.screen.put_str(
+                rect.x + 21,
+                ry,
+                rect.w.saturating_sub(23),
+                desc,
+                Style::default().fg(self.theme.fg).bg(self.theme.bg_alt),
+            );
+        }
+    }
+}
+
+/// Run an external `$EDITOR` or `diffbandit.nvim` session while the TUI is suspended.
+pub fn run_external(action: &ExternalAction) -> Result<String, String> {
+    match action {
+        ExternalAction::OpenEditor { path, line } => {
+            let editor = std::env::var("VISUAL")
+                .or_else(|_| std::env::var("EDITOR"))
+                .unwrap_or_else(|_| "nvim".to_string());
+            let status = Command::new(&editor)
+                .arg(format!("+{line}"))
+                .arg(path)
+                .status()
+                .map_err(|e| format!("failed to launch {editor}: {e}"))?;
+            if status.success() {
+                Ok(format!("Returned from {editor}"))
+            } else {
+                Err(format!("{editor} exited with {status}"))
+            }
+        }
+        ExternalAction::OpenNvimDiff {
+            root,
+            scope,
+            file,
+            line,
+        } => {
+            let nvim = std::env::var("DIFFBANDIT_NVIM").unwrap_or_else(|_| "nvim".to_string());
+            let mut cmd = Command::new(&nvim);
+            cmd.current_dir(root);
+            let lua_cmd = match scope {
+                DiffScope::Files { left, right } => format!(
+                    "lua require('diffbandit').files({:?}, {:?})",
+                    left.display().to_string(),
+                    right.display().to_string()
+                ),
+                DiffScope::Staged => "DiffBanditGit --staged".to_string(),
+                DiffScope::Commit(rev) => format!("DiffBanditGitCommit {rev}"),
+                DiffScope::Range {
+                    left,
+                    right,
+                    merge_base,
+                } => {
+                    if *merge_base {
+                        format!("DiffBanditGitCompare {left} {right}")
+                    } else {
+                        format!("DiffBanditGitCompare {left} {right} --direct")
+                    }
+                }
+                _ => {
+                    if let Some(f) = file {
+                        format!("edit +{line} {f} | DiffBanditGitCurrent")
+                    } else {
+                        "DiffBanditGit".to_string()
+                    }
+                }
+            };
+            let status = cmd
+                .arg("-c")
+                .arg(lua_cmd)
+                .status()
+                .map_err(|e| format!("failed to launch {nvim}: {e}"))?;
+            if status.success() {
+                Ok("Returned from diffbandit.nvim".to_string())
+            } else {
+                Err(format!("{nvim} exited with {status}"))
+            }
+        }
+    }
+}
+
+/// Inspect VCS kind helper for tests.
+#[allow(dead_code)]
+pub fn is_jj(repo: &Option<Repo>) -> bool {
+    repo.as_ref().is_some_and(|r| r.kind == VcsKind::Jj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::parse_args;
+
+    #[test]
+    fn headless_tui_renders_kitty_and_cells_cleanly() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("left.rs");
+        let right = dir.join("right.rs");
+        std::fs::write(&left, "fn a() {\n    println!(\"old\");\n}\n").unwrap();
+        std::fs::write(
+            &right,
+            "fn a() {\n    println!(\"new\");\n    println!(\"added\");\n}\n",
+        )
+        .unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let frame = app.render(120, 32);
+        // Must contain DEC 2026 sync frame, Kitty graphics transmit, and U+10EEEE placeholders.
+        assert!(frame.starts_with(kitty::SYNC_START));
+        assert!(frame.ends_with(kitty::SYNC_END));
+        assert!(frame.contains("\x1b_Ga=T,U=1,f=32,o=z,"));
+        assert!(frame.contains(kitty::PLACEHOLDER));
+        // Second identical render must hit cache and transmit zero Kitty images!
+        let frame2 = app.render(120, 32);
+        assert!(!frame2.contains("\x1b_Ga=T,"));
+
+        // j moves cursor down (1 -> 2 -> 3), k moves cursor up (3 -> 2).
+        assert_eq!(app.right_cursor, 2); // starts on first hunk line 2
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.right_cursor, 3);
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.right_cursor, 2);
+
+        // Toggling `gzk` switches to cell fallback and emits Kitty delete commands.
+        for ch in ['g', 'z', 'k'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let frame3 = app.render(120, 32);
+        assert!(frame3.contains("\x1b_Ga=d,d=I,"));
+        assert!(!frame3.contains(kitty::PLACEHOLDER));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_j_k_navigate_files_and_shift_jk_scroll_diff() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_panel_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("l.txt");
+        let right = dir.join("r.txt");
+        let mut l_txt = String::new();
+        let mut r_txt = String::new();
+        for i in 1..=80 {
+            l_txt.push_str(&format!("line {i}\n"));
+            r_txt.push_str(&format!("line {i}\n"));
+        }
+        std::fs::write(&left, l_txt).unwrap();
+        std::fs::write(&right, r_txt).unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        app.sidebar_open = true;
+        app.focus = Focus::Sidebar;
+        let _ = app.render(120, 24);
+        assert_eq!(app.right_topline, 1);
+
+        // Shift+J from panel scrolls diff half a page down while keeping focus in panel!
+        app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.right_topline > 1);
+        let after_down = app.right_topline;
+
+        // Shift+K scrolls back up!
+        app.handle_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.right_topline < after_down);
+
+        // ]d aligns to bottom, [d aligns to top from the panel!
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.right_topline > 40);
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(app.right_topline, 1);
+
+        // ]c at last hunk with multiple files confirms boundary then advances to next file.
+        app.entries.push(FileEntry {
+            path: "second.txt".to_string(),
+            old_path: None,
+            status: diffbandit_vcs::FileStatus::Modified,
+            stage: diffbandit_vcs::StageState::ReadOnly,
+        });
+        assert_eq!(app.selected_file, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.selected_file, 0);
+        assert!(app.status_msg.contains("press ]c again for next changed file"));
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.selected_file, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hunk_navigation_never_skips_chunks_after_scroll() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_hunk_step_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("l.txt");
+        let right = dir.join("r.txt");
+        let mut l_lines: Vec<String> = (1..=60).map(|i| format!("ctx {i}")).collect();
+        let mut r_lines = l_lines.clone();
+        // Create 4 distinct hunks: lines 10, 22, 35, 50
+        r_lines[9] = "CHANGED 10".to_string();
+        r_lines[21] = "CHANGED 22".to_string();
+        r_lines[34] = "CHANGED 35".to_string();
+        r_lines[49] = "CHANGED 50".to_string();
+        l_lines.push("tail".to_string());
+        r_lines.push("tail".to_string());
+        std::fs::write(&left, l_lines.join("\n") + "\n").unwrap();
+        std::fs::write(&right, r_lines.join("\n") + "\n").unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let _ = app.render(120, 28);
+        assert_eq!(app.hunks.len(), 4);
+        assert_eq!(app.current_hunk, 1);
+
+        // Sequential ]c visits every single hunk 1 -> 2 -> 3 -> 4
+        for expected in [2, 3, 4] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+            assert_eq!(app.current_hunk, expected);
+        }
+
+        // Jump to top ([d), move cursor down to line 18 (between hunk 1 and hunk 2),
+        // then ]c MUST land on hunk 2 (line 22), NOT skip to hunk 3!
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        for _ in 0..17 {
+            app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        assert_eq!(app.right_cursor, 18);
+        app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.current_hunk, 2);
+        assert_eq!(app.right_cursor, 22);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

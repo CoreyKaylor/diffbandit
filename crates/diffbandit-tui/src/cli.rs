@@ -1,0 +1,195 @@
+//! CLI argument parsing matching `diffbandit`'s git-diff-style interface.
+
+use std::path::PathBuf;
+
+use diffbandit_gfx::{CellSize, ColorspacePreference};
+use diffbandit_vcs::DiffScope;
+
+#[derive(Debug, Clone)]
+pub struct CliArgs {
+    pub scope: DiffScope,
+    pub open_log: bool,
+    pub force_cells: bool,
+    pub colorspace: ColorspacePreference,
+    pub cell_px: Option<CellSize>,
+    pub show_help: bool,
+    pub show_version: bool,
+}
+
+impl Default for CliArgs {
+    fn default() -> Self {
+        Self {
+            scope: DiffScope::WorkingTree,
+            open_log: false,
+            force_cells: false,
+            colorspace: ColorspacePreference::Auto,
+            cell_px: None,
+            show_help: false,
+            show_version: false,
+        }
+    }
+}
+
+pub fn usage() -> &'static str {
+    "\
+diffbandit — Interactive terminal diff, review, and Git/Jujutsu workbench
+
+USAGE:
+  diffbandit                           Working tree changes (with commit panel)
+  diffbandit --staged | --cached       Staged changes only
+  diffbandit compare [--direct] [BASE] Compare working tree against merge-base (or BASE)
+  diffbandit show <REV>                Review a single commit
+  diffbandit log                       Open commit log browser
+  diffbandit <A>..<B> | <A>...<B>      Compare two revisions
+  diffbandit diff <LEFT> <RIGHT>       Compare two files directly (no repo needed)
+
+OPTIONS:
+  --cells            Disable Kitty graphics and use Unicode cell connectors
+  --p3 | --srgb      Force Kitty image colorspace (default: auto)
+  --cell-px WxH      Override measured terminal cell pixel size (e.g. 18x36)
+  -h, --help         Show this help message
+  -V, --version      Show version
+
+KEYS (matching diffbandit.nvim):
+  Panel (Files / Log):
+    j / k            Move through changed files (or commits) with live diff preview
+    J / K            Scroll the previewed diff half a page down / up
+    Enter            Focus the diff pane for the selected file
+    Space            Stage / unstage selected file
+    cc               Open commit message dialog (Ctrl-A toggles amend)
+    1 / 2            Switch sidebar between Files and Log
+
+  Diff & Global (also work from the panel):
+    j / k            Move cursor down / up (with scroll-lock)
+    Ctrl-d / Ctrl-u  Scroll half a page down / up
+    ]c / [c          Next / previous hunk
+    ]f / [f          Next / previous changed file
+    ]d / [d          Align both panes to bottom / top of documents
+    ]s               Snap opposite pane to cursor line
+    >>               Apply left hunk to right working-tree file
+    Space            Stage / unstage active hunk (in diff) or file (in panel)
+    C / L            Focus commit panel / focus log
+    gzp / gzk        Toggle panel / toggle Kitty ribbons vs cell renderer
+    s                Toggle scroll-lock ON/OFF
+    gf               Open file at cursor/hunk in $EDITOR
+    E                Hand off live session to diffbandit.nvim (LSP editing)
+    R                Refresh repository state
+    g? / ?           Show keys help overlay
+    q                Quit
+"
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
+    let mut cli = CliArgs::default();
+    let mut positional: Vec<String> = Vec::new();
+    let mut direct_flag = false;
+    let mut staged_flag = false;
+    let mut it = iter.into_iter().peekable();
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                cli.show_help = true;
+                return Ok(cli);
+            }
+            "-V" | "--version" => {
+                cli.show_version = true;
+                return Ok(cli);
+            }
+            "--staged" | "--cached" => staged_flag = true,
+            "--direct" => direct_flag = true,
+            "--cells" => cli.force_cells = true,
+            "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
+            "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
+            "--cell-px" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--cell-px requires WxH (e.g. 18x36)".to_string())?;
+                let (w, h) = val
+                    .split_once('x')
+                    .ok_or_else(|| format!("invalid --cell-px value: {val}"))?;
+                let cw: u32 = w.parse().map_err(|_| format!("invalid width: {w}"))?;
+                let ch: u32 = h.parse().map_err(|_| format!("invalid height: {h}"))?;
+                if cw == 0 || ch == 0 {
+                    return Err("--cell-px dimensions must be > 0".to_string());
+                }
+                cli.cell_px = Some(CellSize::new(cw, ch));
+            }
+            "--" => {
+                positional.extend(it);
+                break;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option: {other}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+    }
+
+    if staged_flag {
+        cli.scope = DiffScope::Staged;
+        return Ok(cli);
+    }
+
+    match positional.first().map(String::as_str) {
+        None => cli.scope = DiffScope::WorkingTree,
+        Some("log") => {
+            cli.open_log = true;
+            cli.scope = DiffScope::WorkingTree;
+        }
+        Some("show") => {
+            let rev = positional
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "HEAD".to_string());
+            cli.scope = DiffScope::Commit(rev);
+        }
+        Some("compare") => {
+            let base = positional.get(1).cloned();
+            cli.scope = DiffScope::Compare {
+                base,
+                direct: direct_flag,
+            };
+        }
+        Some("diff") => {
+            let left = positional
+                .get(1)
+                .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?;
+            let right = positional
+                .get(2)
+                .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?;
+            cli.scope = DiffScope::Files {
+                left: PathBuf::from(left),
+                right: PathBuf::from(right),
+            };
+        }
+        Some(first) => {
+            if let Some((a, b)) = first.split_once("...") {
+                cli.scope = DiffScope::Range {
+                    left: if a.is_empty() { "HEAD" } else { a }.to_string(),
+                    right: if b.is_empty() { "HEAD" } else { b }.to_string(),
+                    merge_base: true,
+                };
+            } else if let Some((a, b)) = first.split_once("..") {
+                cli.scope = DiffScope::Range {
+                    left: if a.is_empty() { "HEAD" } else { a }.to_string(),
+                    right: if b.is_empty() { "HEAD" } else { b }.to_string(),
+                    merge_base: false,
+                };
+            } else if let Some(second) = positional.get(1) {
+                cli.scope = DiffScope::Range {
+                    left: first.to_string(),
+                    right: second.to_string(),
+                    merge_base: false,
+                };
+            } else {
+                cli.scope = DiffScope::Compare {
+                    base: Some(first.to_string()),
+                    direct: true,
+                };
+            }
+        }
+    }
+
+    Ok(cli)
+}
