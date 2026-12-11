@@ -5,8 +5,8 @@ use std::process::Command;
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileBlobs, FileEntry,
-    FileStatus, LoadedDiff, RepoSummary, StageState,
+    is_binary_bytes, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileBlobs,
+    FileEntry, FileStatus, LoadedDiff, RepoSummary, StageState,
 };
 
 pub fn is_available() -> bool {
@@ -474,4 +474,69 @@ pub fn save_resolved_conflict(root: &Path, path: &str, content: &str) -> Result<
     std::fs::write(&full, content)
         .map_err(|e| format!("failed to write {}: {e}", full.display()))?;
     Ok(format!("Saved resolution to {path}"))
+}
+
+pub fn list_bookmarks(root: &Path) -> Result<Vec<BranchInfo>, String> {
+    let out = run_jj_str(
+        root,
+        &[
+            "bookmark",
+            "list",
+            "-T",
+            "name ++ \"\\t\" ++ if(remote, remote, \"\") ++ \"\\t\" ++ if(normal_target, normal_target.change_id().shortest(8), \"\") ++ \"\\t\" ++ if(normal_target, normal_target.description().first_line(), \"\") ++ \"\\n\"",
+        ],
+    )?;
+    let mut out_list = Vec::new();
+    for line in out.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.is_empty() || parts[0].is_empty() {
+            continue;
+        }
+        let remote = parts.get(1).copied().unwrap_or("").trim();
+        let is_remote = !remote.is_empty();
+        let name = if is_remote {
+            format!("{}@{remote}", parts[0])
+        } else {
+            parts[0].to_string()
+        };
+        out_list.push(BranchInfo {
+            refname: name.clone(),
+            name,
+            short_hash: parts.get(2).copied().unwrap_or("").to_string(),
+            upstream: None,
+            track: String::new(),
+            subject: parts.get(3).copied().unwrap_or("").to_string(),
+            is_current: false,
+            is_remote,
+        });
+    }
+    Ok(out_list)
+}
+
+pub fn checkout_bookmark(root: &Path, name: &str) -> Result<String, String> {
+    run_jj(root, &["new", name])?;
+    Ok(format!("Created new jj change on {name}"))
+}
+
+pub fn create_bookmark(root: &Path, name: &str) -> Result<String, String> {
+    run_jj(root, &["bookmark", "create", name])?;
+    Ok(format!("Created jj bookmark {name}"))
+}
+
+pub fn delete_bookmark(root: &Path, name: &str) -> Result<String, String> {
+    run_jj(root, &["bookmark", "delete", name])?;
+    Ok(format!("Deleted jj bookmark {name}"))
+}
+
+pub fn fetch(root: &Path) -> Result<String, String> {
+    run_jj(root, &["git", "fetch"])?;
+    Ok("Fetched jj git remotes".to_string())
+}
+
+pub fn push(root: &Path) -> Result<String, String> {
+    run_jj(root, &["git", "push"])?;
+    Ok("Pushed jj bookmarks to git remote".to_string())
 }

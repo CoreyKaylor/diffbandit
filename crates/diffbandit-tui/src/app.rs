@@ -17,8 +17,8 @@ use diffbandit_gfx::{
     TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
 };
 use diffbandit_vcs::{
-    read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileEntry, FileStatus, LoadedDiff, Repo,
-    RepoSummary, StageState, UndoStack, VcsKind,
+    read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileEntry, FileStatus,
+    LoadedDiff, Repo, RepoSummary, StageState, StashInfo, UndoStack, VcsKind,
 };
 
 use crate::cli::CliArgs;
@@ -52,6 +52,27 @@ pub enum DiffSide {
 pub enum SidebarTab {
     Files,
     Log,
+    Branches,
+    Stashes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    NewBranch,
+    NewStash { include_untracked: bool },
+}
+
+#[derive(Default)]
+pub struct PromptModal {
+    pub open: bool,
+    pub kind: Option<PromptKind>,
+    pub input: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingConfirm {
+    DeleteBranch(String),
+    DropStash(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +170,14 @@ pub struct App {
     pub selected_commit: usize,
     pub log_scroll: usize,
 
+    pub branches: Vec<BranchInfo>,
+    pub selected_branch: usize,
+    pub branches_scroll: usize,
+
+    pub stashes: Vec<StashInfo>,
+    pub selected_stash: usize,
+    pub stashes_scroll: usize,
+
     pub loaded: Option<LoadedDiff>,
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
@@ -174,6 +203,8 @@ pub struct App {
     pub show_help: bool,
     pub commit_modal: CommitModal,
     pub file_actions_modal: FileActionsModal,
+    pub prompt_modal: PromptModal,
+    pending_confirm: Option<PendingConfirm>,
     pub merge_view: Option<MergeView>,
     pub search: SearchState,
     pending_kitty_deletes: String,
@@ -236,6 +267,12 @@ impl App {
             commits: Vec::new(),
             selected_commit: 0,
             log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
@@ -263,6 +300,8 @@ impl App {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
             merge_view: None,
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
@@ -368,6 +407,24 @@ impl App {
             match repo.list_commits(200) {
                 Ok(c) => self.commits = c,
                 Err(_) => self.commits.clear(),
+            }
+            match repo.list_branches() {
+                Ok(b) => self.branches = b,
+                Err(_) => self.branches.clear(),
+            }
+            match repo.list_stashes() {
+                Ok(s) => self.stashes = s,
+                Err(_) => self.stashes.clear(),
+            }
+            if !self.branches.is_empty() {
+                self.selected_branch = self.selected_branch.min(self.branches.len() - 1);
+            } else {
+                self.selected_branch = 0;
+            }
+            if !self.stashes.is_empty() {
+                self.selected_stash = self.selected_stash.min(self.stashes.len() - 1);
+            } else {
+                self.selected_stash = 0;
             }
             match repo.list_entries(&self.scope) {
                 Ok(list) => self.entries = list,
@@ -676,6 +733,274 @@ impl App {
                 }
                 Err(e) => self.status_msg = format!("commit load error: {e}"),
             }
+        }
+    }
+
+    fn select_branch(&mut self, index: usize) {
+        if index >= self.branches.len() {
+            return;
+        }
+        self.selected_branch = index;
+        let br = self.branches[index].clone();
+        self.scope = if br.is_current {
+            self.base_scope.clone()
+        } else {
+            DiffScope::Range {
+                left: "HEAD".to_string(),
+                right: br.name.clone(),
+                merge_base: true,
+            }
+        };
+        self.diff_cache.clear();
+        if let Some(ref repo) = self.repo {
+            match repo.list_entries(&self.scope) {
+                Ok(list) => {
+                    self.entries = list;
+                    self.selected_file = 0;
+                    self.rebuild_panel_rows(true);
+                    self.load_selected_file(false);
+                }
+                Err(e) => self.status_msg = format!("branch preview error: {e}"),
+            }
+        }
+    }
+
+    fn select_stash(&mut self, index: usize) {
+        if index >= self.stashes.len() {
+            return;
+        }
+        self.selected_stash = index;
+        let st = self.stashes[index].clone();
+        self.scope = DiffScope::Range {
+            left: format!("{}^1", st.reference),
+            right: st.reference.clone(),
+            merge_base: false,
+        };
+        self.diff_cache.clear();
+        if let Some(ref repo) = self.repo {
+            match repo.list_entries(&self.scope) {
+                Ok(list) => {
+                    self.entries = list;
+                    self.selected_file = 0;
+                    self.rebuild_panel_rows(true);
+                    self.load_selected_file(false);
+                }
+                Err(e) => self.status_msg = format!("stash preview error: {e}"),
+            }
+        }
+    }
+
+    fn open_branches_tab(&mut self) {
+        if self.repo.is_none() {
+            return;
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Branches;
+        self.focus = Focus::Sidebar;
+        if let Some(ref repo) = self.repo {
+            if let Ok(list) = repo.list_branches() {
+                self.branches = list;
+                self.selected_branch = self
+                    .selected_branch
+                    .min(self.branches.len().saturating_sub(1));
+            }
+        }
+        if !self.branches.is_empty() {
+            self.select_branch(self.selected_branch);
+        }
+        self.invalidate_gfx();
+    }
+
+    fn open_stashes_tab(&mut self) {
+        if self.repo.is_none() {
+            return;
+        }
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Stashes;
+        self.focus = Focus::Sidebar;
+        if let Some(ref repo) = self.repo {
+            if let Ok(list) = repo.list_stashes() {
+                self.stashes = list;
+                self.selected_stash = self
+                    .selected_stash
+                    .min(self.stashes.len().saturating_sub(1));
+            }
+        }
+        if !self.stashes.is_empty() {
+            self.select_stash(self.selected_stash);
+        }
+        self.invalidate_gfx();
+    }
+
+    fn checkout_selected_branch(&mut self) {
+        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+            return;
+        };
+        if br.is_current {
+            self.sidebar_tab = SidebarTab::Files;
+            self.scope = self.base_scope.clone();
+            self.refresh_all();
+            self.status_msg = format!("Already on branch {}", br.name);
+            return;
+        }
+        let Some(ref repo) = self.repo else { return };
+        match repo.checkout_branch(&br.name, br.is_remote) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.sidebar_tab = SidebarTab::Files;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("checkout failed: {e}"),
+        }
+    }
+
+    fn merge_selected_branch(&mut self) {
+        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+            return;
+        };
+        let Some(ref repo) = self.repo else { return };
+        match repo.merge_branch(&br.name) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.sidebar_tab = SidebarTab::Files;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("merge failed: {e}"),
+        }
+    }
+
+    fn delete_selected_branch(&mut self, force: bool) {
+        let Some(br) = self.branches.get(self.selected_branch).cloned() else {
+            return;
+        };
+        if br.is_remote {
+            self.status_msg = format!("Cannot delete remote-tracking ref {} locally", br.name);
+            return;
+        }
+        if br.is_current {
+            self.status_msg = format!("Cannot delete currently checked-out branch {}", br.name);
+            return;
+        }
+        let expected = PendingConfirm::DeleteBranch(br.name.clone());
+        if self.pending_confirm.as_ref() != Some(&expected) {
+            self.pending_confirm = Some(expected);
+            self.status_msg = format!(
+                "Delete branch '{}'? Press {} again to confirm",
+                br.name,
+                if force { "D (force)" } else { "d (or D to force)" }
+            );
+            return;
+        }
+        self.pending_confirm = None;
+        let Some(ref repo) = self.repo else { return };
+        match repo.delete_branch(&br.name, force) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+                if !self.branches.is_empty() {
+                    self.select_branch(self.selected_branch);
+                }
+            }
+            Err(e) => self.status_msg = format!("delete branch failed: {e}"),
+        }
+    }
+
+    fn apply_or_pop_selected_stash(&mut self, pop: bool) {
+        let Some(st) = self.stashes.get(self.selected_stash).cloned() else {
+            return;
+        };
+        let Some(ref repo) = self.repo else { return };
+        let res = if pop {
+            repo.stash_pop(&st.reference)
+        } else {
+            repo.stash_apply(&st.reference)
+        };
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.sidebar_tab = SidebarTab::Files;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("stash error: {e}"),
+        }
+    }
+
+    fn drop_selected_stash(&mut self) {
+        let Some(st) = self.stashes.get(self.selected_stash).cloned() else {
+            return;
+        };
+        let expected = PendingConfirm::DropStash(st.reference.clone());
+        if self.pending_confirm.as_ref() != Some(&expected) {
+            self.pending_confirm = Some(expected);
+            self.status_msg = format!(
+                "Drop {} ({})? Press d again to confirm",
+                st.reference, st.message
+            );
+            return;
+        }
+        self.pending_confirm = None;
+        let Some(ref repo) = self.repo else { return };
+        match repo.stash_drop(&st.reference) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+                if !self.stashes.is_empty() {
+                    self.select_stash(self.selected_stash);
+                } else {
+                    self.scope = self.base_scope.clone();
+                    self.refresh_all();
+                }
+            }
+            Err(e) => self.status_msg = format!("stash drop failed: {e}"),
+        }
+    }
+
+    fn run_remote_sync(&mut self, kind: &str) {
+        let Some(ref repo) = self.repo else { return };
+        let res = match kind {
+            "fetch" => repo.fetch(),
+            "pull" => repo.pull(),
+            "push" => repo.push(),
+            _ => return,
+        };
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("{kind} failed: {e}"),
+        }
+    }
+
+    fn submit_prompt_modal(&mut self) {
+        let Some(kind) = self.prompt_modal.kind else {
+            self.prompt_modal.open = false;
+            return;
+        };
+        let input = self.prompt_modal.input.clone();
+        self.prompt_modal.open = false;
+        self.prompt_modal.input.clear();
+        self.prompt_modal.kind = None;
+        self.invalidate_gfx();
+
+        let Some(ref repo) = self.repo else { return };
+        let res = match kind {
+            PromptKind::NewBranch => repo.create_branch(&input),
+            PromptKind::NewStash { include_untracked } => repo.stash_push(&input, include_untracked),
+        };
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.scope = self.base_scope.clone();
+                if matches!(kind, PromptKind::NewBranch) {
+                    self.sidebar_tab = SidebarTab::Files;
+                }
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("error: {e}"),
         }
     }
 
@@ -1609,7 +1934,71 @@ impl App {
 
         // Incremental in-diff search bar captures input while open.
         if self.search.input_open {
-            match key.code {
+            // Tab-local actions for Branches & Stashes when Sidebar is focused
+        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
+        if self.focus == Focus::Sidebar {
+            match self.sidebar_tab {
+                SidebarTab::Branches => match key.code {
+                    KeyCode::Char('n') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewBranch),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    KeyCode::Char('m') => {
+                        self.merge_selected_branch();
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.delete_selected_branch(false);
+                        return;
+                    }
+                    KeyCode::Char('D') => {
+                        self.delete_selected_branch(true);
+                        return;
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
+                            self.select_branch(self.selected_branch);
+                            self.sidebar_tab = SidebarTab::Files;
+                            self.status_msg = format!("Comparing HEAD...{}", br.name);
+                        }
+                        return;
+                    }
+                    _ => {}
+                },
+                SidebarTab::Stashes => match key.code {
+                    KeyCode::Char('a') => {
+                        self.apply_or_pop_selected_stash(false);
+                        return;
+                    }
+                    KeyCode::Char('p') => {
+                        self.apply_or_pop_selected_stash(true);
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.drop_selected_stash();
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('Z') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewStash {
+                                include_untracked: false,
+                            }),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        match key.code {
                 KeyCode::Esc => {
                     self.cancel_search();
                 }
@@ -1640,9 +2029,103 @@ impl App {
             return;
         }
 
+        // Generic text prompt modal (New Branch / New Stash) captures all input while open.
+        if self.prompt_modal.open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.prompt_modal.open = false;
+                    self.prompt_modal.input.clear();
+                    self.prompt_modal.kind = None;
+                    self.invalidate_gfx();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(PromptKind::NewStash { include_untracked }) =
+                        self.prompt_modal.kind.as_mut()
+                    {
+                        *include_untracked = !*include_untracked;
+                    }
+                }
+                KeyCode::Enter => {
+                    self.submit_prompt_modal();
+                }
+                KeyCode::Backspace => {
+                    self.prompt_modal.input.pop();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.prompt_modal.input.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Commit modal captures all input while open.
         if self.commit_modal.open {
-            match key.code {
+            // Tab-local actions for Branches & Stashes when Sidebar is focused
+        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
+        if self.focus == Focus::Sidebar {
+            match self.sidebar_tab {
+                SidebarTab::Branches => match key.code {
+                    KeyCode::Char('n') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewBranch),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    KeyCode::Char('m') => {
+                        self.merge_selected_branch();
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.delete_selected_branch(false);
+                        return;
+                    }
+                    KeyCode::Char('D') => {
+                        self.delete_selected_branch(true);
+                        return;
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
+                            self.select_branch(self.selected_branch);
+                            self.sidebar_tab = SidebarTab::Files;
+                            self.status_msg = format!("Comparing HEAD...{}", br.name);
+                        }
+                        return;
+                    }
+                    _ => {}
+                },
+                SidebarTab::Stashes => match key.code {
+                    KeyCode::Char('a') => {
+                        self.apply_or_pop_selected_stash(false);
+                        return;
+                    }
+                    KeyCode::Char('p') => {
+                        self.apply_or_pop_selected_stash(true);
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.drop_selected_stash();
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('Z') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewStash {
+                                include_untracked: false,
+                            }),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        match key.code {
                 KeyCode::Esc => {
                     self.commit_modal.open = false;
                     self.invalidate_gfx();
@@ -1680,7 +2163,71 @@ impl App {
 
         // File actions modal captures input while open.
         if self.file_actions_modal.open {
-            match key.code {
+            // Tab-local actions for Branches & Stashes when Sidebar is focused
+        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
+        if self.focus == Focus::Sidebar {
+            match self.sidebar_tab {
+                SidebarTab::Branches => match key.code {
+                    KeyCode::Char('n') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewBranch),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    KeyCode::Char('m') => {
+                        self.merge_selected_branch();
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.delete_selected_branch(false);
+                        return;
+                    }
+                    KeyCode::Char('D') => {
+                        self.delete_selected_branch(true);
+                        return;
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
+                            self.select_branch(self.selected_branch);
+                            self.sidebar_tab = SidebarTab::Files;
+                            self.status_msg = format!("Comparing HEAD...{}", br.name);
+                        }
+                        return;
+                    }
+                    _ => {}
+                },
+                SidebarTab::Stashes => match key.code {
+                    KeyCode::Char('a') => {
+                        self.apply_or_pop_selected_stash(false);
+                        return;
+                    }
+                    KeyCode::Char('p') => {
+                        self.apply_or_pop_selected_stash(true);
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.drop_selected_stash();
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('Z') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewStash {
+                                include_untracked: false,
+                            }),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
+        match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.file_actions_modal.open = false;
                     self.invalidate_gfx();
@@ -1721,6 +2268,9 @@ impl App {
         // Clear pending boundary confirmation on any unrelated key.
         if !matches!(key.code, KeyCode::Char(']' | '[' | 'c')) {
             self.pending_file_boundary = None;
+        }
+        if !matches!(key.code, KeyCode::Char('d' | 'D')) {
+            self.pending_confirm = None;
         }
 
         // Handle pending multi-key sequences (`]c`, `[c`, `]f`, `[f`, `]d`, `[d`, `]s`,
@@ -1789,6 +2339,8 @@ impl App {
                                     }
                                 }
                                 SidebarTab::Log => self.select_commit(0),
+                                SidebarTab::Branches => self.select_branch(0),
+                                SidebarTab::Stashes => self.select_stash(0),
                             }
                         } else if let Some(ref mut mv) = self.merge_view {
                             mv.align_top();
@@ -1965,6 +2517,70 @@ impl App {
             return;
         }
 
+        // Tab-local actions for Branches & Stashes when Sidebar is focused
+        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
+        if self.focus == Focus::Sidebar {
+            match self.sidebar_tab {
+                SidebarTab::Branches => match key.code {
+                    KeyCode::Char('n') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewBranch),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    KeyCode::Char('m') => {
+                        self.merge_selected_branch();
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.delete_selected_branch(false);
+                        return;
+                    }
+                    KeyCode::Char('D') => {
+                        self.delete_selected_branch(true);
+                        return;
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
+                            self.select_branch(self.selected_branch);
+                            self.sidebar_tab = SidebarTab::Files;
+                            self.status_msg = format!("Comparing HEAD...{}", br.name);
+                        }
+                        return;
+                    }
+                    _ => {}
+                },
+                SidebarTab::Stashes => match key.code {
+                    KeyCode::Char('a') => {
+                        self.apply_or_pop_selected_stash(false);
+                        return;
+                    }
+                    KeyCode::Char('p') => {
+                        self.apply_or_pop_selected_stash(true);
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        self.drop_selected_stash();
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('Z') => {
+                        self.prompt_modal = PromptModal {
+                            open: true,
+                            kind: Some(PromptKind::NewStash {
+                                include_untracked: false,
+                            }),
+                            input: String::new(),
+                        };
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
@@ -2043,6 +2659,34 @@ impl App {
                         self.select_commit(self.selected_commit);
                     }
                 }
+            }
+            KeyCode::Char('3') | KeyCode::Char('B') => {
+                self.open_branches_tab();
+            }
+            KeyCode::Char('4') | KeyCode::Char('S') => {
+                self.open_stashes_tab();
+            }
+            KeyCode::Char('Z') if self.repo.is_some() => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::NewStash {
+                        include_untracked: false,
+                    }),
+                    input: String::new(),
+                };
+            }
+            KeyCode::Char('f') if self.focus == Focus::Sidebar && self.repo.is_some() => {
+                self.run_remote_sync("fetch");
+            }
+            KeyCode::Char('p')
+                if self.focus == Focus::Sidebar
+                    && self.sidebar_tab != SidebarTab::Stashes
+                    && self.repo.is_some() =>
+            {
+                self.run_remote_sync("pull");
+            }
+            KeyCode::Char('P') if self.focus == Focus::Sidebar && self.repo.is_some() => {
+                self.run_remote_sync("push");
             }
             KeyCode::Char('s') => {
                 self.scroll_lock = !self.scroll_lock;
@@ -2214,6 +2858,16 @@ impl App {
                                 self.select_commit(self.commits.len() - 1);
                             }
                         }
+                        SidebarTab::Branches => {
+                            if !self.branches.is_empty() {
+                                self.select_branch(self.branches.len() - 1);
+                            }
+                        }
+                        SidebarTab::Stashes => {
+                            if !self.stashes.is_empty() {
+                                self.select_stash(self.stashes.len() - 1);
+                            }
+                        }
                     }
                 } else if let Some(ref mut mv) = self.merge_view {
                     mv.align_bottom();
@@ -2221,15 +2875,30 @@ impl App {
                     self.align_bottom();
                 }
             }
-            KeyCode::Enter if self.focus == Focus::Sidebar => {
-                if self.sidebar_tab == SidebarTab::Log {
+            KeyCode::Enter if self.focus == Focus::Sidebar => match self.sidebar_tab {
+                SidebarTab::Log => {
                     self.sidebar_tab = SidebarTab::Files;
-                } else if matches!(self.panel_rows.get(self.selected_row), Some(PanelRow::Dir { .. })) {
-                    self.toggle_dir_at_row(self.selected_row);
-                } else {
-                    self.focus = Focus::Diff;
                 }
-            }
+                SidebarTab::Branches => {
+                    self.checkout_selected_branch();
+                }
+                SidebarTab::Stashes => {
+                    if !self.stashes.is_empty() {
+                        self.select_stash(self.selected_stash);
+                        self.sidebar_tab = SidebarTab::Files;
+                    }
+                }
+                SidebarTab::Files => {
+                    if matches!(
+                        self.panel_rows.get(self.selected_row),
+                        Some(PanelRow::Dir { .. })
+                    ) {
+                        self.toggle_dir_at_row(self.selected_row);
+                    } else {
+                        self.focus = Focus::Diff;
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -2272,11 +2941,35 @@ impl App {
                     self.select_commit(next);
                 }
             }
+            SidebarTab::Branches => {
+                if self.branches.is_empty() {
+                    return;
+                }
+                let next = (self.selected_branch as isize + delta)
+                    .clamp(0, self.branches.len() as isize - 1) as usize;
+                if next != self.selected_branch {
+                    self.select_branch(next);
+                }
+            }
+            SidebarTab::Stashes => {
+                if self.stashes.is_empty() {
+                    return;
+                }
+                let next = (self.selected_stash as isize + delta)
+                    .clamp(0, self.stashes.len() as isize - 1) as usize;
+                if next != self.selected_stash {
+                    self.select_stash(next);
+                }
+            }
         }
     }
 
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
-        if self.commit_modal.open || self.file_actions_modal.open || self.show_help {
+        if self.commit_modal.open
+            || self.file_actions_modal.open
+            || self.prompt_modal.open
+            || self.show_help
+        {
             return;
         }
         let col = ev.column;
@@ -2385,6 +3078,18 @@ impl App {
                                 let idx = self.log_scroll + offset;
                                 if idx < self.commits.len() {
                                     self.select_commit(idx);
+                                }
+                            }
+                            SidebarTab::Branches => {
+                                let idx = self.branches_scroll + offset;
+                                if idx < self.branches.len() {
+                                    self.select_branch(idx);
+                                }
+                            }
+                            SidebarTab::Stashes => {
+                                let idx = self.stashes_scroll + offset;
+                                if idx < self.stashes.len() {
+                                    self.select_stash(idx);
                                 }
                             }
                         }
@@ -2511,7 +3216,10 @@ impl App {
         if self.layout.sidebar.w > 0 {
             self.render_sidebar();
         }
-        let modal_open = self.show_help || self.commit_modal.open || self.file_actions_modal.open;
+        let modal_open = self.show_help
+            || self.commit_modal.open
+            || self.file_actions_modal.open
+            || self.prompt_modal.open;
         if let Some(ref mut mv) = self.merge_view {
             let merge_area = Rect::new(
                 self.layout.diff_header.x,
@@ -2541,6 +3249,8 @@ impl App {
 
         if self.commit_modal.open {
             self.render_commit_modal();
+        } else if self.prompt_modal.open {
+            self.render_prompt_modal();
         } else if self.file_actions_modal.open {
             self.render_file_actions_modal();
         } else if self.show_help {
@@ -2715,11 +3425,18 @@ impl App {
         };
         let title = match self.sidebar_tab {
             SidebarTab::Files => format!(
-                "1:Files ({}) [{}] │ 2:Log",
-                self.entries.len(),
-                self.panel_view.label()
+                "[1:Files({})] 2:Log 3:Br 4:St",
+                self.entries.len()
             ),
-            SidebarTab::Log => format!("1:Files │ 2:Log ({})", self.commits.len()),
+            SidebarTab::Log => format!("1:Files [2:Log({})] 3:Br 4:St", self.commits.len()),
+            SidebarTab::Branches => format!(
+                "1:Files 2:Log [3:Br({})] 4:St",
+                self.branches.len()
+            ),
+            SidebarTab::Stashes => format!(
+                "1:Files 2:Log 3:Br [4:St({})]",
+                self.stashes.len()
+            ),
         };
         self.screen.draw_box(
             sb,
@@ -2952,6 +3669,115 @@ impl App {
                     );
                 }
             }
+            SidebarTab::Branches => {
+                if self.branches.is_empty() {
+                    self.screen.put_str(
+                        body.x + 1,
+                        body.y + 1,
+                        body.w.saturating_sub(2),
+                        "No branches",
+                        Style::default().fg(self.theme.fg_muted).bg(self.theme.bg_alt),
+                    );
+                    return;
+                }
+                if self.selected_branch < self.branches_scroll {
+                    self.branches_scroll = self.selected_branch;
+                } else if self.selected_branch >= self.branches_scroll + max_rows {
+                    self.branches_scroll = self.selected_branch + 1 - max_rows;
+                }
+                for row in 0..max_rows {
+                    let idx = self.branches_scroll + row;
+                    let Some(br) = self.branches.get(idx) else { break };
+                    let y = body.y + row as u16;
+                    let selected = idx == self.selected_branch;
+                    let row_bg = if selected {
+                        self.theme.bg_selected
+                    } else {
+                        self.theme.bg_alt
+                    };
+                    self.screen
+                        .fill_rect(Rect::new(body.x, y, body.w, 1), Style::default().bg(row_bg));
+                    let prefix = if br.is_current { "* " } else { "  " };
+                    let name_fg = if br.is_current {
+                        self.theme.ok
+                    } else if br.is_remote {
+                        self.theme.accent_alt
+                    } else if selected {
+                        self.theme.fg
+                    } else {
+                        self.theme.fg_muted
+                    };
+                    let mut st = Style::default().fg(name_fg).bg(row_bg);
+                    if br.is_current {
+                        st = st.bold();
+                    }
+                    let pw = self.screen.put_str(body.x, y, body.w, prefix, st);
+                    let nw = self.screen.put_str(
+                        body.x + pw,
+                        y,
+                        body.w.saturating_sub(pw),
+                        &br.name,
+                        st,
+                    );
+                    if !br.track.is_empty() && body.w > pw + nw + 2 {
+                        let trk = format!(" {}", br.track);
+                        self.screen.put_str(
+                            body.x + pw + nw,
+                            y,
+                            body.w.saturating_sub(pw + nw),
+                            &trk,
+                            Style::default().fg(self.theme.warn).bg(row_bg),
+                        );
+                    }
+                }
+            }
+            SidebarTab::Stashes => {
+                if self.stashes.is_empty() {
+                    self.screen.put_str(
+                        body.x + 1,
+                        body.y + 1,
+                        body.w.saturating_sub(2),
+                        "No stashes (press Z to stash)",
+                        Style::default().fg(self.theme.fg_muted).bg(self.theme.bg_alt),
+                    );
+                    return;
+                }
+                if self.selected_stash < self.stashes_scroll {
+                    self.stashes_scroll = self.selected_stash;
+                } else if self.selected_stash >= self.stashes_scroll + max_rows {
+                    self.stashes_scroll = self.selected_stash + 1 - max_rows;
+                }
+                for row in 0..max_rows {
+                    let idx = self.stashes_scroll + row;
+                    let Some(st_item) = self.stashes.get(idx) else { break };
+                    let y = body.y + row as u16;
+                    let selected = idx == self.selected_stash;
+                    let row_bg = if selected {
+                        self.theme.bg_selected
+                    } else {
+                        self.theme.bg_alt
+                    };
+                    self.screen
+                        .fill_rect(Rect::new(body.x, y, body.w, 1), Style::default().bg(row_bg));
+                    let tag = format!("{} ", st_item.reference);
+                    let tw = self.screen.put_str(
+                        body.x,
+                        y,
+                        body.w,
+                        &tag,
+                        Style::default().fg(self.theme.warn).bg(row_bg),
+                    );
+                    self.screen.put_str(
+                        body.x + tw,
+                        y,
+                        body.w.saturating_sub(tw),
+                        &st_item.message,
+                        Style::default()
+                            .fg(if selected { self.theme.fg } else { self.theme.fg_muted })
+                            .bg(row_bg),
+                    );
+                }
+            }
         }
     }
 
@@ -3028,6 +3854,7 @@ impl App {
         if self.use_kitty
             && !self.show_help
             && !self.commit_modal.open
+            && !self.prompt_modal.open
             && !self.file_actions_modal.open
         {
             self.render_kitty_gfx(kitty_prefix, rows, active_chunk);
@@ -3587,7 +4414,11 @@ impl App {
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if self.focus == Focus::Sidebar {
-            " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ / search │ u undo │ cc commit │ J/K scroll │ E nvim │ g? help │ q quit ".to_string()
+            match self.sidebar_tab {
+                SidebarTab::Branches => " j/k nav │ Enter checkout │ c compare │ n new │ m merge │ d/D delete │ f fetch │ p pull │ P push │ 1-4 tabs │ q quit ".to_string(),
+                SidebarTab::Stashes => " j/k nav │ Enter inspect │ a apply │ p pop │ d drop │ Z new stash │ 1-4 tabs │ g? help │ q quit ".to_string(),
+                _ => " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ Z stash │ f/p/P sync │ cc commit │ 1-4 tabs │ g? help │ q quit ".to_string(),
+            }
         } else {
             " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ / search │ u undo │ C panel │ s lock │ gf edit │ g? help │ q quit ".to_string()
         };
@@ -3642,6 +4473,45 @@ impl App {
                 .bold(),
         );
         let input = format!("> {}▌", self.commit_modal.message);
+        self.screen.put_str(
+            rect.x + 2,
+            rect.y + 3,
+            rect.w.saturating_sub(4),
+            &input,
+            Style::default().fg(self.theme.fg).bg(self.theme.bg_selected),
+        );
+    }
+
+    fn render_prompt_modal(&mut self) {
+        let w = (self.screen.width * 3 / 5)
+            .clamp(42, 76)
+            .min(self.screen.width);
+        let h = 7u16.min(self.screen.height);
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        self.screen
+            .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
+        let title = match self.prompt_modal.kind {
+            Some(PromptKind::NewBranch) => "New Branch Name (Enter create & switch, Esc cancel)",
+            Some(PromptKind::NewStash {
+                include_untracked: true,
+            }) => "Stash Message [+untracked] (Enter stash, Ctrl-U toggle -u, Esc cancel)",
+            Some(PromptKind::NewStash {
+                include_untracked: false,
+            }) => "Stash Message (Enter stash, Ctrl-U include untracked, Esc cancel)",
+            None => "Input",
+        };
+        self.screen.draw_box(
+            rect,
+            title,
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(self.theme.warn)
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+        let input = format!("> {}▌", self.prompt_modal.input);
         self.screen.put_str(
             rect.x + 2,
             rect.y + 3,
@@ -3741,7 +4611,10 @@ impl App {
             ("]s", "Snap opposite pane to cursor line"),
             ("Enter / Tab", "Focus diff from panel │ toggle sidebar/diff focus"),
             ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
-            ("C / L, 1 / 2", "Focus Files panel / Focus Commit Log"),
+            ("C/L/B/S, 1-4", "Tabs: 1:Files │ 2:Log │ 3:Branches │ 4:Stashes"),
+            ("Branches (3)", "Enter checkout │ c compare │ n new │ m merge │ d/D del"),
+            ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
+            ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
             ("gzp / gzk", "Toggle panel visibility │ toggle Kitty vs cells"),
             ("Space / >> / u", "Stage/unstage file or hunk │ apply left hunk │ undo"),
@@ -4149,6 +5022,12 @@ mod tests {
             commits: Vec::new(),
             selected_commit: 0,
             log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
@@ -4172,6 +5051,8 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
             merge_view: None,
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
@@ -4418,6 +5299,12 @@ mod tests {
             commits: Vec::new(),
             selected_commit: 0,
             log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
@@ -4441,6 +5328,8 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
             merge_view: None,
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
@@ -4789,5 +5678,182 @@ mod tests {
         assert!(msframe.contains("48;2;249;226;175"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_branches_stashes_and_remote_sync_workflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_br_st_test_{}",
+            std::process::id()
+        ));
+        let bare = std::env::temp_dir().join(format!(
+            "diffbandit_tui_br_st_bare_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&bare).unwrap();
+
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare, &["init", "-q", "--bare"]);
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        run_git(&dir, &["config", "user.email", "test@example.com"]);
+        run_git(&dir, &["config", "user.name", "Test User"]);
+        run_git(&dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        run_git(&dir, &["add", "app.rs"]);
+        run_git(&dir, &["commit", "-q", "-m", "initial"]);
+        run_git(&dir, &["remote", "add", "origin", &bare.display().to_string()]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: false,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(120, 30),
+        };
+        app.refresh_all();
+
+        // Push to origin via `P`, then fetch via `f`.
+        app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+        assert!(app.status_msg.contains("origin/main"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(app.status_msg.contains("Fetched"));
+
+        // Open Branches tab (`3`), create `feat/demo` via `n` modal.
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Branches);
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.prompt_modal.open);
+        for ch in "feat/demo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let _ = app.render(120, 30);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.repo_summary.branch, "feat/demo");
+
+        // Make a working-tree edit, stash it via `Z` modal, inspect in `4` Stashes tab, pop via `p`!
+        std::fs::write(dir.join("app.rs"), "fn main() { println!(\"stashed\"); }\n").unwrap();
+        app.refresh_all();
+        app.handle_key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::SHIFT));
+        assert!(app.prompt_modal.open);
+        for ch in "wip".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.stashes.len(), 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
+        let st_frame = app.render(120, 30);
+        assert!(st_frame.contains("stash@{0}"));
+        assert!(app.right_lines.join("\n").contains("stashed"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.stashes.is_empty());
+        assert!(std::fs::read_to_string(dir.join("app.rs"))
+            .unwrap()
+            .contains("stashed"));
+
+        // Switch back to `main` via Branches tab (`3`, `j`, `Enter`), then delete `feat/demo` (`d`, `d`).
+        std::fs::write(dir.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        let main_idx = app
+            .branches
+            .iter()
+            .position(|b| b.name == "main")
+            .unwrap();
+        app.selected_branch = main_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.repo_summary.branch, "main");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        let feat_idx = app
+            .branches
+            .iter()
+            .position(|b| b.name == "feat/demo")
+            .unwrap();
+        app.selected_branch = feat_idx;
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.status_msg.contains("confirm"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(!app.branches.iter().any(|b| b.name == "feat/demo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }

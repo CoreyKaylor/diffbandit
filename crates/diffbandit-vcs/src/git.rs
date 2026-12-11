@@ -8,8 +8,8 @@ use diffbandit_diff::{staging, DiffOptions, Hunk};
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileBlobs, FileEntry,
-    FileStatus, LoadedDiff, RepoSummary, StageState,
+    is_binary_bytes, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileBlobs,
+    FileEntry, FileStatus, LoadedDiff, RepoSummary, StageState, StashInfo,
 };
 
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -878,5 +878,280 @@ pub fn save_resolved_conflict(
         Ok(format!("Resolved and staged {path}"))
     } else {
         Ok(format!("Saved resolution to {path}"))
+    }
+}
+
+fn git_dir_path(root: &Path) -> PathBuf {
+    run_git_str(root, &["rev-parse", "--git-dir"])
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        })
+        .unwrap_or_else(|_| root.join(".git"))
+}
+
+fn has_in_progress_operation(root: &Path) -> bool {
+    let gd = git_dir_path(root);
+    gd.join("MERGE_HEAD").exists()
+        || gd.join("REBASE_HEAD").exists()
+        || gd.join("rebase-merge").exists()
+        || gd.join("rebase-apply").exists()
+        || gd.join("CHERRY_PICK_HEAD").exists()
+        || gd.join("REVERT_HEAD").exists()
+}
+
+fn format_track(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "gone" {
+        return "gone".to_string();
+    }
+    let mut parts = Vec::new();
+    for piece in trimmed.split(',') {
+        let p = piece.trim();
+        if let Some(n) = p.strip_prefix("ahead ") {
+            parts.push(format!("↑{}", n.trim()));
+        } else if let Some(n) = p.strip_prefix("behind ") {
+            parts.push(format!("↓{}", n.trim()));
+        }
+    }
+    parts.join(" ")
+}
+
+/// List local and remote branches (matches `diffbandit.nvim`'s `for-each-ref`
+/// ordering: current branch first, then locals alphabetically, then remotes).
+pub fn list_branches(root: &Path) -> Result<Vec<BranchInfo>, String> {
+    let out = run_git_str(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(HEAD)%09%(refname)%09%(refname:short)%09%(objectname:short)%09%(upstream:short)%09%(upstream:track)%09%(contents:subject)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let mut branches = Vec::new();
+    for line in out.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let is_current = parts[0].trim() == "*";
+        let refname = parts[1].to_string();
+        let name = parts[2].to_string();
+        if name.is_empty() || name.ends_with("/HEAD") {
+            continue;
+        }
+        let is_remote = refname.starts_with("refs/remotes/");
+        let short_hash = parts[3].to_string();
+        let upstream = parts
+            .get(4)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let track = parts.get(5).map(|s| format_track(s)).unwrap_or_default();
+        let subject = parts.get(6).copied().unwrap_or("").to_string();
+        branches.push(BranchInfo {
+            name,
+            refname,
+            short_hash,
+            upstream,
+            track,
+            subject,
+            is_current,
+            is_remote,
+        });
+    }
+    branches.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| a.is_remote.cmp(&b.is_remote))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(branches)
+}
+
+pub fn checkout_branch(root: &Path, name: &str, is_remote: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("branch name is required".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot switch branches while a Git merge/rebase is in progress".to_string());
+    }
+    if is_remote {
+        run_git(root, &["switch", "--track", name])?;
+        Ok(format!("Switched to tracking branch for {name}"))
+    } else {
+        run_git(root, &["switch", name])?;
+        Ok(format!("Switched to branch {name}"))
+    }
+}
+
+pub fn create_branch(root: &Path, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("branch name cannot be empty".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot create/switch branch while a Git merge/rebase is in progress".to_string());
+    }
+    run_git(root, &["switch", "-c", name])?;
+    Ok(format!("Created and switched to branch {name}"))
+}
+
+pub fn delete_branch(root: &Path, name: &str, force: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("branch name is required".to_string());
+    }
+    if current_branch(root).as_deref() == Some(name) {
+        return Err(format!("cannot delete currently checked-out branch {name}"));
+    }
+    let flag = if force { "-D" } else { "-d" };
+    run_git(root, &["branch", flag, name])?;
+    Ok(format!("Deleted branch {name}"))
+}
+
+pub fn merge_branch(root: &Path, name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("branch name is required".to_string());
+    }
+    if current_branch(root).as_deref() == Some(name) {
+        return Err(format!("cannot merge {name} into itself"));
+    }
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["merge", name])
+        .output()
+        .map_err(|e| format!("failed to run git merge: {e}"))?;
+    if out.status.success() {
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("merged")
+            .trim()
+            .to_string();
+        Ok(format!("Merged {name}: {first}"))
+    } else {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stdout.contains("CONFLICT") || stderr.contains("CONFLICT") {
+            Ok(format!(
+                "Merged {name} with conflicts — select conflicted file to resolve in 3-way merge"
+            ))
+        } else {
+            let msg = stderr.trim();
+            Err(if msg.is_empty() {
+                stdout.trim().to_string()
+            } else {
+                msg.to_string()
+            })
+        }
+    }
+}
+
+pub fn list_stashes(root: &Path) -> Result<Vec<StashInfo>, String> {
+    let out = run_git_str(root, &["stash", "list", "--format=%gd%x09%h%x09%cr%x09%gs"])?;
+    let mut stashes = Vec::new();
+    for line in out.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        stashes.push(StashInfo {
+            reference: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            age: parts[2].to_string(),
+            message: parts[3].to_string(),
+        });
+    }
+    Ok(stashes)
+}
+
+pub fn stash_push(root: &Path, message: &str, include_untracked: bool) -> Result<String, String> {
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("-u");
+    }
+    let msg = message.trim();
+    if !msg.is_empty() {
+        args.push("-m");
+        args.push(msg);
+    }
+    let out = run_git_str(root, &args)?;
+    let first = out.lines().next().unwrap_or("Saved stash").trim();
+    Ok(first.to_string())
+}
+
+pub fn stash_apply(root: &Path, reference: &str) -> Result<String, String> {
+    run_git(root, &["stash", "apply", reference])?;
+    Ok(format!("Applied {reference}"))
+}
+
+pub fn stash_pop(root: &Path, reference: &str) -> Result<String, String> {
+    run_git(root, &["stash", "pop", reference])?;
+    Ok(format!("Popped {reference}"))
+}
+
+pub fn stash_drop(root: &Path, reference: &str) -> Result<String, String> {
+    run_git(root, &["stash", "drop", reference])?;
+    Ok(format!("Dropped {reference}"))
+}
+
+pub fn fetch(root: &Path) -> Result<String, String> {
+    run_git(root, &["fetch", "--prune"])?;
+    Ok("Fetched remotes (--prune)".to_string())
+}
+
+pub fn pull(root: &Path) -> Result<String, String> {
+    let out = run_git_str(root, &["pull"])?;
+    let first = out.lines().next().unwrap_or("Pulled from upstream").trim();
+    Ok(format!("Pull: {first}"))
+}
+
+pub fn push(root: &Path) -> Result<String, String> {
+    // If current branch has no upstream configured yet, set upstream to `origin`
+    // automatically when an `origin` remote exists (matches lazygit ergonomics).
+    let has_upstream = run_git(
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .is_ok();
+    if has_upstream {
+        run_git(root, &["push"])?;
+        Ok("Pushed to upstream".to_string())
+    } else if let Some(branch) = current_branch(root) {
+        let remotes = run_git_str(root, &["remote"]).unwrap_or_default();
+        let target_remote = if remotes.lines().any(|r| r.trim() == "origin") {
+            Some("origin".to_string())
+        } else {
+            remotes
+                .lines()
+                .map(str::trim)
+                .find(|r| !r.is_empty())
+                .map(String::from)
+        };
+        if let Some(remote) = target_remote {
+            run_git(root, &["push", "-u", &remote, &branch])?;
+            Ok(format!("Pushed {branch} -> {remote}/{branch} (upstream set)"))
+        } else {
+            Err("no Git remote configured".to_string())
+        }
+    } else {
+        Err("cannot push from detached HEAD".to_string())
     }
 }

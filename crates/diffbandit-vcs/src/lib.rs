@@ -203,6 +203,28 @@ pub struct IgnorePattern {
     pub pattern: String,
 }
 
+/// One local or remote branch (or Jujutsu bookmark).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    pub refname: String,
+    pub short_hash: String,
+    pub upstream: Option<String>,
+    pub track: String,
+    pub subject: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+}
+
+/// One Git stash entry (`stash@{0}`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashInfo {
+    pub reference: String,
+    pub short_hash: String,
+    pub age: String,
+    pub message: String,
+}
+
 /// Repository handle encapsulating detected VCS kind and root directory.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -697,6 +719,106 @@ impl Repo {
         }
     }
 
+    pub fn list_branches(&self) -> Result<Vec<BranchInfo>, String> {
+        match self.kind {
+            VcsKind::Git => git::list_branches(&self.root),
+            VcsKind::Jj => jj::list_bookmarks(&self.root),
+            VcsKind::Files => Ok(Vec::new()),
+        }
+    }
+
+    pub fn checkout_branch(&self, name: &str, is_remote: bool) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::checkout_branch(&self.root, name, is_remote),
+            VcsKind::Jj => jj::checkout_bookmark(&self.root, name),
+            VcsKind::Files => Err("checkout is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn create_branch(&self, name: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::create_branch(&self.root, name),
+            VcsKind::Jj => jj::create_bookmark(&self.root, name),
+            VcsKind::Files => Err("create branch is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::delete_branch(&self.root, name, force),
+            VcsKind::Jj => jj::delete_bookmark(&self.root, name),
+            VcsKind::Files => Err("delete branch is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn merge_branch(&self, name: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::merge_branch(&self.root, name),
+            VcsKind::Jj => Err("use `jj new @ <rev>` to create a merge commit in jj".to_string()),
+            VcsKind::Files => Err("merge is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn list_stashes(&self) -> Result<Vec<StashInfo>, String> {
+        match self.kind {
+            VcsKind::Git => git::list_stashes(&self.root),
+            VcsKind::Jj | VcsKind::Files => Ok(Vec::new()),
+        }
+    }
+
+    pub fn stash_push(&self, message: &str, include_untracked: bool) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::stash_push(&self.root, message, include_untracked),
+            VcsKind::Jj => Err("jj does not need stashes — create a new change instead".to_string()),
+            VcsKind::Files => Err("stash is only available in a Git repository".to_string()),
+        }
+    }
+
+    pub fn stash_apply(&self, reference: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::stash_apply(&self.root, reference),
+            _ => Err("stash is only available in a Git repository".to_string()),
+        }
+    }
+
+    pub fn stash_pop(&self, reference: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::stash_pop(&self.root, reference),
+            _ => Err("stash is only available in a Git repository".to_string()),
+        }
+    }
+
+    pub fn stash_drop(&self, reference: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::stash_drop(&self.root, reference),
+            _ => Err("stash is only available in a Git repository".to_string()),
+        }
+    }
+
+    pub fn fetch(&self) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::fetch(&self.root),
+            VcsKind::Jj => jj::fetch(&self.root),
+            VcsKind::Files => Err("fetch is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn pull(&self) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::pull(&self.root),
+            VcsKind::Jj => jj::fetch(&self.root),
+            VcsKind::Files => Err("pull is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn push(&self) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::push(&self.root),
+            VcsKind::Jj => jj::push(&self.root),
+            VcsKind::Files => Err("push is only available in a repository".to_string()),
+        }
+    }
+
     pub fn commit(&self, message: &str, amend: bool) -> Result<String, String> {
         let trimmed = message.trim();
         if trimmed.is_empty() {
@@ -955,5 +1077,77 @@ mod tests {
         assert_eq!(base, "keep\nbase_val\ntail\n");
         assert_eq!(local, "keep\nlocal_val\ntail\n");
         assert_eq!(remote, "keep\nremote_val\ntail\n");
+    }
+
+    #[test]
+    fn git_branches_stashes_and_remote_sync() {
+        let tr = make_temp_git_repo();
+        let bare = std::env::temp_dir().join(format!(
+            "diffbandit_vcs_bare_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        git_cmd(&bare, &["init", "-q", "--bare"]);
+
+        git_cmd(&tr.dir, &["remote", "add", "origin", &bare.display().to_string()]);
+
+        // Push sets upstream automatically when none is configured.
+        let push_msg = tr.repo.push().unwrap();
+        assert!(push_msg.contains("origin/main"));
+
+        // Create feature branch, make commit, switch back, list branches, merge, delete!
+        tr.repo.create_branch("feature/ui").unwrap();
+        std::fs::write(tr.dir.join("feature.txt"), "hello\n").unwrap();
+        git_cmd(&tr.dir, &["add", "feature.txt"]);
+        git_cmd(&tr.dir, &["commit", "-q", "-m", "add feature"]);
+        let branches = tr.repo.list_branches().unwrap();
+        assert!(branches[0].is_current && branches[0].name == "feature/ui");
+        assert!(branches.iter().any(|b| b.name == "main" && !b.is_remote));
+        assert!(branches.iter().any(|b| b.name == "origin/main" && b.is_remote));
+
+        tr.repo.checkout_branch("main", false).unwrap();
+        tr.repo.merge_branch("feature/ui").unwrap();
+        assert!(tr.dir.join("feature.txt").exists());
+        tr.repo.delete_branch("feature/ui", false).unwrap();
+        assert!(!tr
+            .repo
+            .list_branches()
+            .unwrap()
+            .iter()
+            .any(|b| b.name == "feature/ui"));
+
+        // Stash push, list, preview diff via Range, pop!
+        std::fs::write(tr.dir.join("app.txt"), "one\nstashed line\nthree\nfour\nfive\n").unwrap();
+        tr.repo.stash_push("wip notes", false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join("app.txt")).unwrap(),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+        let stashes = tr.repo.list_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].message.contains("wip notes"));
+
+        let stash_scope = DiffScope::Range {
+            left: format!("{}^1", stashes[0].reference),
+            right: stashes[0].reference.clone(),
+            merge_base: false,
+        };
+        let stash_files = tr.repo.list_entries(&stash_scope).unwrap();
+        assert_eq!(stash_files.len(), 1);
+        assert_eq!(stash_files[0].path, "app.txt");
+        let diff = tr.repo.load_diff(&stash_scope, &stash_files[0]).unwrap();
+        assert!(diff.right_text.contains("stashed line"));
+
+        tr.repo.stash_pop(&stashes[0].reference).unwrap();
+        assert!(tr.repo.list_stashes().unwrap().is_empty());
+        assert!(std::fs::read_to_string(tr.dir.join("app.txt"))
+            .unwrap()
+            .contains("stashed line"));
+
+        // Fetch succeeds cleanly against bare origin.
+        tr.repo.fetch().unwrap();
+
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }
