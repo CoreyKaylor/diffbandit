@@ -23,12 +23,14 @@ use diffbandit_vcs::{
 
 use crate::branches_view::{BranchFocus, BranchesView};
 use crate::cli::CliArgs;
+use crate::fuzzy::FilterBar;
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
 use crate::search::{SearchMatch, SearchOrigin, SearchPane, SearchState};
+use crate::stashes_view::{StashFocus, StashesView};
 use crate::syntax::{self, Lang, TokenKind};
 use crate::theme::Theme;
 
@@ -211,6 +213,9 @@ pub struct App {
     pub merge_view: Option<MergeView>,
     pub log_view: LogView,
     pub branches_view: BranchesView,
+    pub stashes_view: StashesView,
+    pub file_filter: String,
+    pub filter_bar: FilterBar,
     pub search: SearchState,
     pending_kitty_deletes: String,
 
@@ -311,6 +316,9 @@ impl App {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: !cli.force_cells,
@@ -477,12 +485,20 @@ impl App {
             if let Some(ref repo) = self.repo {
                 self.branches_view.reload(repo);
             }
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            if let Some(ref repo) = self.repo {
+                self.stashes_view.reload(repo);
+            }
         }
     }
 
     pub fn rebuild_panel_rows(&mut self, sync_to_selected_file: bool) {
-        self.panel_rows =
-            panel_tree::build_rows(&self.entries, self.panel_view, &self.collapsed_dirs);
+        self.panel_rows = panel_tree::build_rows_filtered(
+            &self.entries,
+            self.panel_view,
+            &self.collapsed_dirs,
+            &self.file_filter,
+        );
         if self.panel_rows.is_empty() {
             self.selected_row = 0;
             return;
@@ -996,21 +1012,151 @@ impl App {
         if self.repo.is_none() {
             return;
         }
+        self.clear_2way_kitty();
+        self.clear_merge_view();
+        self.leave_log_view();
+        self.leave_branches_view();
+        self.filter_bar.active = false;
         self.sidebar_open = true;
         self.sidebar_tab = SidebarTab::Stashes;
         self.focus = Focus::Sidebar;
         if let Some(ref repo) = self.repo {
-            if let Ok(list) = repo.list_stashes() {
-                self.stashes = list;
-                self.selected_stash = self
-                    .selected_stash
-                    .min(self.stashes.len().saturating_sub(1));
-            }
-        }
-        if !self.stashes.is_empty() {
-            self.select_stash(self.selected_stash);
+            self.stashes_view.reload(repo);
+            self.stashes = self.stashes_view.stashes.clone();
         }
         self.invalidate_gfx();
+    }
+
+    fn open_selected_stash_in_diff(&mut self, preferred_path: Option<String>) {
+        let Some(st) = self.stashes_view.selected_stash().cloned() else {
+            return;
+        };
+        let scope = DiffScope::Range {
+            left: format!("{}^1", st.reference),
+            right: st.reference.clone(),
+            merge_base: false,
+        };
+        let entries = match self.repo.as_ref().map(|r| r.list_entries(&scope)) {
+            Some(Ok(list)) => list,
+            Some(Err(e)) => {
+                self.status_msg = format!("stash diff error: {e}");
+                return;
+            }
+            None => return,
+        };
+        if entries.is_empty() {
+            self.status_msg = format!("No tracked diff in {}", st.reference);
+            return;
+        }
+        self.filter_bar.active = false;
+        self.return_tab = Some(SidebarTab::Stashes);
+        self.scope = scope;
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = Focus::Sidebar;
+        self.diff_cache.clear();
+        self.entries = entries;
+        self.selected_file = preferred_path
+            .as_deref()
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(0);
+        self.rebuild_panel_rows(true);
+        self.load_selected_file(false);
+        if preferred_path.is_some() {
+            self.focus = Focus::Diff;
+        }
+        self.status_msg = format!(
+            "Inspecting {} ({}) — Esc to return to Stashes",
+            st.reference, st.message
+        );
+    }
+
+    fn current_selected_stash(&self) -> Option<StashInfo> {
+        if self.sidebar_tab == SidebarTab::Stashes {
+            self.stashes_view
+                .selected_stash()
+                .cloned()
+                .or_else(|| self.stashes.get(self.selected_stash).cloned())
+        } else {
+            self.stashes.get(self.selected_stash).cloned()
+        }
+    }
+
+    fn open_filter_bar(&mut self) {
+        self.filter_bar.query = match self.sidebar_tab {
+            SidebarTab::Log => self.log_view.filter.clone(),
+            SidebarTab::Branches => self.branches_view.filter.clone(),
+            SidebarTab::Stashes => self.stashes_view.filter.clone(),
+            SidebarTab::Files => self.file_filter.clone(),
+        };
+        self.filter_bar.open();
+        self.pending_keys.clear();
+        self.status_msg.clear();
+    }
+
+    fn apply_active_filter(&mut self) {
+        let q = self.filter_bar.query.clone();
+        match self.sidebar_tab {
+            SidebarTab::Log => {
+                self.log_view.set_filter(&q, self.repo.as_ref());
+            }
+            SidebarTab::Branches => {
+                self.branches_view.set_filter(&q, self.repo.as_ref());
+            }
+            SidebarTab::Stashes => {
+                self.stashes_view.set_filter(&q, self.repo.as_ref());
+            }
+            SidebarTab::Files => {
+                self.file_filter = q;
+                self.rebuild_panel_rows(false);
+                if let Some(first_idx) = self
+                    .panel_rows
+                    .get(self.selected_row)
+                    .and_then(PanelRow::entry_index)
+                    .or_else(|| panel_tree::visible_file_indices(&self.panel_rows).first().copied())
+                {
+                    if first_idx != self.selected_file {
+                        self.selected_file = first_idx;
+                        self.sync_selected_row_to_file();
+                        self.load_selected_file(false);
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_active_filter(&mut self) {
+        self.filter_bar.clear();
+        self.apply_active_filter();
+    }
+
+    fn active_filter_info(&self) -> (&'static str, &str, usize, usize) {
+        match self.sidebar_tab {
+            SidebarTab::Log => (
+                "commits",
+                &self.log_view.filter,
+                self.log_view.visible_indices.len(),
+                self.log_view.commits.len(),
+            ),
+            SidebarTab::Branches => (
+                "branches",
+                &self.branches_view.filter,
+                self.branches_view.matched_branch_count(),
+                self.branches_view.branches.len(),
+            ),
+            SidebarTab::Stashes => (
+                "stashes",
+                &self.stashes_view.filter,
+                self.stashes_view.visible_indices.len(),
+                self.stashes_view.stashes.len(),
+            ),
+            SidebarTab::Files => (
+                "files",
+                &self.file_filter,
+                panel_tree::visible_file_indices(&self.panel_rows).len(),
+                self.entries.len(),
+            ),
+        }
     }
 
     fn current_selected_branch(&self) -> Option<BranchInfo> {
@@ -1094,7 +1240,7 @@ impl App {
     }
 
     fn apply_or_pop_selected_stash(&mut self, pop: bool) {
-        let Some(st) = self.stashes.get(self.selected_stash).cloned() else {
+        let Some(st) = self.current_selected_stash() else {
             return;
         };
         let Some(ref repo) = self.repo else { return };
@@ -1115,7 +1261,7 @@ impl App {
     }
 
     fn drop_selected_stash(&mut self) {
-        let Some(st) = self.stashes.get(self.selected_stash).cloned() else {
+        let Some(st) = self.current_selected_stash() else {
             return;
         };
         let expected = PendingConfirm::DropStash(st.reference.clone());
@@ -1133,12 +1279,6 @@ impl App {
             Ok(msg) => {
                 self.status_msg = msg;
                 self.refresh_all();
-                if !self.stashes.is_empty() {
-                    self.select_stash(self.selected_stash);
-                } else {
-                    self.scope = self.base_scope.clone();
-                    self.refresh_all();
-                }
             }
             Err(e) => self.status_msg = format!("stash drop failed: {e}"),
         }
@@ -2152,6 +2292,32 @@ impl App {
             return;
         }
 
+        // Live fuzzy filter bar captures input while open (Log, Branches, Stashes, Files).
+        if self.filter_bar.active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.clear_active_filter();
+                }
+                KeyCode::Enter => {
+                    self.filter_bar.active = false;
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_bar.query.clear();
+                    self.apply_active_filter();
+                }
+                KeyCode::Backspace => {
+                    self.filter_bar.query.pop();
+                    self.apply_active_filter();
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_bar.query.push(ch);
+                    self.apply_active_filter();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // Generic text prompt modal (New Branch / New Stash) captures all input while open.
         if self.prompt_modal.open {
             match key.code {
@@ -2268,6 +2434,11 @@ impl App {
         // Full-width Branches & Origin/Divergence workspace handles its own keys.
         if self.sidebar_tab == SidebarTab::Branches {
             self.handle_branches_view_key(key);
+            return;
+        }
+        // Full-width Stashes workspace handles its own keys.
+        if self.sidebar_tab == SidebarTab::Stashes {
+            self.handle_stashes_view_key(key);
             return;
         }
 
@@ -2590,12 +2761,21 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('/') => {
+                if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files {
+                    self.open_filter_bar();
+                } else {
+                    self.open_search();
+                }
+            }
             KeyCode::Char('n') => self.search_step(true),
             KeyCode::Char('N') => self.search_step(false),
             KeyCode::Esc if !self.search.query.is_empty() => {
                 self.search.clear();
                 self.status_msg.clear();
+            }
+            KeyCode::Esc if !self.file_filter.trim().is_empty() => {
+                self.clear_active_filter();
             }
             KeyCode::Esc | KeyCode::Backspace if self.return_tab.is_some() => {
                 self.return_to_previous_view();
@@ -2958,6 +3138,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.log_view.move_selection(1, self.repo.as_ref());
@@ -3011,6 +3192,9 @@ impl App {
             }
             KeyCode::Enter => {
                 self.open_selected_log_commit_in_diff();
+            }
+            KeyCode::Esc if self.log_view.is_filtered() => {
+                self.clear_active_filter();
             }
             KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
                 self.leave_log_view();
@@ -3111,6 +3295,7 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
                 self.branches_view.move_selection(1, self.repo.as_ref());
@@ -3203,6 +3388,9 @@ impl App {
             KeyCode::Char('P') if self.repo.is_some() => {
                 self.run_remote_sync("push");
             }
+            KeyCode::Esc if self.branches_view.is_filtered() => {
+                self.clear_active_filter();
+            }
             KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
                 self.leave_branches_view();
                 self.sidebar_open = true;
@@ -3221,6 +3409,153 @@ impl App {
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed branches".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stashes_view_key(&mut self, key: KeyEvent) {
+        if !matches!(key.code, KeyCode::Char('d')) {
+            self.pending_confirm = None;
+        }
+
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gg" => {
+                        self.stashes_view.jump_top(self.repo.as_ref());
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "\x17h" => {
+                        self.stashes_view.focus = StashFocus::Stashes;
+                        return;
+                    }
+                    "\x17l" => {
+                        self.stashes_view.focus = StashFocus::Files;
+                        return;
+                    }
+                    "\x17w" => {
+                        self.stashes_view.focus = match self.stashes_view.focus {
+                            StashFocus::Stashes => StashFocus::Files,
+                            StashFocus::Files => StashFocus::Stashes,
+                        };
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        let vis_rows = (self.stashes_view.layout.list_body.h as usize).max(10);
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_filter_bar(),
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.stashes_view.move_selection(1, self.repo.as_ref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.stashes_view.move_selection(-1, self.repo.as_ref());
+            }
+            KeyCode::Char('J') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.stashes_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('K') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.stashes_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.stashes_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.stashes_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::PageDown => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.stashes_view.move_selection(page, self.repo.as_ref());
+            }
+            KeyCode::PageUp => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.stashes_view.move_selection(-page, self.repo.as_ref());
+            }
+            KeyCode::Char('G') => {
+                self.stashes_view.jump_bottom(self.repo.as_ref());
+            }
+            KeyCode::Tab => {
+                self.stashes_view.focus = match self.stashes_view.focus {
+                    StashFocus::Stashes => StashFocus::Files,
+                    StashFocus::Files => StashFocus::Stashes,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.stashes_view.focus = StashFocus::Stashes;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.stashes_view.focus = StashFocus::Files;
+            }
+            KeyCode::Enter => {
+                let path = (self.stashes_view.focus == StashFocus::Files)
+                    .then(|| self.stashes_view.selected_file_path())
+                    .flatten();
+                self.open_selected_stash_in_diff(path);
+            }
+            KeyCode::Char('a') => {
+                self.apply_or_pop_selected_stash(false);
+            }
+            KeyCode::Char('p') => {
+                self.apply_or_pop_selected_stash(true);
+            }
+            KeyCode::Char('d') => {
+                self.drop_selected_stash();
+            }
+            KeyCode::Char('n') | KeyCode::Char('Z') if self.repo.is_some() => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::NewStash {
+                        include_untracked: false,
+                    }),
+                    input: String::new(),
+                };
+            }
+            KeyCode::Esc if !self.stashes_view.filter.trim().is_empty() => {
+                self.clear_active_filter();
+            }
+            KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.focus = Focus::Sidebar;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') | KeyCode::Char('L') => {
+                self.open_log_view();
+            }
+            KeyCode::Char('3') | KeyCode::Char('B') => {
+                self.open_branches_tab();
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed stashes".to_string();
             }
             _ => {}
         }
@@ -3323,6 +3658,21 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.branches_view.click_at(col, row, self.repo.as_ref());
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.sidebar_tab == SidebarTab::Stashes {
+            match ev.kind {
+                MouseEventKind::ScrollDown => {
+                    self.stashes_view.move_selection(3, self.repo.as_ref());
+                }
+                MouseEventKind::ScrollUp => {
+                    self.stashes_view.move_selection(-3, self.repo.as_ref());
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.stashes_view.click_at(col, row, self.repo.as_ref());
                 }
                 _ => {}
             }
@@ -3597,6 +3947,9 @@ impl App {
                 self.in_tmux,
                 modal_open,
             );
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            self.stashes_view.render(&mut self.screen, full_body, &self.theme);
         } else {
             if self.layout.sidebar.w > 0 {
                 self.render_sidebar();
@@ -3668,19 +4021,21 @@ impl App {
             " COMMIT GRAPH ".to_string()
         } else if self.sidebar_tab == SidebarTab::Branches {
             " BRANCHES ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            " STASHES ".to_string()
         } else if self.merge_view.is_some() {
             " 3-WAY MERGE ".to_string()
         } else {
             format!(" {} ", self.scope.label())
         };
         let file_stat = if self.sidebar_tab == SidebarTab::Log {
-            if self.log_view.commits.is_empty() {
+            if self.log_view.visible_indices.is_empty() {
                 " 0 commits ".to_string()
             } else {
                 format!(
                     " commit {}/{} ",
                     self.log_view.selected + 1,
-                    self.log_view.commits.len()
+                    self.log_view.visible_indices.len()
                 )
             }
         } else if self.sidebar_tab == SidebarTab::Branches {
@@ -3691,6 +4046,16 @@ impl App {
                     " branch {}/{} ",
                     self.branches_view.selected_branch_index().unwrap_or(0) + 1,
                     self.branches_view.branches.len()
+                )
+            }
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            if self.stashes_view.visible_indices.is_empty() {
+                " 0 stashes ".to_string()
+            } else {
+                format!(
+                    " stash {}/{} ",
+                    self.stashes_view.selected + 1,
+                    self.stashes_view.visible_indices.len()
                 )
             }
         } else if self.entries.is_empty() {
@@ -3719,6 +4084,16 @@ impl App {
                     } else {
                         format!(" +{} -{} vs {} ", d.ahead_base, d.behind_base, d.base_ref)
                     }
+                })
+                .unwrap_or_default()
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            self.stashes_view
+                .selected_details()
+                .map(|d| {
+                    let add: usize = d.files.iter().map(|f| f.added).sum();
+                    let del: usize = d.files.iter().map(|f| f.removed).sum();
+                    let noun = if d.files.len() == 1 { "file" } else { "files" };
+                    format!(" {} {noun} +{add} -{del} ", d.files.len())
                 })
                 .unwrap_or_default()
         } else if let Some(ref mv) = self.merge_view {
@@ -3853,10 +4228,21 @@ impl App {
             self.theme.border
         };
         let title = match self.sidebar_tab {
-            SidebarTab::Files => format!(
-                "[1:Files({})] 2:Log 3:Br 4:St",
-                self.entries.len()
-            ),
+            SidebarTab::Files => {
+                if !self.file_filter.trim().is_empty() {
+                    let vis = panel_tree::visible_file_indices(&self.panel_rows).len();
+                    format!(
+                        "[1:Files({vis}/{})] [/{}]",
+                        self.entries.len(),
+                        self.file_filter.trim()
+                    )
+                } else {
+                    format!(
+                        "[1:Files({})] 2:Log 3:Br 4:St",
+                        self.entries.len()
+                    )
+                }
+            }
             SidebarTab::Log => format!("1:Files [2:Log({})] 3:Br 4:St", self.commits.len()),
             SidebarTab::Branches => format!(
                 "1:Files 2:Log [3:Br({})] 4:St",
@@ -3890,12 +4276,20 @@ impl App {
         match self.sidebar_tab {
             SidebarTab::Files => {
                 if self.panel_rows.is_empty() {
+                    let (msg, fg) = if !self.file_filter.trim().is_empty() {
+                        (
+                            format!("No files matching '/{}' (Esc)", self.file_filter.trim()),
+                            self.theme.warn,
+                        )
+                    } else {
+                        ("Working tree clean".to_string(), self.theme.ok)
+                    };
                     self.screen.put_str(
                         body.x + 1,
                         body.y + 1,
                         body.w.saturating_sub(2),
-                        "Working tree clean",
-                        Style::default().fg(self.theme.ok).bg(self.theme.bg_alt),
+                        &msg,
+                        Style::default().fg(fg).bg(self.theme.bg_alt),
                     );
                     return;
                 }
@@ -4830,8 +5224,50 @@ impl App {
             return;
         }
 
+        if self.filter_bar.active {
+            let (kind, _, matched, total) = self.active_filter_info();
+            let prompt = format!(" Filter {kind}: {}▌ ", self.filter_bar.query);
+            let pw = self.screen.put_str(
+                0,
+                bar.y,
+                bar.w,
+                &prompt,
+                Style::default()
+                    .fg(self.theme.fg)
+                    .bg(self.theme.bg_selected)
+                    .bold(),
+            );
+            let (count_txt, count_fg) = if matched > 0 {
+                (
+                    format!(" [{matched}/{total}]  (Enter keep, Ctrl-u clear, Esc cancel) "),
+                    self.theme.ok,
+                )
+            } else {
+                (
+                    format!(" [0/{total} matches]  (Esc cancel) "),
+                    self.theme.error,
+                )
+            };
+            self.screen.put_str(
+                pw,
+                bar.y,
+                bar.w.saturating_sub(pw),
+                &count_txt,
+                Style::default().fg(count_fg).bg(self.theme.bg_bar),
+            );
+            return;
+        }
+
+        let (flt_kind, flt_q, flt_m, flt_tot) = self.active_filter_info();
+        let has_active_filter = !flt_q.trim().is_empty();
+
         let left_text = if !self.status_msg.is_empty() {
             format!(" {} ", self.status_msg)
+        } else if has_active_filter {
+            format!(
+                " Filter {flt_kind} '/{}' [{flt_m}/{flt_tot}] │ j/k nav │ Enter open │ / edit │ Esc clear ",
+                flt_q.trim()
+            )
         } else if !self.search.query.is_empty() {
             match self.search.current_nav_1based() {
                 Some((cur, total)) => format!(
@@ -4841,9 +5277,11 @@ impl App {
                 None => format!(" /{} [no matches] │ Esc clear ", self.search.query),
             }
         } else if self.sidebar_tab == SidebarTab::Log {
-            " j/k nav │ Tab focus details │ Enter open diff │ a all/HEAD │ gzk kitty/cells │ f/p/P sync │ 1:Files 3:Br 4:St │ Esc back │ q quit ".to_string()
+            " j/k nav │ / filter │ Tab details │ Enter open diff │ a all/HEAD │ gzk kitty │ f/p/P sync │ 1:Files 3:Br 4:St │ q quit ".to_string()
         } else if self.sidebar_tab == SidebarTab::Branches {
-            " j/k nav │ Enter view diff │ Space checkout │ n new │ m merge │ d/D del │ Tab files │ f/p/P sync │ gzk kitty │ 1:Files 2:Log 4:St │ q quit ".to_string()
+            " j/k nav │ / filter │ Enter view diff │ Space checkout │ n new │ m merge │ d/D del │ Tab files │ 1:Files 2:Log 4:St │ q quit ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Stashes {
+            " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new stash │ Tab files │ 1:Files 2:Log 3:Br │ q quit ".to_string()
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if let Some(prev) = self.return_tab {
@@ -5499,6 +5937,9 @@ mod tests {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -5779,6 +6220,9 @@ mod tests {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -6219,6 +6663,9 @@ mod tests {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -6271,8 +6718,14 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
         assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
         let st_frame = app.render(120, 30);
+        assert!(st_frame.contains("STASHES"));
         assert!(st_frame.contains("stash@{0}"));
+        assert!(st_frame.contains("app.rs"));
+        // Enter drills into stash diff, Esc pops right back to Stashes!
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.right_lines.join("\n").contains("stashed"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
 
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         assert!(app.stashes.is_empty());
@@ -6415,6 +6868,9 @@ mod tests {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -6608,6 +7064,9 @@ mod tests {
             merge_view: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -6683,6 +7142,201 @@ mod tests {
             app.branches_view.selected_branch().map(|b| b.name.as_str()),
             Some("feature/curves")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_width_stashes_workspace_and_live_fuzzy_filters() {
+        use crate::log_view::ID_COMMIT_GRAPH;
+
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_stashes_fuzzy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@example.com"]);
+        run_git(&["config", "user.name", "Dev Author"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join("alpha.rs"), "pub fn alpha() {}\n").unwrap();
+        std::fs::write(dir.join("bezier.rs"), "pub fn curve() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial scaffold"]);
+
+        run_git(&["checkout", "-q", "-b", "feature/bezier"]);
+        std::fs::write(dir.join("bezier.rs"), "pub fn curve() { /* smooth */ }\n").unwrap();
+        run_git(&["commit", "-q", "-am", "feat: smooth bezier ribbon"]);
+        run_git(&["checkout", "-q", "main"]);
+
+        // Two distinct stashes to test full-width Stashes workspace + live `/` filtering!
+        std::fs::write(dir.join("alpha.rs"), "pub fn alpha() { /* stashed-1 */ }\n").unwrap();
+        run_git(&["stash", "push", "-q", "-m", "wip: alpha experiment"]);
+        std::fs::write(dir.join("bezier.rs"), "pub fn curve() { /* stashed-2 */ }\n").unwrap();
+        run_git(&["stash", "push", "-q", "-m", "wip: bezier tweak"]);
+
+        // Two working-tree changes to test Files panel `/` live fuzzy filter.
+        std::fs::write(dir.join("alpha.rs"), "pub fn alpha() { /* wt */ }\n").unwrap();
+        std::fs::write(dir.join("bezier.rs"), "pub fn curve() { /* wt */ }\n").unwrap();
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: true,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 32),
+        };
+        app.refresh_all();
+        assert_eq!(app.entries.len(), 2);
+
+        // 1. Files sidebar live fuzzy filter (`/` -> "bez" -> 1 file, Esc clears back to 2).
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.filter_bar.active);
+        for ch in "bez".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(panel_tree::visible_file_indices(&app.panel_rows).len(), 1);
+        let f_frame = app.render(140, 32);
+        assert!(f_frame.contains("Filter files: bez▌"));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.filter_bar.active);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(panel_tree::visible_file_indices(&app.panel_rows).len(), 2);
+
+        // 2. Commit Graph (`2`) live fuzzy filter (`/` -> "bez" -> 1 commit + Kitty cleanup, Esc restores full DAG).
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let _ = app.render(140, 32);
+        assert_eq!(app.log_view.visible_indices.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "bez".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.log_view.visible_indices.len(), 1);
+        let log_flt_frame = app.render(140, 32);
+        assert!(log_flt_frame.contains(&format!("\x1b_Ga=d,d=I,i={ID_COMMIT_GRAPH}")));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.log_view.visible_indices.len(), 2);
+
+        // 3. Branches (`3`) live fuzzy filter (`/` -> "fbz" -> 1 branch, Esc clears).
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(app.branches_view.matched_branch_count(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "fbz".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.branches_view.matched_branch_count(), 1);
+        assert_eq!(
+            app.branches_view.selected_branch().map(|b| b.name.as_str()),
+            Some("feature/bezier")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.branches_view.matched_branch_count(), 2);
+
+        // 4. Full-width Stashes workspace (`4`) + live fuzzy filter (`/` -> "alpha") + Enter diff + Esc back!
+        app.handle_key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
+        assert_eq!(app.stashes_view.visible_indices.len(), 2);
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "alpha".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.stashes_view.visible_indices.len(), 1);
+        let st_frame = app.render(140, 32);
+        assert!(st_frame.contains("STASHES"));
+        assert!(st_frame.contains("wip: alpha experiment"));
+        assert!(st_frame.contains("alpha.rs"));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // Now press Enter to drill into stash diff -> Esc pops back to Stashes!
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert!(app.right_lines.join("\n").contains("stashed-1"));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

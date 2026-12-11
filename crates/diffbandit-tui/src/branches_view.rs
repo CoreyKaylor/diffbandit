@@ -10,6 +10,7 @@ use diffbandit_gfx::{
 };
 use diffbandit_vcs::{BranchDetails, BranchInfo, Repo};
 
+use crate::fuzzy::fuzzy_matches_fields;
 use crate::screen::{Rect, Screen, Style};
 use crate::theme::Theme;
 
@@ -59,6 +60,7 @@ struct BranchGfxCache {
 pub struct BranchesView {
     pub branches: Vec<BranchInfo>,
     pub rows: Vec<BranchRow>,
+    pub filter: String,
     pub selected_row: usize,
     pub scroll: usize,
     pub focus: BranchFocus,
@@ -80,6 +82,7 @@ impl BranchesView {
         Self {
             branches: Vec::new(),
             rows: Vec::new(),
+            filter: String::new(),
             selected_row: 0,
             scroll: 0,
             focus: BranchFocus::Branches,
@@ -117,20 +120,45 @@ impl BranchesView {
         self.invalidate_gfx();
     }
 
+    pub fn set_filter(&mut self, query: &str, repo: Option<&Repo>) {
+        self.filter = query.to_string();
+        self.rebuild_rows();
+        self.selected_row = self.first_selectable_row().unwrap_or(0);
+        self.scroll = 0;
+        self.selected_file = 0;
+        self.files_scroll = 0;
+        if let Some(r) = repo {
+            self.ensure_details(r);
+        }
+        self.invalidate_gfx();
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.trim().is_empty()
+    }
+
+    pub fn matched_branch_count(&self) -> usize {
+        self.rows.iter().filter(|r| r.is_selectable()).count()
+    }
+
     fn rebuild_rows(&mut self) {
         self.rows.clear();
+        let matches = |b: &BranchInfo| -> bool {
+            let up = b.upstream.as_deref().unwrap_or("");
+            fuzzy_matches_fields(&self.filter, &[&b.name, up, &b.short_hash, &b.subject])
+        };
         let local_indices: Vec<usize> = self
             .branches
             .iter()
             .enumerate()
-            .filter(|(_, b)| !b.is_remote)
+            .filter(|(_, b)| !b.is_remote && matches(b))
             .map(|(i, _)| i)
             .collect();
         let remote_indices: Vec<usize> = self
             .branches
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.is_remote)
+            .filter(|(_, b)| b.is_remote && matches(b))
             .map(|(i, _)| i)
             .collect();
 
@@ -430,7 +458,16 @@ impl BranchesView {
 
         let local_n = self.branches.iter().filter(|b| !b.is_remote).count();
         let remote_n = self.branches.iter().filter(|b| b.is_remote).count();
-        let list_title = format!("Branches ({local_n} local, {remote_n} remote)");
+        let list_title = if self.is_filtered() {
+            format!(
+                "Branches ({}/{}) [/{}]",
+                self.matched_branch_count(),
+                self.branches.len(),
+                self.filter.trim()
+            )
+        } else {
+            format!("Branches ({local_n} local, {remote_n} remote)")
+        };
         screen.draw_box(
             list_box,
             &list_title,
@@ -495,12 +532,26 @@ impl BranchesView {
             return;
         }
         if self.rows.is_empty() {
+            let msg = if self.is_filtered() {
+                format!(
+                    "No branches matching '/{}' (Esc to clear)",
+                    self.filter.trim()
+                )
+            } else {
+                "No branches found".to_string()
+            };
             screen.put_str(
                 body.x + 1,
                 body.y + 1,
                 body.w.saturating_sub(2),
-                "No branches found",
-                Style::default().fg(theme.fg_muted).bg(theme.bg),
+                &msg,
+                Style::default()
+                    .fg(if self.is_filtered() {
+                        theme.warn
+                    } else {
+                        theme.fg_muted
+                    })
+                    .bg(theme.bg),
             );
             return;
         }
@@ -669,6 +720,7 @@ impl BranchesView {
             return;
         }
         let Some((det, graph)) = self.selected_details().cloned() else {
+            kitty_prefix.push_str(&self.kitty_cleanup_seq(in_tmux));
             screen.put_str(
                 body.x + 1,
                 body.y + 1,

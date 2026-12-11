@@ -174,16 +174,31 @@ fn split_name_and_dir(path: &str) -> (String, String) {
 }
 
 /// Build the grouped sidebar row list for `entries`.
+#[cfg(test)]
 pub fn build_rows(
     entries: &[FileEntry],
     mode: PanelViewMode,
     collapsed: &HashSet<String>,
+) -> Vec<PanelRow> {
+    build_rows_filtered(entries, mode, collapsed, "")
+}
+
+/// Build the grouped sidebar row list for `entries`, applying an optional
+/// smart-case fuzzy path filter while preserving original `entry_index` values.
+pub fn build_rows_filtered(
+    entries: &[FileEntry],
+    mode: PanelViewMode,
+    collapsed: &HashSet<String>,
+    filter: &str,
 ) -> Vec<PanelRow> {
     let mut conflicts: Vec<usize> = Vec::new();
     let mut changes: Vec<usize> = Vec::new();
     let mut untracked: Vec<usize> = Vec::new();
 
     for (idx, entry) in entries.iter().enumerate() {
+        if !filter.trim().is_empty() && crate::fuzzy::fuzzy_score(filter, &entry.path).is_none() {
+            continue;
+        }
         match entry.status {
             FileStatus::Conflicted => conflicts.push(idx),
             FileStatus::Untracked => untracked.push(idx),

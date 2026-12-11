@@ -1492,25 +1492,161 @@ pub fn merge_branch(root: &Path, name: &str) -> Result<String, String> {
     }
 }
 
+fn parse_stash_branch_and_message(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    for prefix in ["WIP on ", "On "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if let Some((br, msg)) = rest.split_once(": ") {
+                return (br.trim().to_string(), msg.trim().to_string());
+            }
+        }
+    }
+    (String::new(), trimmed.to_string())
+}
+
 pub fn list_stashes(root: &Path) -> Result<Vec<StashInfo>, String> {
-    let out = run_git_str(root, &["stash", "list", "--format=%gd%x09%h%x09%cr%x09%gs"])?;
+    let out = run_git_str(root, &["stash", "list", "--format=%gd%x09%H%x09%h%x09%at%x09%gs"])?;
     let mut stashes = Vec::new();
     for line in out.lines() {
         if line.is_empty() {
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 4 {
+        if parts.len() < 5 {
             continue;
         }
+        let age = parts[3]
+            .trim()
+            .parse::<i64>()
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        let (branch, message) = parse_stash_branch_and_message(parts[4]);
         stashes.push(StashInfo {
             reference: parts[0].to_string(),
-            short_hash: parts[1].to_string(),
-            age: parts[2].to_string(),
-            message: parts[3].to_string(),
+            hash: parts[1].to_string(),
+            short_hash: parts[2].to_string(),
+            branch,
+            age,
+            message,
         });
     }
     Ok(stashes)
+}
+
+pub fn stash_details(root: &Path, stash: &StashInfo) -> Result<crate::StashDetails, String> {
+    let meta = run_git_str(
+        root,
+        &[
+            "show",
+            "--no-patch",
+            "--format=%H%x1f%h%x1f%an%x1f%ai",
+            &stash.reference,
+        ],
+    )?;
+    let parts: Vec<&str> = meta.trim_end_matches('\n').splitn(4, '\x1f').collect();
+    let hash = parts
+        .first()
+        .copied()
+        .unwrap_or(&stash.hash)
+        .to_string();
+    let short_hash = parts
+        .get(1)
+        .copied()
+        .unwrap_or(&stash.short_hash)
+        .to_string();
+    let author = parts.get(2).copied().unwrap_or("").to_string();
+    let date = parts.get(3).copied().unwrap_or("").to_string();
+
+    let parent_ref = format!("{}^1", stash.reference);
+    let (parent_short, parent_subject) = run_git_str(
+        root,
+        &["show", "--no-patch", "--format=%h%x1f%s", &parent_ref],
+    )
+    .ok()
+    .map(|s| {
+        let p: Vec<&str> = s.trim_end_matches('\n').splitn(2, '\x1f').collect();
+        (
+            p.first().copied().unwrap_or("").to_string(),
+            p.get(1).copied().unwrap_or("").to_string(),
+        )
+    })
+    .unwrap_or_default();
+
+    // Tracked changes relative to base commit `stash@{N}^1`.
+    let status_bytes = run_git(
+        root,
+        &["diff", "--name-status", "-z", "-M", &parent_ref, &stash.reference],
+    )
+    .unwrap_or_default();
+    let status_entries = parse_name_status_z(&status_bytes);
+
+    let numstat_str = run_git_str(
+        root,
+        &["diff", "--numstat", "-M", &parent_ref, &stash.reference],
+    )
+    .unwrap_or_default();
+    let mut num_by_path: std::collections::HashMap<String, (usize, usize, bool)> =
+        std::collections::HashMap::new();
+    for line in numstat_str.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3 {
+            let is_bin = cols[0] == "-" || cols[1] == "-";
+            let add = cols[0].parse::<usize>().unwrap_or(0);
+            let del = cols[1].parse::<usize>().unwrap_or(0);
+            num_by_path.insert(cols[2].to_string(), (add, del, is_bin));
+        }
+    }
+
+    let mut files: Vec<CommitFileStat> = status_entries
+        .into_iter()
+        .map(|e| {
+            let (added, removed, is_binary) =
+                num_by_path.get(&e.path).copied().unwrap_or((0, 0, false));
+            CommitFileStat {
+                status: e.status.code(),
+                path: e.path,
+                old_path: e.old_path,
+                added,
+                removed,
+                is_binary,
+            }
+        })
+        .collect();
+
+    // Also include untracked files saved in `stash@{N}^3` when created with `-u`.
+    let untracked_ref = format!("{}^3", stash.reference);
+    if ref_exists(root, &untracked_ref) {
+        if let Ok(u_out) = run_git_str(root, &["ls-tree", "-r", "--name-only", &untracked_ref]) {
+            for upath in u_out.lines().filter(|l| !l.is_empty()) {
+                if !files.iter().any(|f| f.path == upath) {
+                    let (text, is_binary) =
+                        read_git_object(root, &format!("{untracked_ref}:{upath}"));
+                    let added = if is_binary { 0 } else { text.lines().count() };
+                    files.push(CommitFileStat {
+                        status: '?',
+                        path: upath.to_string(),
+                        old_path: None,
+                        added,
+                        removed: 0,
+                        is_binary,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(crate::StashDetails {
+        reference: stash.reference.clone(),
+        hash,
+        short_hash,
+        branch: stash.branch.clone(),
+        author,
+        date,
+        message: stash.message.clone(),
+        parent_short,
+        parent_subject,
+        files,
+    })
 }
 
 pub fn stash_push(root: &Path, message: &str, include_untracked: bool) -> Result<String, String> {

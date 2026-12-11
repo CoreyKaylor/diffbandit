@@ -282,9 +282,26 @@ pub struct BranchDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StashInfo {
     pub reference: String,
+    pub hash: String,
     pub short_hash: String,
+    pub branch: String,
     pub age: String,
     pub message: String,
+}
+
+/// Detailed metadata & changed-files summary for a Git stash entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StashDetails {
+    pub reference: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub branch: String,
+    pub author: String,
+    pub date: String,
+    pub message: String,
+    pub parent_short: String,
+    pub parent_subject: String,
+    pub files: Vec<CommitFileStat>,
 }
 
 /// Repository handle encapsulating detected VCS kind and root directory.
@@ -848,6 +865,13 @@ impl Repo {
         }
     }
 
+    pub fn stash_details(&self, stash: &StashInfo) -> Result<StashDetails, String> {
+        match self.kind {
+            VcsKind::Git => git::stash_details(&self.root, stash),
+            VcsKind::Jj | VcsKind::Files => Err("stashes are only available in Git repositories".to_string()),
+        }
+    }
+
     pub fn stash_push(&self, message: &str, include_untracked: bool) -> Result<String, String> {
         match self.kind {
             VcsKind::Git => git::stash_push(&self.root, message, include_untracked),
@@ -1199,16 +1223,22 @@ mod tests {
             .iter()
             .any(|b| b.name == "feature/ui"));
 
-        // Stash push, list, preview diff via Range, pop!
+        // Stash push (-u with untracked), list, stash_details, preview diff via Range, pop!
         std::fs::write(tr.dir.join("app.txt"), "one\nstashed line\nthree\nfour\nfive\n").unwrap();
-        tr.repo.stash_push("wip notes", false).unwrap();
+        std::fs::write(tr.dir.join("notes.tmp"), "a\nb\n").unwrap();
+        tr.repo.stash_push("wip notes", true).unwrap();
         assert_eq!(
             std::fs::read_to_string(tr.dir.join("app.txt")).unwrap(),
             "one\ntwo\nthree\nfour\nfive\n"
         );
         let stashes = tr.repo.list_stashes().unwrap();
         assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].branch, "main");
         assert!(stashes[0].message.contains("wip notes"));
+        let st_det = tr.repo.stash_details(&stashes[0]).unwrap();
+        assert_eq!(st_det.branch, "main");
+        assert!(st_det.files.iter().any(|f| f.path == "app.txt" && f.added == 1 && f.removed == 1));
+        assert!(st_det.files.iter().any(|f| f.path == "notes.tmp" && f.status == '?' && f.added == 2));
 
         let stash_scope = DiffScope::Range {
             left: format!("{}^1", stashes[0].reference),

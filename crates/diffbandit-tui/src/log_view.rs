@@ -11,6 +11,7 @@ use diffbandit_gfx::{
 };
 use diffbandit_vcs::{CommitDetails, CommitInfo, Repo};
 
+use crate::fuzzy::fuzzy_matches_fields;
 use crate::screen::{Rect, Screen, Style};
 use crate::theme::Theme;
 
@@ -39,6 +40,8 @@ struct LogGfxCache {
 
 pub struct LogView {
     pub commits: Vec<CommitInfo>,
+    pub visible_indices: Vec<usize>,
+    pub filter: String,
     pub graph: GraphLayout,
     pub all_branches: bool,
     pub selected: usize,
@@ -61,6 +64,8 @@ impl LogView {
     pub fn new() -> Self {
         Self {
             commits: Vec::new(),
+            visible_indices: Vec::new(),
+            filter: String::new(),
             graph: GraphLayout::default(),
             all_branches: true,
             selected: 0,
@@ -89,16 +94,51 @@ impl LogView {
             })
             .collect();
         self.graph = compute_graph_layout(&g_commits);
-        if self.commits.is_empty() {
+        self.rebuild_filter();
+        if self.visible_indices.is_empty() {
             self.selected = 0;
             self.scroll = 0;
         } else {
-            self.selected = self.selected.min(self.commits.len() - 1);
+            self.selected = self.selected.min(self.visible_indices.len() - 1);
         }
         self.selected_file = 0;
         self.details_scroll = 0;
         self.ensure_details(repo);
         self.invalidate_gfx();
+    }
+
+    pub fn set_filter(&mut self, query: &str, repo: Option<&Repo>) {
+        self.filter = query.to_string();
+        self.rebuild_filter();
+        self.selected = 0;
+        self.scroll = 0;
+        self.selected_file = 0;
+        self.details_scroll = 0;
+        if let Some(r) = repo {
+            self.ensure_details(r);
+        }
+        self.invalidate_gfx();
+    }
+
+    fn rebuild_filter(&mut self) {
+        self.visible_indices.clear();
+        if self.filter.trim().is_empty() {
+            self.visible_indices.extend(0..self.commits.len());
+            return;
+        }
+        for (i, c) in self.commits.iter().enumerate() {
+            let refs_joined = c.refs.join(" ");
+            if fuzzy_matches_fields(
+                &self.filter,
+                &[&c.short_hash, &c.author, &refs_joined, &c.subject],
+            ) {
+                self.visible_indices.push(i);
+            }
+        }
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        !self.filter.trim().is_empty()
     }
 
     pub fn invalidate_gfx(&mut self) {
@@ -120,11 +160,12 @@ impl LogView {
     }
 
     pub fn selected_commit(&self) -> Option<&CommitInfo> {
-        self.commits.get(self.selected)
+        let &idx = self.visible_indices.get(self.selected)?;
+        self.commits.get(idx)
     }
 
     pub fn selected_details(&self) -> Option<&CommitDetails> {
-        let hash = &self.commits.get(self.selected)?.hash;
+        let hash = &self.selected_commit()?.hash;
         self.details_cache.get(hash)
     }
 
@@ -135,7 +176,7 @@ impl LogView {
     }
 
     pub fn ensure_details(&mut self, repo: &Repo) {
-        let Some(hash) = self.commits.get(self.selected).map(|c| c.hash.clone()) else {
+        let Some(hash) = self.selected_commit().map(|c| c.hash.clone()) else {
             return;
         };
         if let std::collections::hash_map::Entry::Vacant(e) = self.details_cache.entry(hash) {
@@ -148,11 +189,11 @@ impl LogView {
     pub fn move_selection(&mut self, delta: isize, repo: Option<&Repo>) {
         match self.focus {
             LogFocus::Commits => {
-                if self.commits.is_empty() {
+                if self.visible_indices.is_empty() {
                     return;
                 }
                 let next = (self.selected as isize + delta)
-                    .clamp(0, self.commits.len() as isize - 1) as usize;
+                    .clamp(0, self.visible_indices.len() as isize - 1) as usize;
                 if next != self.selected {
                     self.selected = next;
                     self.selected_file = 0;
@@ -197,8 +238,8 @@ impl LogView {
     pub fn jump_bottom(&mut self, repo: Option<&Repo>) {
         match self.focus {
             LogFocus::Commits => {
-                if !self.commits.is_empty() {
-                    self.selected = self.commits.len() - 1;
+                if !self.visible_indices.is_empty() {
+                    self.selected = self.visible_indices.len() - 1;
                     self.selected_file = 0;
                     self.details_scroll = 0;
                     if let Some(r) = repo {
@@ -236,7 +277,7 @@ impl LogView {
         {
             self.focus = LogFocus::Commits;
             let idx = self.scroll + (row - self.layout.table_rect.y) as usize;
-            if idx < self.commits.len() {
+            if idx < self.visible_indices.len() {
                 if idx != self.selected {
                     self.selected = idx;
                     self.selected_file = 0;
@@ -278,9 +319,13 @@ impl LogView {
         let inner_w = list_box.w.saturating_sub(2);
         let inner_h = list_box.h.saturating_sub(2);
 
-        let graph_cols = (self.graph.max_lanes.max(1) as u16 * 2)
-            .clamp(4, 16)
-            .min(inner_w / 3);
+        let graph_cols = if self.is_filtered() {
+            2
+        } else {
+            (self.graph.max_lanes.max(1) as u16 * 2)
+                .clamp(4, 16)
+                .min(inner_w / 3)
+        };
         let graph_rect = Rect::new(inner_x, inner_y, graph_cols, inner_h);
         let table_rect = Rect::new(
             inner_x + graph_cols + 1,
@@ -324,7 +369,16 @@ impl LogView {
         screen.fill_rect(det_box, Style::default().bg(theme.bg_alt));
 
         let scope_tag = if self.all_branches { "all" } else { "HEAD" };
-        let list_title = format!("Commit Graph ({}) [{scope_tag}]", self.commits.len());
+        let list_title = if self.is_filtered() {
+            format!(
+                "Commit Graph ({}/{}) [{scope_tag}] [/{}]",
+                self.visible_indices.len(),
+                self.commits.len(),
+                self.filter.trim()
+            )
+        } else {
+            format!("Commit Graph ({}) [{scope_tag}]", self.commits.len())
+        };
         screen.draw_box(
             list_box,
             &list_title,
@@ -374,17 +428,32 @@ impl LogView {
             return;
         }
 
-        if !self.commits.is_empty() {
+        if !self.visible_indices.is_empty() {
             if self.selected < self.scroll {
                 self.scroll = self.selected;
             } else if self.selected >= self.scroll + vis_rows {
                 self.scroll = self.selected + 1 - vis_rows;
             }
+        } else if self.is_filtered() {
+            kitty_prefix.push_str(&self.kitty_cleanup_seq(in_tmux));
+            screen.put_str(
+                self.layout.list_box.x + 2,
+                self.layout.list_box.y + 2,
+                self.layout.list_box.w.saturating_sub(4),
+                &format!("No commits matching '/{}' (Esc to clear)", self.filter.trim()),
+                Style::default().fg(theme.warn).bg(theme.bg),
+            );
+            self.render_details(screen, theme);
+            return;
         }
 
         // Measure aligned columns across the visible window (matching log_view.lua).
-        let end_idx = (self.scroll + vis_rows).min(self.commits.len());
-        let vis_commits = &self.commits[self.scroll..end_idx];
+        if self.is_filtered() {
+            kitty_prefix.push_str(&self.kitty_cleanup_seq(in_tmux));
+        }
+        let end_idx = (self.scroll + vis_rows).min(self.visible_indices.len());
+        let vis_slice = &self.visible_indices[self.scroll..end_idx];
+        let vis_commits: Vec<&CommitInfo> = vis_slice.iter().map(|&i| &self.commits[i]).collect();
         let hash_w = vis_commits
             .iter()
             .map(|c| c.short_hash.len())
@@ -408,21 +477,13 @@ impl LogView {
             lane_colors: GraphPalette::dark_default().lane_colors,
         };
 
-        // 1. Render Commit Graph column (Kitty Bezier DAG or Unicode box-drawing fallback).
-        let vis_graph = if self.scroll < self.graph.rows.len() {
-            let g_end = end_idx.min(self.graph.rows.len());
-            &self.graph.rows[self.scroll..g_end]
-        } else {
-            &[]
-        };
+        // 1. Render Commit Graph column (Kitty Bezier DAG when unfiltered, or clean dots when filtered).
         let sel_offset = (self.selected >= self.scroll && self.selected < end_idx)
             .then_some(self.selected - self.scroll);
 
         let g_rect = self.layout.graph_rect;
-        if use_kitty && !modal_open && g_rect.w > 0 && g_rect.h > 0 && !vis_graph.is_empty() {
-            // Paint row background behind the transparent Kitty graph placeholders
-            // so the selected row highlight extends seamlessly across the graph too!
-            for r in 0..vis_rows {
+        if self.is_filtered() {
+            for (r, commit) in vis_commits.iter().enumerate() {
                 let y = g_rect.y + r as u16;
                 let row_bg = if sel_offset == Some(r) {
                     theme.bg_selected
@@ -430,82 +491,112 @@ impl LogView {
                     theme.bg
                 };
                 screen.fill_rect(Rect::new(g_rect.x, y, g_rect.w, 1), Style::default().bg(row_bg));
-            }
-            let img_rows = vis_graph.len() as u32;
-            let key = graph_geometry_key(
-                vis_graph,
-                g_rect.w as u32,
-                img_rows,
-                cell,
-                self.graph.max_lanes,
-                sel_offset,
-                colorspace,
-            );
-            if key != self.gfx.graph_key {
-                let img = render_graph_rgba(
-                    vis_graph,
-                    &GraphRenderSpec {
-                        cols: g_rect.w as u32,
-                        rows: img_rows,
-                        cell,
-                        max_lanes: self.graph.max_lanes,
-                        selected_row: sel_offset,
-                        palette: graph_pal.convert(colorspace),
-                    },
-                );
-                let compressed = zlib::compress_zlib(&img.pixels);
-                let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
-                    ID_COMMIT_GRAPH,
-                    img.width,
-                    img.height,
-                    g_rect.w as u32,
-                    img_rows,
-                    &compressed,
-                    true,
-                ));
-                if in_tmux {
-                    kitty_prefix.push_str(&kitty::wrap_tmux_all(&chunks));
+                let glyph = if commit.is_head {
+                    "◉"
+                } else if commit.parents.len() > 1 {
+                    "◎"
                 } else {
-                    for c in chunks {
-                        kitty_prefix.push_str(&c);
-                    }
-                }
-                self.gfx.graph_key = key;
-                self.gfx.transmitted = true;
-            }
-            // Place Kitty placeholders row-by-row for active commit rows only, with each row's exact bg!
-            for r in 0..vis_graph.len() {
-                let row_bg = if sel_offset == Some(r) {
-                    theme.bg_selected
-                } else {
-                    theme.bg
+                    "●"
                 };
-                screen.put_kitty_placeholders_at_offset(
-                    Rect::new(g_rect.x, g_rect.y + r as u16, g_rect.w, 1),
-                    ID_COMMIT_GRAPH,
-                    r,
-                    row_bg,
-                );
+                let fg = if commit.is_head {
+                    theme.warn
+                } else {
+                    theme.accent
+                };
+                screen.set_cell(g_rect.x, y, glyph, Style::default().fg(fg).bg(row_bg));
             }
         } else {
-            for (r, grow) in vis_graph.iter().enumerate() {
-                let y = g_rect.y + r as u16;
-                let row_bg = if sel_offset == Some(r) {
-                    theme.bg_selected
-                } else {
-                    theme.bg
-                };
-                let cells = render_graph_cells(grow, g_rect.w as usize);
-                for (c_idx, (ch, col_opt)) in cells.into_iter().enumerate() {
-                    let fg = col_opt
-                        .map(|cid| graph_pal.lane_color(cid))
-                        .unwrap_or(theme.fg_dim);
-                    screen.set_cell(
-                        g_rect.x + c_idx as u16,
-                        y,
-                        ch.to_string(),
-                        Style::default().fg(fg).bg(row_bg),
+            let vis_graph = if self.scroll < self.graph.rows.len() {
+                let g_end = end_idx.min(self.graph.rows.len());
+                &self.graph.rows[self.scroll..g_end]
+            } else {
+                &[]
+            };
+            if use_kitty && !modal_open && g_rect.w > 0 && g_rect.h > 0 && !vis_graph.is_empty() {
+                for r in 0..vis_rows {
+                    let y = g_rect.y + r as u16;
+                    let row_bg = if sel_offset == Some(r) {
+                        theme.bg_selected
+                    } else {
+                        theme.bg
+                    };
+                    screen.fill_rect(Rect::new(g_rect.x, y, g_rect.w, 1), Style::default().bg(row_bg));
+                }
+                let img_rows = vis_graph.len() as u32;
+                let key = graph_geometry_key(
+                    vis_graph,
+                    g_rect.w as u32,
+                    img_rows,
+                    cell,
+                    self.graph.max_lanes,
+                    sel_offset,
+                    colorspace,
+                );
+                if key != self.gfx.graph_key {
+                    let img = render_graph_rgba(
+                        vis_graph,
+                        &GraphRenderSpec {
+                            cols: g_rect.w as u32,
+                            rows: img_rows,
+                            cell,
+                            max_lanes: self.graph.max_lanes,
+                            selected_row: sel_offset,
+                            palette: graph_pal.convert(colorspace),
+                        },
                     );
+                    let compressed = zlib::compress_zlib(&img.pixels);
+                    let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
+                        ID_COMMIT_GRAPH,
+                        img.width,
+                        img.height,
+                        g_rect.w as u32,
+                        img_rows,
+                        &compressed,
+                        true,
+                    ));
+                    if in_tmux {
+                        kitty_prefix.push_str(&kitty::wrap_tmux_all(&chunks));
+                    } else {
+                        for c in chunks {
+                            kitty_prefix.push_str(&c);
+                        }
+                    }
+                    self.gfx.graph_key = key;
+                    self.gfx.transmitted = true;
+                }
+                for r in 0..vis_graph.len() {
+                    let row_bg = if sel_offset == Some(r) {
+                        theme.bg_selected
+                    } else {
+                        theme.bg
+                    };
+                    screen.put_kitty_placeholders_at_offset(
+                        Rect::new(g_rect.x, g_rect.y + r as u16, g_rect.w, 1),
+                        ID_COMMIT_GRAPH,
+                        r,
+                        row_bg,
+                    );
+                }
+            } else {
+                for (r, grow) in vis_graph.iter().enumerate() {
+                    let y = g_rect.y + r as u16;
+                    let row_bg = if sel_offset == Some(r) {
+                        theme.bg_selected
+                    } else {
+                        theme.bg
+                    };
+                    let cells = render_graph_cells(grow, g_rect.w as usize);
+                    for (c_idx, (ch, col_opt)) in cells.into_iter().enumerate() {
+                        let fg = col_opt
+                            .map(|cid| graph_pal.lane_color(cid))
+                            .unwrap_or(theme.fg_dim);
+                        screen.set_cell(
+                            g_rect.x + c_idx as u16,
+                            y,
+                            ch.to_string(),
+                            Style::default().fg(fg).bg(row_bg),
+                        );
+                    }
                 }
             }
         }
