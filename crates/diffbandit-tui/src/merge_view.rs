@@ -16,6 +16,7 @@ use diffbandit_vcs::ConflictBlobs;
 
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
+use crate::search::{LineMatchSpan, SearchMatch, SearchPane, SearchState};
 use crate::syntax::{self, Lang, TokenKind};
 use crate::theme::Theme;
 
@@ -929,6 +930,38 @@ impl MergeView {
         self.remote_topline = rrmax.saturating_sub(rows.saturating_sub(1)).max(1);
     }
 
+    pub fn jump_to_match(&mut self, m: SearchMatch) {
+        let lmax = self.doc.local_lines.len().max(1);
+        let rmax = self.doc.result_lines.len().max(1);
+        let rrmax = self.doc.remote_lines.len().max(1);
+        match m.pane {
+            SearchPane::MergeLocal => {
+                self.active_pane = MergePane::Local;
+                self.local_cursor = m.line.clamp(1, lmax);
+                self.result_cursor =
+                    scroll::map_line(&self.left_hunks, self.local_cursor as f64, true, rmax)
+                        as usize;
+                self.sync_slot_from_cursor();
+                self.ensure_active_cursor_visible();
+            }
+            SearchPane::MergeRemote => {
+                self.active_pane = MergePane::Remote;
+                self.remote_cursor = m.line.clamp(1, rrmax);
+                self.result_cursor =
+                    scroll::map_line(&self.right_hunks, self.remote_cursor as f64, false, rmax)
+                        as usize;
+                self.sync_slot_from_cursor();
+                self.ensure_active_cursor_visible();
+            }
+            _ => {
+                self.active_pane = MergePane::Result;
+                self.result_cursor = m.line.clamp(1, rmax);
+                self.sync_slot_from_cursor();
+                self.ensure_cursor_visible();
+            }
+        }
+    }
+
     pub fn compute_layout(&mut self, area: Rect, cell: CellSize) {
         let header = Rect::new(area.x, area.y, area.w, 1);
         let pane_y = area.y + 1;
@@ -987,6 +1020,7 @@ impl MergeView {
         use_kitty: bool,
         in_tmux: bool,
         modal_open: bool,
+        search: &SearchState,
     ) {
         self.compute_layout(area, cell);
         let hdr = self.layout.header;
@@ -1081,9 +1115,11 @@ impl MergeView {
             &self.left_hunks,
             true,
             (self.active_pane == MergePane::Local).then_some(self.local_cursor),
+            SearchPane::MergeLocal,
+            search,
             theme,
         );
-        self.render_result_pane(screen, theme);
+        self.render_result_pane(screen, search, theme);
         self.render_pane(
             screen,
             self.layout.remote_code,
@@ -1095,6 +1131,8 @@ impl MergeView {
             &self.right_hunks,
             false,
             (self.active_pane == MergePane::Remote).then_some(self.remote_cursor),
+            SearchPane::MergeRemote,
+            search,
             theme,
         );
 
@@ -1201,6 +1239,8 @@ impl MergeView {
         hunks: &[Hunk],
         use_left_side: bool,
         cursor_line: Option<usize>,
+        search_pane: SearchPane,
+        search: &SearchState,
         theme: &Theme,
     ) {
         for row in 0..(code_rect.h as usize) {
@@ -1287,6 +1327,31 @@ impl MergeView {
                 screen.put_str(nr.x, y, nr.w, &s, num_st);
             }
 
+            let mut emph_spans: Vec<(usize, usize, Rgb)> = Vec::new();
+            let emph_change = if is_cursor {
+                theme.emph_change.mix(theme.fg, 0.08)
+            } else {
+                theme.emph_change
+            };
+            if let Some(inner) = inside_hunk.and_then(|h| h.inner_spans.as_ref()) {
+                let list = if use_left_side {
+                    inner.left.get(&line_num)
+                } else {
+                    inner.right.get(&line_num)
+                };
+                if let Some(ls) = list {
+                    for sp in ls {
+                        emph_spans.push((sp.start, sp.end, emph_change));
+                    }
+                }
+                if !use_left_side {
+                    if let Some(&col) = inner.add_start.get(&line_num) {
+                        emph_spans.push((col, line.len().max(col), emph_change));
+                    }
+                }
+            }
+            let search_spans = search.line_spans(search_pane, line_num);
+
             let line_tokens = tokens.get(line_num - 1).map(Vec::as_slice).unwrap_or(&[]);
             render_styled_line(
                 screen,
@@ -1294,6 +1359,8 @@ impl MergeView {
                 y,
                 line,
                 line_tokens,
+                &emph_spans,
+                &search_spans,
                 self.hscroll,
                 bg,
                 ul_color,
@@ -1302,7 +1369,7 @@ impl MergeView {
         }
     }
 
-    fn render_result_pane(&self, screen: &mut Screen, theme: &Theme) {
+    fn render_result_pane(&self, screen: &mut Screen, search: &SearchState, theme: &Theme) {
         let code_rect = self.layout.result_code;
         let lnum = self.layout.result_left_nums;
         let rnum = self.layout.result_right_nums;
@@ -1424,6 +1491,50 @@ impl MergeView {
             }
             screen.put_str(rnum.x, y, rnum.w, &format!("{line_num:>3} "), rnum_st);
 
+            // Merge intra-line word-diff emphasis spans from both LOCAL->RESULT
+            // and RESULT->REMOTE so changed tokens in RESULT pop clearly.
+            // Matches diffbandit.nvim's `shared_result_right` rule: appended
+            // suffixes on the shared result pane also use `emph_change` so
+            // green never fights the opposite pair's blue change band.
+            let mut emph_spans: Vec<(usize, usize, Rgb)> = Vec::new();
+            let emph_change = if is_cursor {
+                theme.emph_change.mix(theme.fg, 0.08)
+            } else {
+                theme.emph_change
+            };
+            for h in &self.left_hunks {
+                if h.right.count > 0
+                    && line_num >= h.right.start
+                    && line_num < h.right.start + h.right.count
+                {
+                    if let Some(inner) = h.inner_spans.as_ref() {
+                        if let Some(ls) = inner.right.get(&line_num) {
+                            for sp in ls {
+                                emph_spans.push((sp.start, sp.end, emph_change));
+                            }
+                        }
+                        if let Some(&col) = inner.add_start.get(&line_num) {
+                            emph_spans.push((col, line.len().max(col), emph_change));
+                        }
+                    }
+                }
+            }
+            for h in &self.right_hunks {
+                if h.left.count > 0
+                    && line_num >= h.left.start
+                    && line_num < h.left.start + h.left.count
+                {
+                    if let Some(inner) = h.inner_spans.as_ref() {
+                        if let Some(ls) = inner.left.get(&line_num) {
+                            for sp in ls {
+                                emph_spans.push((sp.start, sp.end, emph_change));
+                            }
+                        }
+                    }
+                }
+            }
+            let search_spans = search.line_spans(SearchPane::MergeResult, line_num);
+
             let line_tokens = self
                 .result_tokens
                 .get(line_num - 1)
@@ -1435,6 +1546,8 @@ impl MergeView {
                 y,
                 line,
                 line_tokens,
+                &emph_spans,
+                &search_spans,
                 self.hscroll,
                 bg,
                 ul_color,
@@ -1517,6 +1630,8 @@ fn render_styled_line(
     y: u16,
     line: &str,
     line_tokens: &[TokenKind],
+    emph_spans: &[(usize, usize, Rgb)],
+    search_spans: &[LineMatchSpan],
     hscroll: usize,
     bg: Rgb,
     ul_color: Option<Rgb>,
@@ -1527,17 +1642,39 @@ fn render_styled_line(
     let mut byte_idx = 0usize;
     for ch in line.chars() {
         let ch_w = if ch == '\t' { 4 - (col_idx % 4) } else { 1 };
+        let col1 = byte_idx + 1;
+        let search_hit = search_spans
+            .iter()
+            .find(|s| byte_idx >= s.start_byte && byte_idx < s.end_byte);
         let tok = line_tokens
             .get(byte_idx)
             .copied()
             .unwrap_or(TokenKind::Normal);
-        let mut st = Style::default().fg(tok.color(theme)).bg(bg);
-        if tok.is_italic() {
-            st = st.italic();
-        }
-        if tok.is_bold() {
-            st = st.bold();
-        }
+        let mut st = if let Some(hit) = search_hit {
+            if hit.is_current {
+                Style::default()
+                    .fg(theme.search_cur_fg)
+                    .bg(theme.search_cur_bg)
+                    .bold()
+            } else {
+                Style::default()
+                    .fg(theme.search_fg)
+                    .bg(theme.search_bg)
+            }
+        } else {
+            let cell_bg = emph_spans
+                .iter()
+                .find(|&&(s, e, _)| col1 >= s && col1 <= e)
+                .map_or(bg, |&(_, _, c)| c);
+            let mut s = Style::default().fg(tok.color(theme)).bg(cell_bg);
+            if tok.is_italic() {
+                s = s.italic();
+            }
+            if tok.is_bold() {
+                s = s.bold();
+            }
+            s
+        };
         if let Some(uc) = ul_color {
             st = st.ul(uc);
         }

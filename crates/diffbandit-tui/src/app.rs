@@ -26,6 +26,7 @@ use crate::merge_view::{MergePane, MergeView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
+use crate::search::{SearchMatch, SearchOrigin, SearchPane, SearchState};
 use crate::syntax::{self, Lang, TokenKind};
 use crate::theme::Theme;
 
@@ -174,6 +175,7 @@ pub struct App {
     pub commit_modal: CommitModal,
     pub file_actions_modal: FileActionsModal,
     pub merge_view: Option<MergeView>,
+    pub search: SearchState,
     pending_kitty_deletes: String,
 
     pub use_kitty: bool,
@@ -262,6 +264,7 @@ impl App {
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
             merge_view: None,
+            search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: !cli.force_cells,
             in_tmux,
@@ -497,6 +500,7 @@ impl App {
 
     pub fn load_selected_file(&mut self, preserve_scroll: bool) {
         let Some(entry) = self.entries.get(self.selected_file).cloned() else {
+            self.search.clear();
             self.clear_merge_view();
             self.loaded = None;
             self.left_lines.clear();
@@ -544,6 +548,9 @@ impl App {
                 self.hunks.clear();
                 self.hunk_stage_states.clear();
                 self.current_hunk = 0;
+                if !self.search.query.is_empty() {
+                    self.update_search_matches(false);
+                }
                 return;
             } else if let Some((Err(err), _)) = loaded_conflict {
                 self.status_msg = format!("conflict load error: {err}");
@@ -632,6 +639,9 @@ impl App {
                     }
                 }
                 self.invalidate_gfx();
+                if !self.search.query.is_empty() {
+                    self.update_search_matches(false);
+                }
             }
             Err(err) => {
                 self.status_msg = format!("load error: {err}");
@@ -1300,6 +1310,186 @@ impl App {
         }
     }
 
+    fn open_search(&mut self) {
+        let mut origin = SearchOrigin {
+            left_topline: self.left_topline,
+            right_topline: self.right_topline,
+            left_cursor: self.left_cursor,
+            right_cursor: self.right_cursor,
+            active_side_left: self.active_side == DiffSide::Left,
+            ..Default::default()
+        };
+        if let Some(ref mv) = self.merge_view {
+            origin.merge_local_topline = mv.local_topline;
+            origin.merge_result_topline = mv.result_topline;
+            origin.merge_remote_topline = mv.remote_topline;
+            origin.merge_local_cursor = mv.local_cursor;
+            origin.merge_result_cursor = mv.result_cursor;
+            origin.merge_remote_cursor = mv.remote_cursor;
+            origin.merge_pane_idx = match mv.active_pane {
+                MergePane::Local => 0,
+                MergePane::Result => 1,
+                MergePane::Remote => 2,
+            };
+        }
+        self.search.origin = Some(origin);
+        self.search.input_open = true;
+        self.search.query.clear();
+        self.search.matches.clear();
+        self.search.nav_indices.clear();
+        self.search.current_nav = None;
+        self.pending_keys.clear();
+        self.status_msg.clear();
+    }
+
+    fn update_search_matches(&mut self, jump_to_current: bool) {
+        if let Some(ref mv) = self.merge_view {
+            let (pref, anchor) = match mv.active_pane {
+                MergePane::Local => (SearchPane::MergeLocal, mv.local_cursor),
+                MergePane::Result => (SearchPane::MergeResult, mv.result_cursor),
+                MergePane::Remote => (SearchPane::MergeRemote, mv.remote_cursor),
+            };
+            self.search.recompute(
+                &[
+                    (SearchPane::MergeLocal, &mv.doc.local_lines),
+                    (SearchPane::MergeResult, &mv.doc.result_lines),
+                    (SearchPane::MergeRemote, &mv.doc.remote_lines),
+                ],
+                pref,
+                anchor,
+            );
+        } else {
+            let (pref, anchor) = match self.active_side {
+                DiffSide::Left => (SearchPane::Left, self.left_cursor),
+                DiffSide::Right => (SearchPane::Right, self.right_cursor),
+            };
+            self.search.recompute(
+                &[
+                    (SearchPane::Left, &self.left_lines),
+                    (SearchPane::Right, &self.right_lines),
+                ],
+                pref,
+                anchor,
+            );
+        }
+        if jump_to_current {
+            if let Some(m) = self.search.current_match() {
+                self.jump_to_search_match(m);
+            }
+        }
+    }
+
+    fn jump_to_search_match(&mut self, m: SearchMatch) {
+        if let Some(ref mut mv) = self.merge_view {
+            mv.jump_to_match(m);
+            return;
+        }
+        let rows = self.viewport_rows();
+        let scrolloff = SCROLLOFF.min(rows / 3);
+        let lmax = self.left_lines.len().max(1);
+        let rmax = self.right_lines.len().max(1);
+        match m.pane {
+            SearchPane::Left => {
+                self.active_side = DiffSide::Left;
+                self.left_cursor = m.line.clamp(1, lmax);
+                let old_top = self.left_topline;
+                let max_top = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
+                let mut new_top = old_top.clamp(1, max_top);
+                if self.left_cursor < new_top + scrolloff
+                    || self.left_cursor + scrolloff >= new_top + rows
+                {
+                    new_top = self
+                        .left_cursor
+                        .saturating_sub(rows / 3)
+                        .clamp(1, max_top);
+                }
+                if new_top != old_top {
+                    self.left_topline = new_top;
+                    if self.scroll_lock {
+                        let d = scroll::locked_delta(&self.hunks, old_top, new_top, true, rmax);
+                        self.right_topline =
+                            (self.right_topline as isize + d).clamp(1, rmax as isize) as usize;
+                    }
+                }
+                self.update_active_hunk_from_cursor();
+            }
+            _ => {
+                self.active_side = DiffSide::Right;
+                self.right_cursor = m.line.clamp(1, rmax);
+                let old_top = self.right_topline;
+                let max_top = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
+                let mut new_top = old_top.clamp(1, max_top);
+                if self.right_cursor < new_top + scrolloff
+                    || self.right_cursor + scrolloff >= new_top + rows
+                {
+                    new_top = self
+                        .right_cursor
+                        .saturating_sub(rows / 3)
+                        .clamp(1, max_top);
+                }
+                if new_top != old_top {
+                    self.right_topline = new_top;
+                    if self.scroll_lock {
+                        let d = scroll::locked_delta(&self.hunks, old_top, new_top, false, lmax);
+                        self.left_topline =
+                            (self.left_topline as isize + d).clamp(1, lmax as isize) as usize;
+                    }
+                }
+                self.update_active_hunk_from_cursor();
+            }
+        }
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(origin) = self.search.origin.take() {
+            if let Some(ref mut mv) = self.merge_view {
+                mv.local_topline = origin.merge_local_topline.max(1);
+                mv.result_topline = origin.merge_result_topline.max(1);
+                mv.remote_topline = origin.merge_remote_topline.max(1);
+                mv.local_cursor = origin.merge_local_cursor.max(1);
+                mv.result_cursor = origin.merge_result_cursor.max(1);
+                mv.remote_cursor = origin.merge_remote_cursor.max(1);
+                mv.active_pane = match origin.merge_pane_idx {
+                    0 => MergePane::Local,
+                    2 => MergePane::Remote,
+                    _ => MergePane::Result,
+                };
+            } else {
+                self.left_topline = origin.left_topline.max(1);
+                self.right_topline = origin.right_topline.max(1);
+                self.left_cursor = origin.left_cursor.max(1);
+                self.right_cursor = origin.right_cursor.max(1);
+                self.active_side = if origin.active_side_left {
+                    DiffSide::Left
+                } else {
+                    DiffSide::Right
+                };
+            }
+        }
+        self.search.clear();
+        self.status_msg.clear();
+    }
+
+    fn search_step(&mut self, forward: bool) {
+        if self.search.query.is_empty() {
+            self.status_msg = "No active search (press / to search)".to_string();
+            return;
+        }
+        let hit = if forward {
+            self.search.step_next()
+        } else {
+            self.search.step_prev()
+        };
+        if let Some(m) = hit {
+            self.jump_to_search_match(m);
+            if let Some((cur, total)) = self.search.current_nav_1based() {
+                self.status_msg = format!("Search '/{}': match {cur}/{total}", self.search.query);
+            }
+        } else {
+            self.status_msg = format!("No matches for '/{}'", self.search.query);
+        }
+    }
+
     fn save_merge_result(&mut self) {
         let (unresolved, already_confirmed, text, resolved, rel_path, out_path) = {
             let Some(ref mv) = self.merge_view else {
@@ -1414,6 +1604,39 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+
+        // Incremental in-diff search bar captures input while open.
+        if self.search.input_open {
+            match key.code {
+                KeyCode::Esc => {
+                    self.cancel_search();
+                }
+                KeyCode::Enter => {
+                    self.search.input_open = false;
+                    self.search.origin = None;
+                    if let Some((cur, total)) = self.search.current_nav_1based() {
+                        self.status_msg =
+                            format!("Search '/{}': match {cur}/{total}", self.search.query);
+                    } else if !self.search.query.is_empty() {
+                        self.status_msg = format!("No matches for '/{}'", self.search.query);
+                    }
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.query.clear();
+                    self.update_search_matches(false);
+                }
+                KeyCode::Backspace => {
+                    self.search.query.pop();
+                    self.update_search_matches(true);
+                }
+                KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.query.push(ch);
+                    self.update_search_matches(true);
+                }
+                _ => {}
+            }
             return;
         }
 
@@ -1745,6 +1968,13 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('n') => self.search_step(true),
+            KeyCode::Char('N') => self.search_step(false),
+            KeyCode::Esc if !self.search.query.is_empty() => {
+                self.search.clear();
+                self.status_msg.clear();
+            }
             KeyCode::Char(p @ (']' | '[' | 'g' | '>' | '<' | 'c' | 'z')) => {
                 self.pending_keys.push(p);
             }
@@ -2302,6 +2532,7 @@ impl App {
                 self.use_kitty,
                 self.in_tmux,
                 modal_open,
+                &self.search,
             );
         } else {
             self.render_diff_area(&mut kitty_prefix);
@@ -2867,12 +3098,21 @@ impl App {
                 }
             }
 
-            let base_band_bg = match inside_hunk {
-                Some(h) => match h.kind {
-                    HunkKind::Add => self.theme.ribbons.add.fill,
-                    HunkKind::Delete => self.theme.ribbons.delete.fill,
-                    HunkKind::Change => self.theme.ribbons.change.fill,
-                },
+            let effective_kind = inside_hunk.map(|h| {
+                if let Some(subs) = h.sub_hunks.as_ref() {
+                    for sh in subs {
+                        let side = if is_left { sh.left } else { sh.right };
+                        if side.count > 0 && line_num >= side.start && line_num < side.start + side.count {
+                            return sh.kind;
+                        }
+                    }
+                }
+                h.kind
+            });
+            let base_band_bg = match effective_kind {
+                Some(HunkKind::Add) => self.theme.ribbons.add.fill,
+                Some(HunkKind::Delete) => self.theme.ribbons.delete.fill,
+                Some(HunkKind::Change) => self.theme.ribbons.change.fill,
                 None => self.theme.bg,
             };
             let is_cursor_row = pane_focused && line_num == cursor_line;
@@ -2942,30 +3182,61 @@ impl App {
                 }
             }
 
-            // Intra-line emphasis spans
+            // Intra-line word-diff emphasis spans (matching diffbandit.nvim's
+            // `session/render.lua`: blue Change + DiffBanditChangeEmphasis on
+            // changed words, and green DiffBanditAdd extending to EOL for pure
+            // appended suffixes on the right pane).
             let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
+            let mut eol_pad_bg = band_bg;
             if let Some(inner) = inside_hunk.and_then(|h| h.inner_spans.as_ref()) {
-                let list = if is_left {
-                    inner.left.get(&line_num)
-                } else {
-                    inner.right.get(&line_num)
+                let hunk_kind = effective_kind.unwrap_or(HunkKind::Change);
+                let emph_base = match hunk_kind {
+                    HunkKind::Add => self.theme.emph_add,
+                    HunkKind::Delete => self.theme.emph_delete,
+                    HunkKind::Change => self.theme.emph_change,
                 };
-                if let Some(ls) = list {
-                    let c = if is_left {
-                        self.theme.emph_delete
-                    } else {
-                        self.theme.emph_change
-                    };
-                    for sp in ls {
-                        spans.push((sp.start, sp.end, c));
+                let emph_color = if is_cursor_row {
+                    emph_base.mix(self.theme.fg, 0.08)
+                } else {
+                    emph_base
+                };
+                let add_band = if is_cursor_row {
+                    self.theme.ribbons.add.fill.mix(self.theme.fg, 0.08)
+                } else {
+                    self.theme.ribbons.add.fill
+                };
+                if is_left {
+                    if let Some(ls) = inner.left.get(&line_num) {
+                        for sp in ls {
+                            spans.push((sp.start, sp.end, emph_color));
+                        }
                     }
-                }
-                if !is_left {
-                    if let Some(&col) = inner.add_start.get(&line_num) {
-                        spans.push((col, line.len().max(col), self.theme.emph_add));
+                } else {
+                    let add_col = inner.add_start.get(&line_num).copied();
+                    let blue_end = add_col.map_or(line.len(), |c| c.saturating_sub(1));
+                    if let Some(ls) = inner.right.get(&line_num) {
+                        for sp in ls {
+                            let end = sp.end.min(blue_end);
+                            if sp.start <= end {
+                                spans.push((sp.start, end, emph_color));
+                            }
+                        }
+                    }
+                    if let Some(col) = add_col {
+                        if col <= line.len() {
+                            spans.push((col, line.len(), add_band));
+                            eol_pad_bg = add_band;
+                        }
                     }
                 }
             }
+
+            let search_pane = if is_left {
+                SearchPane::Left
+            } else {
+                SearchPane::Right
+            };
+            let search_spans = self.search.line_spans(search_pane, line_num);
 
             let line_tokens = tokens
                 .get(line_num - 1)
@@ -2977,23 +3248,40 @@ impl App {
             for ch in line.chars() {
                 let ch_w = if ch == '\t' { 4 - (col_idx % 4) } else { 1 };
                 let col1 = byte_idx + 1;
-                let cell_bg = spans
+                let search_hit = search_spans
                     .iter()
-                    .find(|&&(s, e, _)| col1 >= s && col1 <= e)
-                    .map_or(band_bg, |&(_, _, c)| c);
+                    .find(|s| byte_idx >= s.start_byte && byte_idx < s.end_byte);
                 let tok = line_tokens
                     .get(byte_idx)
                     .copied()
                     .unwrap_or(TokenKind::Normal);
-                let mut st = Style::default()
-                    .fg(tok.color(&self.theme))
-                    .bg(cell_bg);
-                if tok.is_italic() {
-                    st = st.italic();
-                }
-                if tok.is_bold() {
-                    st = st.bold();
-                }
+                let mut st = if let Some(hit) = search_hit {
+                    if hit.is_current {
+                        Style::default()
+                            .fg(self.theme.search_cur_fg)
+                            .bg(self.theme.search_cur_bg)
+                            .bold()
+                    } else {
+                        Style::default()
+                            .fg(self.theme.search_fg)
+                            .bg(self.theme.search_bg)
+                    }
+                } else {
+                    let cell_bg = spans
+                        .iter()
+                        .find(|&&(s, e, _)| col1 >= s && col1 <= e)
+                        .map_or(band_bg, |&(_, _, c)| c);
+                    let mut s = Style::default()
+                        .fg(tok.color(&self.theme))
+                        .bg(cell_bg);
+                    if tok.is_italic() {
+                        s = s.italic();
+                    }
+                    if tok.is_bold() {
+                        s = s.bold();
+                    }
+                    s
+                };
                 if let Some(uc) = ul_color {
                     st = st.ul(uc);
                 }
@@ -3016,8 +3304,9 @@ impl App {
                 }
             }
 
-            // Fill remaining line width with semantic band bg (+ underline if insertion anchor)
-            let mut pad_st = Style::default().bg(band_bg);
+            // Fill remaining line width with semantic band bg (+ green EOL suffix
+            // extension when `add_start` is active, matching diffbandit.nvim's hl_eol)
+            let mut pad_st = Style::default().bg(eol_pad_bg);
             if let Some(uc) = ul_color {
                 pad_st = pad_st.ul(uc);
             }
@@ -3256,14 +3545,51 @@ impl App {
         let st = Style::default().fg(self.theme.fg_muted).bg(self.theme.bg_bar);
         self.screen.fill_rect(bar, st);
 
+        if self.search.input_open {
+            let prompt = format!(" /{}▌ ", self.search.query);
+            let pw = self.screen.put_str(
+                0,
+                bar.y,
+                bar.w,
+                &prompt,
+                Style::default()
+                    .fg(self.theme.fg)
+                    .bg(self.theme.bg_selected)
+                    .bold(),
+            );
+            let (count_txt, count_fg) = if self.search.query.is_empty() {
+                (" type to search (Enter confirm, Esc cancel) ".to_string(), self.theme.fg_muted)
+            } else if let Some((cur, total)) = self.search.current_nav_1based() {
+                (format!(" [{cur}/{total} matches]  (Enter confirm, Esc cancel) "), self.theme.ok)
+            } else {
+                (" [no matches] ".to_string(), self.theme.error)
+            };
+            self.screen.put_str(
+                pw,
+                bar.y,
+                bar.w.saturating_sub(pw),
+                &count_txt,
+                Style::default().fg(count_fg).bg(self.theme.bg_bar),
+            );
+            return;
+        }
+
         let left_text = if !self.status_msg.is_empty() {
             format!(" {} ", self.status_msg)
+        } else if !self.search.query.is_empty() {
+            match self.search.current_nav_1based() {
+                Some((cur, total)) => format!(
+                    " /{} [{cur}/{total}] │ n next │ N prev │ Esc clear ",
+                    self.search.query
+                ),
+                None => format!(" /{} [no matches] │ Esc clear ", self.search.query),
+            }
         } else if self.merge_view.is_some() {
-            " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm auto-simple │ gx reset │ u/C-r undo/redo │ w save │ q quit ".to_string()
+            " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if self.focus == Focus::Sidebar {
-            " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ u undo │ cc commit │ J/K scroll │ E nvim │ g? help │ q quit ".to_string()
+            " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ / search │ u undo │ cc commit │ J/K scroll │ E nvim │ g? help │ q quit ".to_string()
         } else {
-            " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ u undo │ C panel │ s lock │ gf edit │ E nvim │ g? help │ q quit ".to_string()
+            " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ / search │ u undo │ C panel │ s lock │ gf edit │ g? help │ q quit ".to_string()
         };
         let fg = if self.status_msg.starts_with("error") || self.status_msg.contains("failed") {
             self.theme.error
@@ -3422,6 +3748,7 @@ impl App {
             ("a", "Panel: file actions (discard, delete untracked, ignore)"),
             ("cc", "Commit staged changes (Ctrl-A toggles amend + prefill)"),
             (">>/<< / gb / gm / w", "3-way merge: local/remote/both/simple-auto/save"),
+            ("/ / n / N / Esc", "Search diff/merge │ next/prev match │ clear search"),
             ("s", "Toggle scroll-lock ON/OFF"),
             ("gf / E", "Open in $EDITOR at line │ hand off to diffbandit.nvim"),
             ("Mouse", "Scroll panes, drag pixel minimaps, click ribbons/files"),
@@ -3846,6 +4173,7 @@ mod tests {
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
             merge_view: None,
+            search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
             in_tmux: false,
@@ -4114,6 +4442,7 @@ mod tests {
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
             merge_view: None,
+            search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
             in_tmux: false,
@@ -4347,6 +4676,117 @@ mod tests {
         assert!(res2.contains("workers: 4"));
         assert!(res2.contains("port: 8080"));
         assert!(!res2.contains("port: 9090"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn word_emphasis_and_incremental_search_in_2way_and_3way() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_search_emph_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // --- 2-way diff: word-diff emphasis + /, n, N, Esc ---
+        let left = dir.join("l.rs");
+        let right = dir.join("r.rs");
+        std::fs::write(
+            &left,
+            "fn one() { let port = 8080; }\nfn two() { let old_only = 1; }\nfn three() { let port = 8081; }\nfn four() { let x = 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &right,
+            "fn one() { let port = 9090; }\nfn two() { let kept = 1; }\nfn three() { let port = 9091; }\nfn four() { let x = 1; } // tail\n",
+        )
+        .unwrap();
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let frame = app.render(120, 24);
+        // Word-diff emphasis background (`emph_change` = #4e74b5 = 78;116;181) must appear!
+        assert!(frame.contains("48;2;78;116;181"));
+        // Appended EOL suffix (`// tail` on line 4) paints green `add.fill` to EOL (matching diffbandit.nvim)!
+        let af = app.theme.ribbons.add.fill;
+        assert!(frame.contains(&format!("48;2;{};{};{}", af.r, af.g, af.b)));
+
+        // Press `/` and type `port` -> live-highlights and jumps to match 1/2 (line 1).
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.search.input_open);
+        for ch in "port".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.search.total_nav_matches(), 2);
+        assert_eq!(app.right_cursor, 1);
+        let search_frame = app.render(120, 24);
+        // Active match pill (`search_cur_bg` = #f9e2af = 249;226;175) and bottom prompt appear.
+        assert!(search_frame.contains("48;2;249;226;175"));
+        assert!(search_frame.contains("/port▌"));
+
+        // Confirm with Enter, then `n` jumps to line 3, `N` jumps back to line 1.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.search.input_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.right_cursor, 3);
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE));
+        assert_eq!(app.right_cursor, 1);
+
+        // Esc in normal mode clears search highlights.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.search.query.is_empty());
+        let cleared_frame = app.render(120, 24);
+        assert!(!cleared_frame.contains("48;2;249;226;175"));
+
+        // Cancel with Esc while typing restores original cursor position!
+        app.right_cursor = 2;
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "9091".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.right_cursor, 3);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.right_cursor, 2);
+
+        // --- 3-way merge: word-diff emphasis across all 3 panes + search into REMOTE ---
+        let base = dir.join("base.rs");
+        let local = dir.join("local.rs");
+        let remote = dir.join("remote.rs");
+        let out = dir.join("out.rs");
+        std::fs::write(&base, "let cfg = (\"alpha\", \"beta\");\n").unwrap();
+        std::fs::write(&local, "let cfg = (\"ALPHA_MAIN\", \"beta\");\n").unwrap();
+        std::fs::write(&remote, "let cfg = (\"alpha\", \"BETA_TLS\");\n").unwrap();
+        let mcli = parse_args([
+            "merge".to_string(),
+            base.display().to_string(),
+            local.display().to_string(),
+            remote.display().to_string(),
+            out.display().to_string(),
+        ])
+        .unwrap();
+        let mut mapp = App::new(mcli, CellSize::new(16, 32), false, None).unwrap();
+        let mframe = mapp.render(140, 24);
+        // Word-diff emphasis (`emph_change`) appears in 3-way merge panes!
+        assert!(mframe.contains("48;2;78;116;181"));
+
+        // Search for `BETA_TLS` (present only in REMOTE) jumps right to MergeRemote!
+        mapp.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "BETA_TLS".chars() {
+            mapp.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        mapp.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(mapp.search.total_nav_matches(), 1);
+        assert_eq!(
+            mapp.merge_view.as_ref().unwrap().active_pane,
+            MergePane::Remote
+        );
+        let msframe = mapp.render(140, 24);
+        assert!(msframe.contains("48;2;249;226;175"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,6 +6,7 @@ mod merge_view;
 mod panel_tree;
 mod screen;
 mod scroll;
+mod search;
 mod syntax;
 mod theme;
 
