@@ -25,7 +25,7 @@ use crate::cli::CliArgs;
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
-use crate::syntax::{self, Lang};
+use crate::syntax::{self, Lang, TokenKind};
 use crate::theme::Theme;
 
 const ID_RIBBONS: u32 = 0x0044_4211;
@@ -124,6 +124,8 @@ struct CachedFileDiff {
     loaded: LoadedDiff,
     left_lines: Vec<String>,
     right_lines: Vec<String>,
+    left_tokens: Vec<Vec<TokenKind>>,
+    right_tokens: Vec<Vec<TokenKind>>,
     hunks: Vec<Hunk>,
     staged_states: Vec<HunkStageState>,
 }
@@ -148,6 +150,8 @@ pub struct App {
     pub loaded: Option<LoadedDiff>,
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
+    pub left_tokens: Vec<Vec<TokenKind>>,
+    pub right_tokens: Vec<Vec<TokenKind>>,
     pub hunks: Vec<Hunk>,
     pub hunk_stage_states: Vec<HunkStageState>,
     pub current_hunk: usize, // 1-based (0 = none)
@@ -230,6 +234,8 @@ impl App {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
             hunks: Vec::new(),
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
@@ -419,6 +425,8 @@ impl App {
             self.loaded = None;
             self.left_lines.clear();
             self.right_lines.clear();
+            self.left_tokens.clear();
+            self.right_tokens.clear();
             self.hunks.clear();
             self.hunk_stage_states.clear();
             self.current_hunk = 0;
@@ -442,6 +450,9 @@ impl App {
                 let (rl, _) = text::decode(&loaded.right_text);
                 let hunks =
                     compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
+                let lang = Lang::from_path(&entry.path);
+                let left_tokens = syntax::highlight_document(&ll, lang);
+                let right_tokens = syntax::highlight_document(&rl, lang);
                 let staged_states = match (&self.repo, &self.scope) {
                     (Some(repo), DiffScope::WorkingTree) => {
                         repo.staged_hunk_states(&entry, &hunks, DiffOptions::default())
@@ -455,6 +466,8 @@ impl App {
                     loaded,
                     left_lines: ll,
                     right_lines: rl,
+                    left_tokens,
+                    right_tokens,
                     hunks,
                     staged_states,
                 };
@@ -467,6 +480,8 @@ impl App {
             Ok(item) => {
                 self.left_lines = item.left_lines;
                 self.right_lines = item.right_lines;
+                self.left_tokens = item.left_tokens;
+                self.right_tokens = item.right_tokens;
                 self.hunks = item.hunks;
                 self.hunk_stage_states = item.staged_states;
                 self.loaded = Some(item.loaded);
@@ -2324,12 +2339,6 @@ impl App {
             return;
         }
 
-        let lang = self
-            .entries
-            .get(self.selected_file)
-            .map(|e| Lang::from_path(&e.path))
-            .unwrap_or(Lang::Plain);
-
         let active_chunk = (self.current_hunk > 0).then_some(self.current_hunk);
         let view = Viewport {
             left_topline: self.left_topline as f64,
@@ -2341,8 +2350,8 @@ impl App {
         self.visible_ribbons = ribbons_from_hunks(&self.hunks, view);
 
         // Render both document panes + line number strips.
-        self.render_code_pane(true, lang);
-        self.render_code_pane(false, lang);
+        self.render_code_pane(true);
+        self.render_code_pane(false);
 
         // Render center bezier ribbon gutter + pixel minimaps (Kitty or cell fallback).
         if self.use_kitty
@@ -2357,7 +2366,7 @@ impl App {
         }
     }
 
-    fn render_code_pane(&mut self, is_left: bool, lang: Lang) {
+    fn render_code_pane(&mut self, is_left: bool) {
         let code_rect = if is_left {
             self.layout.left_code
         } else {
@@ -2385,6 +2394,11 @@ impl App {
             &self.left_lines
         } else {
             &self.right_lines
+        };
+        let tokens = if is_left {
+            &self.left_tokens
+        } else {
+            &self.right_tokens
         };
 
         for row in 0..(code_rect.h as usize) {
@@ -2513,7 +2527,10 @@ impl App {
                 }
             }
 
-            let syn = syntax::highlight_line(line, lang, &self.theme);
+            let line_tokens = tokens
+                .get(line_num - 1)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let mut col_idx = 0usize;
             let mut written = 0u16;
             let mut byte_idx = 0usize;
@@ -2524,8 +2541,19 @@ impl App {
                     .iter()
                     .find(|&&(s, e, _)| col1 >= s && col1 <= e)
                     .map_or(band_bg, |&(_, _, c)| c);
-                let fg = syn.get(byte_idx).copied().unwrap_or(self.theme.fg);
-                let mut st = Style::default().fg(fg).bg(cell_bg);
+                let tok = line_tokens
+                    .get(byte_idx)
+                    .copied()
+                    .unwrap_or(TokenKind::Normal);
+                let mut st = Style::default()
+                    .fg(tok.color(&self.theme))
+                    .bg(cell_bg);
+                if tok.is_italic() {
+                    st = st.italic();
+                }
+                if tok.is_bold() {
+                    st = st.bold();
+                }
                 if let Some(uc) = ul_color {
                     st = st.ul(uc);
                 }
@@ -3354,6 +3382,8 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
             hunks: Vec::new(),
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
