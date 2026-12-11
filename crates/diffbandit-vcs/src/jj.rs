@@ -5,8 +5,9 @@ use std::process::Command;
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileBlobs,
-    FileEntry, FileStatus, LoadedDiff, RepoSummary, StageState,
+    is_binary_bytes, read_file_lossy, BranchInfo, CommitDetails, CommitFileStat, CommitInfo,
+    ConflictBlobs, DiffScope, FileBlobs, FileEntry, FileStatus, LoadedDiff, RepoSummary,
+    StageState,
 };
 
 pub fn is_available() -> bool {
@@ -205,7 +206,7 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
 
 pub fn list_commits(root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String> {
     let lim = limit.to_string();
-    let tmpl = r#"change_id.shortest(8) ++ "\x1f" ++ commit_id.shortest(8) ++ "\x1f" ++ committer.timestamp().ago() ++ "\x1f" ++ author.name() ++ "\x1f" ++ bookmarks.join(",") ++ "\x1f" ++ description.first_line() ++ "\x1e""#;
+    let tmpl = r#"change_id.shortest(8) ++ "\x1f" ++ commit_id.shortest(8) ++ "\x1f" ++ parents.map(|p| p.change_id().shortest(8)).join(" ") ++ "\x1f" ++ committer.timestamp().ago() ++ "\x1f" ++ author.name() ++ "\x1f" ++ bookmarks.join(",") ++ "\x1f" ++ if(current_working_copy, "1", "0") ++ "\x1f" ++ description.first_line() ++ "\x1e""#;
     let out = run_jj_str(root, &["log", "-n", &lim, "--no-graph", "-T", tmpl])?;
     let mut commits = Vec::new();
     for rec in out.split('\x1e') {
@@ -214,23 +215,85 @@ pub fn list_commits(root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String
             continue;
         }
         let parts: Vec<&str> = rec.split('\x1f').collect();
-        if parts.len() < 6 {
+        if parts.len() < 8 {
             continue;
         }
+        let parents: Vec<String> = parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let refs: Vec<String> = parts[5]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let is_head = parts[6].trim() == "1";
         commits.push(CommitInfo {
             hash: parts[0].to_string(),
             short_hash: parts[0].to_string(),
-            age: parts[2].to_string(),
-            author: parts[3].to_string(),
-            refs: parts[4].to_string(),
-            subject: if parts[5].is_empty() {
+            parents,
+            age: parts[3].to_string(),
+            author: parts[4].to_string(),
+            refs,
+            is_head,
+            subject: if parts[7].is_empty() {
                 "(no description)".to_string()
             } else {
-                parts[5].to_string()
+                parts[7].to_string()
             },
         });
     }
     Ok(commits)
+}
+
+pub fn commit_details(root: &Path, rev: &str) -> Result<CommitDetails, String> {
+    let tmpl = r#"change_id.shortest(12) ++ "\x1f" ++ commit_id.shortest(12) ++ "\x1f" ++ parents.map(|p| p.change_id().shortest(8)).join(" ") ++ "\x1f" ++ bookmarks.join(",") ++ "\x1f" ++ author.name() ++ "\x1f" ++ author.email() ++ "\x1f" ++ author.timestamp() ++ "\x1f" ++ description"#;
+    let meta = run_jj_str(root, &["log", "-r", rev, "--no-graph", "-T", tmpl])?;
+    let parts: Vec<&str> = meta.splitn(8, '\x1f').collect();
+    if parts.len() < 8 {
+        return Err(format!("unable to parse jj commit details for {rev}"));
+    }
+    let entries = list_entries(root, &DiffScope::Commit(rev.to_string())).unwrap_or_default();
+    let files = entries
+        .into_iter()
+        .map(|e| CommitFileStat {
+            status: e.status.code(),
+            path: e.path,
+            old_path: e.old_path,
+            added: 0,
+            removed: 0,
+            is_binary: false,
+        })
+        .collect();
+    Ok(CommitDetails {
+        hash: parts[0].to_string(),
+        short_hash: parts[1].to_string(),
+        parents: parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        refs: parts[3]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        author: parts[4].to_string(),
+        author_email: parts[5].to_string(),
+        author_date: parts[6].to_string(),
+        committer: parts[4].to_string(),
+        committer_email: parts[5].to_string(),
+        committer_date: parts[6].to_string(),
+        message_lines: parts[7]
+            .trim_end_matches('\n')
+            .lines()
+            .map(String::from)
+            .collect(),
+        files,
+    })
 }
 
 pub fn toggle_stage_file(root: &Path, entry: &FileEntry) -> Result<String, String> {

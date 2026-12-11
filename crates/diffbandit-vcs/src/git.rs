@@ -8,8 +8,9 @@ use diffbandit_diff::{staging, DiffOptions, Hunk};
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileBlobs,
-    FileEntry, FileStatus, LoadedDiff, RepoSummary, StageState, StashInfo,
+    is_binary_bytes, read_file_lossy, BranchInfo, CommitDetails, CommitFileStat, CommitInfo,
+    ConflictBlobs, DiffScope, FileBlobs, FileEntry, FileStatus, LoadedDiff, RepoSummary,
+    StageState, StashInfo,
 };
 
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -233,10 +234,28 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
             Ok(parse_name_status_z(&out))
         }
         DiffScope::Commit(rev) => {
-            let out = run_git(
-                root,
-                &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "-M", "--root", rev],
-            )?;
+            let parent_spec = format!("{rev}^1");
+            let out = if run_git(root, &["rev-parse", "--verify", "--quiet", &parent_spec]).is_ok()
+            {
+                run_git(
+                    root,
+                    &["diff", "--name-status", "-z", "-M", &parent_spec, rev],
+                )?
+            } else {
+                run_git(
+                    root,
+                    &[
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-status",
+                        "-r",
+                        "-z",
+                        "-M",
+                        "--root",
+                        rev,
+                    ],
+                )?
+            };
             Ok(parse_name_status_z(&out))
         }
         DiffScope::Files { .. } => Ok(Vec::new()),
@@ -341,6 +360,11 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
             })
         }
         DiffScope::Commit(rev) => {
+            let short = if rev.len() >= 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                &rev[..8]
+            } else {
+                rev.as_str()
+            };
             let parent = format!("{rev}^");
             let has_parent = run_git(root, &["rev-parse", "--verify", "--quiet", &parent]).is_ok();
             let (left_text, lb) = if has_parent {
@@ -353,11 +377,11 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 left_text,
                 right_text,
                 left_label: if has_parent {
-                    format!("{rev}^  {left_path}")
+                    format!("{short}^  {left_path}")
                 } else {
                     format!("(root)  {left_path}")
                 },
-                right_label: format!("{rev}  {}", entry.path),
+                right_label: format!("{short}  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
             })
@@ -366,16 +390,49 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
     }
 }
 
-pub fn list_commits(root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String> {
+/// Compact age matching `diffbandit.nvim`'s `log_view.age`: "now", "4m", "3h", "4d", "2w", "5mo", "2y".
+fn compact_age_from_unix(ts: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(ts);
+    let secs = (now - ts).max(0);
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 14 * 86_400 {
+        format!("{}d", secs / 86_400)
+    } else if secs < 60 * 86_400 {
+        format!("{}w", secs / (7 * 86_400))
+    } else if secs < 365 * 86_400 {
+        format!("{}mo", secs / (30 * 86_400))
+    } else {
+        format!("{}y", secs / (365 * 86_400))
+    }
+}
+
+fn parse_refs_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn list_commits(root: &Path, limit: usize, all_branches: bool) -> Result<Vec<CommitInfo>, String> {
     let max_arg = format!("-n{limit}");
-    let out = run_git_str(
-        root,
-        &[
-            "log",
-            &max_arg,
-            "--format=%H%x1f%h%x1f%cr%x1f%an%x1f%D%x1f%s%x1e",
-        ],
-    )?;
+    let mut args = vec!["log"];
+    if all_branches {
+        args.push("--exclude=refs/stash");
+        args.push("--all");
+    }
+    args.push("--topo-order");
+    args.push(&max_arg);
+    args.push("--format=%H%x1f%h%x1f%P%x1f%at%x1f%an%x1f%D%x1f%s%x1e");
+    let out = run_git_str(root, &args)?;
     let mut commits = Vec::new();
     for rec in out.split('\x1e') {
         let rec = rec.trim_matches('\n');
@@ -383,19 +440,148 @@ pub fn list_commits(root: &Path, limit: usize) -> Result<Vec<CommitInfo>, String
             continue;
         }
         let parts: Vec<&str> = rec.split('\x1f').collect();
-        if parts.len() < 6 {
+        if parts.len() < 7 {
             continue;
         }
+        let parents: Vec<String> = parts[2]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let age = parts[3]
+            .trim()
+            .parse::<i64>()
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        let refs = parse_refs_list(parts[5]);
+        let is_head = refs
+            .iter()
+            .any(|r| r == "HEAD" || r.starts_with("HEAD -> "));
         commits.push(CommitInfo {
             hash: parts[0].to_string(),
             short_hash: parts[1].to_string(),
-            age: parts[2].to_string(),
-            author: parts[3].to_string(),
-            refs: parts[4].to_string(),
-            subject: parts[5].to_string(),
+            parents,
+            age,
+            author: parts[4].to_string(),
+            refs,
+            is_head,
+            subject: parts[6].to_string(),
         });
     }
     Ok(commits)
+}
+
+pub fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails, String> {
+    let meta = run_git_str(
+        root,
+        &[
+            "show",
+            "--no-patch",
+            "--format=%H%x1f%h%x1f%P%x1f%D%x1f%an%x1f%ae%x1f%ai%x1f%cn%x1f%ce%x1f%ci%x1f%B",
+            hash,
+        ],
+    )?;
+    let parts: Vec<&str> = meta.splitn(11, '\x1f').collect();
+    if parts.len() < 11 {
+        return Err(format!("unable to parse commit metadata for {hash}"));
+    }
+    let parents: Vec<String> = parts[2]
+        .split_whitespace()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let refs = parse_refs_list(parts[3]);
+    let message_lines: Vec<String> = parts[10]
+        .trim_end_matches('\n')
+        .lines()
+        .map(String::from)
+        .collect();
+
+    // Changed files + per-file added/removed line counts against first parent
+    // (or empty tree for root commits), matching diffbandit.nvim's details pane.
+    let (status_bytes, numstat_str) = if let Some(first_parent) = parents.first() {
+        let st = run_git(
+            root,
+            &["diff", "--name-status", "-z", "-M", first_parent, hash],
+        )
+        .unwrap_or_default();
+        let ns = run_git_str(root, &["diff", "--numstat", "-M", first_parent, hash])
+            .unwrap_or_default();
+        (st, ns)
+    } else {
+        let st = run_git(
+            root,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "-z",
+                "-M",
+                "--root",
+                hash,
+            ],
+        )
+        .unwrap_or_default();
+        let ns = run_git_str(
+            root,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--numstat",
+                "-r",
+                "-M",
+                "--root",
+                hash,
+            ],
+        )
+        .unwrap_or_default();
+        (st, ns)
+    };
+    let status_entries = parse_name_status_z(&status_bytes);
+    let mut num_by_path: std::collections::HashMap<String, (usize, usize, bool)> =
+        std::collections::HashMap::new();
+    for line in numstat_str.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3 {
+            let is_bin = cols[0] == "-" || cols[1] == "-";
+            let add = cols[0].parse::<usize>().unwrap_or(0);
+            let del = cols[1].parse::<usize>().unwrap_or(0);
+            let path = cols[2].to_string();
+            num_by_path.insert(path, (add, del, is_bin));
+        }
+    }
+
+    let files: Vec<CommitFileStat> = status_entries
+        .into_iter()
+        .map(|e| {
+            let (added, removed, is_binary) =
+                num_by_path.get(&e.path).copied().unwrap_or((0, 0, false));
+            CommitFileStat {
+                status: e.status.code(),
+                path: e.path,
+                old_path: e.old_path,
+                added,
+                removed,
+                is_binary,
+            }
+        })
+        .collect();
+
+    Ok(CommitDetails {
+        hash: parts[0].to_string(),
+        short_hash: parts[1].to_string(),
+        parents,
+        refs,
+        author: parts[4].to_string(),
+        author_email: parts[5].to_string(),
+        author_date: parts[6].to_string(),
+        committer: parts[7].to_string(),
+        committer_email: parts[8].to_string(),
+        committer_date: parts[9].to_string(),
+        message_lines,
+        files,
+    })
 }
 
 pub fn toggle_stage_file(root: &Path, entry: &FileEntry) -> Result<String, String> {

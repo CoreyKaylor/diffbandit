@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod log_view;
 mod merge_view;
 mod panel_tree;
 mod screen;

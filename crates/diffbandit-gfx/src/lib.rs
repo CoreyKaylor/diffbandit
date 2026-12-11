@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod curves;
+pub mod graph;
 pub mod kitty;
 pub mod minimap;
 pub mod raster;
@@ -17,6 +18,10 @@ pub use color::{
 pub use curves::{
     geometry_key, kitty_core_cols, kitty_divider_px, ribbons_from_hunks, CellSize, Ribbon,
     Viewport, CTRL_PROXIMITY_X, INTELLIJ_LINE_PX, KITTY_DIVIDER_LINES,
+};
+pub use graph::{
+    compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, GraphCommit,
+    GraphLayout, GraphPalette, GraphRenderSpec, GraphRow,
 };
 pub use minimap::{
     line_for_pixel_y, marks_from_hunks, render_minimap, MinimapMark, MinimapPalette, MinimapSide,

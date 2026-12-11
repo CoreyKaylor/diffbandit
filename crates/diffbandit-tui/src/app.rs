@@ -22,6 +22,7 @@ use diffbandit_vcs::{
 };
 
 use crate::cli::CliArgs;
+use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
@@ -206,6 +207,7 @@ pub struct App {
     pub prompt_modal: PromptModal,
     pending_confirm: Option<PendingConfirm>,
     pub merge_view: Option<MergeView>,
+    pub log_view: LogView,
     pub search: SearchState,
     pending_kitty_deletes: String,
 
@@ -303,6 +305,7 @@ impl App {
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            log_view: LogView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: !cli.force_cells,
@@ -357,9 +360,8 @@ impl App {
                 app.focus = Focus::Diff;
             }
         }
-        if cli.open_log && !app.commits.is_empty() {
-            app.focus = Focus::Sidebar;
-            app.select_commit(0);
+        if cli.open_log {
+            app.open_log_view();
         }
         Ok(app)
     }
@@ -371,6 +373,7 @@ impl App {
         if let Some(ref mut mv) = self.merge_view {
             mv.invalidate_gfx();
         }
+        self.log_view.invalidate_gfx();
     }
 
     /// Kitty escape sequences to delete all active virtual images cleanly.
@@ -395,6 +398,7 @@ impl App {
         if let Some(ref mut mv) = self.merge_view {
             out.push_str(&mv.kitty_cleanup_seq(self.in_tmux));
         }
+        out.push_str(&self.log_view.kitty_cleanup_seq(self.in_tmux));
         out
     }
 
@@ -458,6 +462,11 @@ impl App {
 
         self.rebuild_panel_rows(true);
         self.load_selected_file(false);
+        if self.sidebar_tab == SidebarTab::Log {
+            if let Some(ref repo) = self.repo {
+                self.log_view.reload(repo);
+            }
+        }
     }
 
     pub fn rebuild_panel_rows(&mut self, sync_to_selected_file: bool) {
@@ -552,6 +561,66 @@ impl App {
         if let Some(mut mv) = self.merge_view.take() {
             self.pending_kitty_deletes
                 .push_str(&mv.kitty_cleanup_seq(self.in_tmux));
+        }
+    }
+
+    fn open_log_view(&mut self) {
+        if self.repo.is_none() {
+            return;
+        }
+        self.clear_2way_kitty();
+        self.clear_merge_view();
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Log;
+        self.focus = Focus::Sidebar;
+        if let Some(ref repo) = self.repo {
+            self.log_view.reload(repo);
+        }
+        self.invalidate_gfx();
+    }
+
+    fn leave_log_view(&mut self) {
+        let seq = self.log_view.kitty_cleanup_seq(self.in_tmux);
+        if !seq.is_empty() {
+            self.pending_kitty_deletes.push_str(&seq);
+        }
+    }
+
+    fn open_selected_log_commit_in_diff(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        let preferred_path = (self.log_view.focus == LogFocus::Details)
+            .then(|| self.log_view.selected_file_path())
+            .flatten();
+        self.leave_log_view();
+        self.scope = DiffScope::Commit(commit.hash.clone());
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = Focus::Sidebar;
+        self.diff_cache.clear();
+        if let Some(ref repo) = self.repo {
+            match repo.list_entries(&self.scope) {
+                Ok(list) => {
+                    self.entries = list;
+                    self.selected_file = preferred_path
+                        .as_deref()
+                        .and_then(|p| self.entries.iter().position(|e| e.path == p))
+                        .unwrap_or(0);
+                    self.rebuild_panel_rows(true);
+                    self.load_selected_file(false);
+                    if preferred_path.is_some() {
+                        self.focus = Focus::Diff;
+                    }
+                    self.status_msg = format!(
+                        "Inspecting commit {} ({}) — press 2 or L to return to Commit Graph",
+                        commit.short_hash, commit.subject
+                    );
+                }
+                Err(e) => {
+                    self.status_msg = format!("commit load error: {e}");
+                }
+            }
         }
     }
 
@@ -1934,71 +2003,7 @@ impl App {
 
         // Incremental in-diff search bar captures input while open.
         if self.search.input_open {
-            // Tab-local actions for Branches & Stashes when Sidebar is focused
-        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
-        if self.focus == Focus::Sidebar {
-            match self.sidebar_tab {
-                SidebarTab::Branches => match key.code {
-                    KeyCode::Char('n') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewBranch),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    KeyCode::Char('m') => {
-                        self.merge_selected_branch();
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.delete_selected_branch(false);
-                        return;
-                    }
-                    KeyCode::Char('D') => {
-                        self.delete_selected_branch(true);
-                        return;
-                    }
-                    KeyCode::Char('c') => {
-                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
-                            self.select_branch(self.selected_branch);
-                            self.sidebar_tab = SidebarTab::Files;
-                            self.status_msg = format!("Comparing HEAD...{}", br.name);
-                        }
-                        return;
-                    }
-                    _ => {}
-                },
-                SidebarTab::Stashes => match key.code {
-                    KeyCode::Char('a') => {
-                        self.apply_or_pop_selected_stash(false);
-                        return;
-                    }
-                    KeyCode::Char('p') => {
-                        self.apply_or_pop_selected_stash(true);
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.drop_selected_stash();
-                        return;
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('Z') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewStash {
-                                include_untracked: false,
-                            }),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-
-        match key.code {
+            match key.code {
                 KeyCode::Esc => {
                     self.cancel_search();
                 }
@@ -2061,71 +2066,7 @@ impl App {
 
         // Commit modal captures all input while open.
         if self.commit_modal.open {
-            // Tab-local actions for Branches & Stashes when Sidebar is focused
-        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
-        if self.focus == Focus::Sidebar {
-            match self.sidebar_tab {
-                SidebarTab::Branches => match key.code {
-                    KeyCode::Char('n') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewBranch),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    KeyCode::Char('m') => {
-                        self.merge_selected_branch();
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.delete_selected_branch(false);
-                        return;
-                    }
-                    KeyCode::Char('D') => {
-                        self.delete_selected_branch(true);
-                        return;
-                    }
-                    KeyCode::Char('c') => {
-                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
-                            self.select_branch(self.selected_branch);
-                            self.sidebar_tab = SidebarTab::Files;
-                            self.status_msg = format!("Comparing HEAD...{}", br.name);
-                        }
-                        return;
-                    }
-                    _ => {}
-                },
-                SidebarTab::Stashes => match key.code {
-                    KeyCode::Char('a') => {
-                        self.apply_or_pop_selected_stash(false);
-                        return;
-                    }
-                    KeyCode::Char('p') => {
-                        self.apply_or_pop_selected_stash(true);
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.drop_selected_stash();
-                        return;
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('Z') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewStash {
-                                include_untracked: false,
-                            }),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-
-        match key.code {
+            match key.code {
                 KeyCode::Esc => {
                     self.commit_modal.open = false;
                     self.invalidate_gfx();
@@ -2163,71 +2104,7 @@ impl App {
 
         // File actions modal captures input while open.
         if self.file_actions_modal.open {
-            // Tab-local actions for Branches & Stashes when Sidebar is focused
-        // (handled before global prefixes like `c` / `n` so branch/stash keys feel crisp).
-        if self.focus == Focus::Sidebar {
-            match self.sidebar_tab {
-                SidebarTab::Branches => match key.code {
-                    KeyCode::Char('n') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewBranch),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    KeyCode::Char('m') => {
-                        self.merge_selected_branch();
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.delete_selected_branch(false);
-                        return;
-                    }
-                    KeyCode::Char('D') => {
-                        self.delete_selected_branch(true);
-                        return;
-                    }
-                    KeyCode::Char('c') => {
-                        if let Some(br) = self.branches.get(self.selected_branch).cloned() {
-                            self.select_branch(self.selected_branch);
-                            self.sidebar_tab = SidebarTab::Files;
-                            self.status_msg = format!("Comparing HEAD...{}", br.name);
-                        }
-                        return;
-                    }
-                    _ => {}
-                },
-                SidebarTab::Stashes => match key.code {
-                    KeyCode::Char('a') => {
-                        self.apply_or_pop_selected_stash(false);
-                        return;
-                    }
-                    KeyCode::Char('p') => {
-                        self.apply_or_pop_selected_stash(true);
-                        return;
-                    }
-                    KeyCode::Char('d') => {
-                        self.drop_selected_stash();
-                        return;
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('Z') => {
-                        self.prompt_modal = PromptModal {
-                            open: true,
-                            kind: Some(PromptKind::NewStash {
-                                include_untracked: false,
-                            }),
-                            input: String::new(),
-                        };
-                        return;
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        }
-
-        match key.code {
+            match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.file_actions_modal.open = false;
                     self.invalidate_gfx();
@@ -2262,6 +2139,12 @@ impl App {
                 self.show_help = false;
                 self.invalidate_gfx();
             }
+            return;
+        }
+
+        // Full-width Commit Graph & Commit Detail view handles its own keys.
+        if self.sidebar_tab == SidebarTab::Log {
+            self.handle_log_view_key(key);
             return;
         }
 
@@ -2633,32 +2516,14 @@ impl App {
                     self.invalidate_gfx();
                 }
             }
-            KeyCode::Char('L') => {
-                if self.repo.is_some() {
-                    self.sidebar_open = true;
-                    self.sidebar_tab = SidebarTab::Log;
-                    self.focus = Focus::Sidebar;
-                    if !self.commits.is_empty() {
-                        self.select_commit(self.selected_commit);
-                    }
-                    self.invalidate_gfx();
-                }
+            KeyCode::Char('L') | KeyCode::Char('2') => {
+                self.open_log_view();
             }
             KeyCode::Char('1') => {
                 self.sidebar_open = true;
                 self.sidebar_tab = SidebarTab::Files;
                 self.scope = self.base_scope.clone();
                 self.refresh_all();
-            }
-            KeyCode::Char('2') => {
-                if self.repo.is_some() {
-                    self.sidebar_open = true;
-                    self.sidebar_tab = SidebarTab::Log;
-                    self.focus = Focus::Sidebar;
-                    if !self.commits.is_empty() {
-                        self.select_commit(self.selected_commit);
-                    }
-                }
             }
             KeyCode::Char('3') | KeyCode::Char('B') => {
                 self.open_branches_tab();
@@ -2903,6 +2768,155 @@ impl App {
         }
     }
 
+    fn handle_log_view_key(&mut self, key: KeyEvent) {
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gg" => {
+                        self.log_view.jump_top(self.repo.as_ref());
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "gz" => {
+                        self.pending_keys = seq;
+                        return;
+                    }
+                    "gzk" => {
+                        self.use_kitty = !self.use_kitty;
+                        self.status_msg = if self.use_kitty {
+                            "Renderer: Kitty Graphics bezier commit graph".to_string()
+                        } else {
+                            "Renderer: Unicode cell commit graph".to_string()
+                        };
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    "\x17h" => {
+                        self.log_view.focus = LogFocus::Commits;
+                        return;
+                    }
+                    "\x17l" => {
+                        self.log_view.focus = LogFocus::Details;
+                        return;
+                    }
+                    "\x17w" => {
+                        self.log_view.focus = match self.log_view.focus {
+                            LogFocus::Commits => LogFocus::Details,
+                            LogFocus::Details => LogFocus::Commits,
+                        };
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        let vis_rows = (self.log_view.layout.table_rect.h as usize).max(12);
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.log_view.move_selection(1, self.repo.as_ref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.log_view.move_selection(-1, self.repo.as_ref());
+            }
+            KeyCode::Char('J') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.log_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('K') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.log_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.log_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.log_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::PageDown => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.log_view.move_selection(page, self.repo.as_ref());
+            }
+            KeyCode::PageUp => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.log_view.move_selection(-page, self.repo.as_ref());
+            }
+            KeyCode::Char('G') => {
+                self.log_view.jump_bottom(self.repo.as_ref());
+            }
+            KeyCode::Tab => {
+                self.log_view.focus = match self.log_view.focus {
+                    LogFocus::Commits => LogFocus::Details,
+                    LogFocus::Details => LogFocus::Commits,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.log_view.focus = LogFocus::Commits;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.log_view.focus = LogFocus::Details;
+            }
+            KeyCode::Char('a') => {
+                if let Some(ref repo) = self.repo {
+                    self.status_msg = self.log_view.toggle_all_branches(repo);
+                }
+            }
+            KeyCode::Enter => {
+                self.open_selected_log_commit_in_diff();
+            }
+            KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
+                self.leave_log_view();
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.focus = Focus::Sidebar;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('3') | KeyCode::Char('B') => {
+                self.leave_log_view();
+                self.open_branches_tab();
+            }
+            KeyCode::Char('4') | KeyCode::Char('S') => {
+                self.leave_log_view();
+                self.open_stashes_tab();
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed commit graph".to_string();
+            }
+            KeyCode::Char('f') if self.repo.is_some() => {
+                self.run_remote_sync("fetch");
+            }
+            KeyCode::Char('p') if self.repo.is_some() => {
+                self.run_remote_sync("pull");
+            }
+            KeyCode::Char('P') if self.repo.is_some() => {
+                self.run_remote_sync("push");
+            }
+            _ => {}
+        }
+    }
+
     fn select_panel_row(&mut self, row_idx: usize) {
         let Some(row) = self.panel_rows.get(row_idx) else {
             return;
@@ -2974,6 +2988,22 @@ impl App {
         }
         let col = ev.column;
         let row = ev.row;
+
+        if self.sidebar_tab == SidebarTab::Log {
+            match ev.kind {
+                MouseEventKind::ScrollDown => {
+                    self.log_view.move_selection(3, self.repo.as_ref());
+                }
+                MouseEventKind::ScrollUp => {
+                    self.log_view.move_selection(-3, self.repo.as_ref());
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.log_view.click_at(col, row, self.repo.as_ref());
+                }
+                _ => {}
+            }
+            return;
+        }
 
         match ev.kind {
             MouseEventKind::ScrollDown => {
@@ -3213,37 +3243,52 @@ impl App {
         }
 
         self.render_top_bar();
-        if self.layout.sidebar.w > 0 {
-            self.render_sidebar();
-        }
         let modal_open = self.show_help
             || self.commit_modal.open
             || self.file_actions_modal.open
             || self.prompt_modal.open;
-        if let Some(ref mut mv) = self.merge_view {
-            let merge_area = Rect::new(
-                self.layout.diff_header.x,
-                self.layout.diff_header.y,
-                self.layout.diff_header.w,
-                self.layout
-                    .bottom_bar
-                    .y
-                    .saturating_sub(self.layout.diff_header.y),
-            );
-            mv.render(
+        if self.sidebar_tab == SidebarTab::Log {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            self.log_view.render(
                 &mut self.screen,
                 &mut kitty_prefix,
-                merge_area,
+                full_body,
                 &self.theme,
                 self.cell,
                 self.colorspace,
                 self.use_kitty,
                 self.in_tmux,
                 modal_open,
-                &self.search,
             );
         } else {
-            self.render_diff_area(&mut kitty_prefix);
+            if self.layout.sidebar.w > 0 {
+                self.render_sidebar();
+            }
+            if let Some(ref mut mv) = self.merge_view {
+                let merge_area = Rect::new(
+                    self.layout.diff_header.x,
+                    self.layout.diff_header.y,
+                    self.layout.diff_header.w,
+                    self.layout
+                        .bottom_bar
+                        .y
+                        .saturating_sub(self.layout.diff_header.y),
+                );
+                mv.render(
+                    &mut self.screen,
+                    &mut kitty_prefix,
+                    merge_area,
+                    &self.theme,
+                    self.cell,
+                    self.colorspace,
+                    self.use_kitty,
+                    self.in_tmux,
+                    modal_open,
+                    &self.search,
+                );
+            } else {
+                self.render_diff_area(&mut kitty_prefix);
+            }
         }
         self.render_bottom_bar();
 
@@ -3282,17 +3327,39 @@ impl App {
             }
             None => " standalone ".to_string(),
         };
-        let scope_lbl = if self.merge_view.is_some() {
+        let scope_lbl = if self.sidebar_tab == SidebarTab::Log {
+            " COMMIT GRAPH ".to_string()
+        } else if self.merge_view.is_some() {
             " 3-WAY MERGE ".to_string()
         } else {
             format!(" {} ", self.scope.label())
         };
-        let file_stat = if self.entries.is_empty() {
+        let file_stat = if self.sidebar_tab == SidebarTab::Log {
+            if self.log_view.commits.is_empty() {
+                " 0 commits ".to_string()
+            } else {
+                format!(
+                    " commit {}/{} ",
+                    self.log_view.selected + 1,
+                    self.log_view.commits.len()
+                )
+            }
+        } else if self.entries.is_empty() {
             " 0 files ".to_string()
         } else {
             format!(" file {}/{} ", self.selected_file + 1, self.entries.len())
         };
-        let hunk_stat = if let Some(ref mv) = self.merge_view {
+        let hunk_stat = if self.sidebar_tab == SidebarTab::Log {
+            self.log_view
+                .selected_details()
+                .map(|d| {
+                    let add: usize = d.files.iter().map(|f| f.added).sum();
+                    let del: usize = d.files.iter().map(|f| f.removed).sum();
+                    let noun = if d.files.len() == 1 { "file" } else { "files" };
+                    format!(" {} {noun} +{add} -{del} ", d.files.len())
+                })
+                .unwrap_or_default()
+        } else if let Some(ref mv) = self.merge_view {
             format!(
                 " conflict {}/{} ({} unresolved) ",
                 if mv.doc.slots.is_empty() {
@@ -4411,6 +4478,8 @@ impl App {
                 ),
                 None => format!(" /{} [no matches] │ Esc clear ", self.search.query),
             }
+        } else if self.sidebar_tab == SidebarTab::Log {
+            " j/k nav │ Tab focus details │ Enter open diff │ a all/HEAD │ gzk kitty/cells │ f/p/P sync │ 1:Files 3:Br 4:St │ Esc back │ q quit ".to_string()
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if self.focus == Focus::Sidebar {
@@ -4611,7 +4680,8 @@ impl App {
             ("]s", "Snap opposite pane to cursor line"),
             ("Enter / Tab", "Focus diff from panel │ toggle sidebar/diff focus"),
             ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
-            ("C/L/B/S, 1-4", "Tabs: 1:Files │ 2:Log │ 3:Branches │ 4:Stashes"),
+            ("C/L/B/S, 1-4", "Tabs: 1:Files │ 2:Commit Graph │ 3:Branches │ 4:Stashes"),
+            ("Log Graph (2)", "j/k nav │ Tab details │ Enter open diff │ a all/HEAD"),
             ("Branches (3)", "Enter checkout │ c compare │ n new │ m merge │ d/D del"),
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
             ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
@@ -5054,6 +5124,7 @@ mod tests {
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            log_view: LogView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -5331,6 +5402,7 @@ mod tests {
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            log_view: LogView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
@@ -5768,6 +5840,7 @@ mod tests {
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            log_view: LogView::new(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
@@ -5855,5 +5928,204 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn full_width_log_graph_kitty_details_toggle_and_diff_roundtrip() {
+        use crate::log_view::ID_COMMIT_GRAPH;
+
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_log_graph_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "dev@example.com"]);
+        run_git(&["config", "user.name", "Dev Author"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        run_git(&["add", "lib.rs"]);
+        run_git(&["commit", "-q", "-m", "initial commit"]);
+        run_git(&["tag", "v0.1.0"]);
+
+        // Side branch 1 (merged into main)
+        run_git(&["checkout", "-q", "-b", "feat/bezier"]);
+        std::fs::write(dir.join("bezier.rs"), "pub fn curve() {}\n").unwrap();
+        run_git(&["add", "bezier.rs"]);
+        run_git(&["commit", "-q", "-m", "add bezier curve"]);
+
+        // Side branch 2 (unmerged, visible only when `--all` is ON)
+        run_git(&["checkout", "-q", "-b", "exp/unmerged", "main"]);
+        std::fs::write(dir.join("exp.rs"), "pub fn exp() {}\n").unwrap();
+        run_git(&["add", "exp.rs"]);
+        run_git(&["commit", "-q", "-m", "experimental branch work"]);
+
+        // Back to main: advance + no-ff merge feat/bezier
+        run_git(&["checkout", "-q", "main"]);
+        std::fs::write(dir.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        run_git(&["commit", "-q", "-am", "bump version on main"]);
+        run_git(&[
+            "merge",
+            "--no-ff",
+            "-q",
+            "-m",
+            "Merge branch 'feat/bezier'",
+            "feat/bezier",
+        ]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            log_view: LogView::new(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: true,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 32),
+        };
+        app.refresh_all();
+
+        // Press `2` to enter full-width Commit Graph & Details view.
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Log);
+        assert_eq!(app.log_view.commits.len(), 5);
+        assert!(app.log_view.graph.max_lanes >= 2);
+
+        let frame = app.render(140, 32);
+        assert!(frame.contains("COMMIT GRAPH"));
+        assert!(frame.contains(&format!("i={ID_COMMIT_GRAPH},")));
+        assert!(frame.contains(kitty::PLACEHOLDER));
+        assert!(frame.contains("HEAD → main"));
+        assert!(frame.contains("tag: v0.1.0"));
+        assert!(frame.contains("exp/unmerged"));
+
+        // Second identical frame hits Kitty cache (zero re-transmissions).
+        let frame2 = app.render(140, 32);
+        assert!(!frame2.contains("\x1b_Ga=T,"));
+
+        // Press `a` to toggle `--all` -> HEAD-only drops `exp/unmerged` (5 -> 4 commits).
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(!app.log_view.all_branches);
+        assert_eq!(app.log_view.commits.len(), 4);
+        assert!(!app
+            .log_view
+            .commits
+            .iter()
+            .any(|c| c.subject.contains("experimental")));
+        let det = app.log_view.selected_details().expect("merge details");
+        assert_eq!(det.parents.len(), 2);
+
+        // Toggle `gzk` -> Unicode cell graph fallback + Kitty delete of ID_COMMIT_GRAPH.
+        for ch in ['g', 'z', 'k'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let cell_frame = app.render(140, 32);
+        assert!(cell_frame.contains(&format!("i={ID_COMMIT_GRAPH}")));
+        assert!(cell_frame.contains("\x1b_Ga=d,d=I,"));
+        assert!(cell_frame.contains('◉'));
+        // Turn Kitty back on.
+        for ch in ['g', 'z', 'k'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let _ = app.render(140, 32);
+
+        // Move to `add bezier curve`, Tab into Details, press Enter -> opens 2-way diff for bezier.rs
+        // and emits Kitty delete for ID_COMMIT_GRAPH!
+        let bz_idx = app
+            .log_view
+            .commits
+            .iter()
+            .position(|c| c.subject.contains("add bezier curve"))
+            .unwrap();
+        app.log_view.selected = bz_idx;
+        if let Some(ref repo) = app.repo {
+            app.log_view.ensure_details(repo);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.log_view.focus, LogFocus::Details);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert_eq!(app.focus, Focus::Diff);
+        assert!(app.entries.iter().any(|e| e.path == "bezier.rs"));
+        let diff_frame = app.render(140, 32);
+        assert!(diff_frame.contains(&format!("\x1b_Ga=d,d=I,i={ID_COMMIT_GRAPH}")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

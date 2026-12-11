@@ -74,7 +74,14 @@ impl DiffScope {
                     format!("{left}..{right}")
                 }
             }
-            Self::Commit(rev) => format!("commit {rev}"),
+            Self::Commit(rev) => {
+                let short = if rev.len() >= 12 && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    &rev[..8]
+                } else {
+                    rev.as_str()
+                };
+                format!("commit {short}")
+            }
             Self::Files { .. } => "file diff".to_string(),
         }
     }
@@ -149,15 +156,45 @@ pub struct LoadedDiff {
     pub is_binary: bool,
 }
 
-/// One commit in the repository log.
+/// One commit in the repository DAG / log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitInfo {
     pub hash: String,
     pub short_hash: String,
+    pub parents: Vec<String>,
     pub age: String,
     pub author: String,
-    pub refs: String,
+    pub refs: Vec<String>,
+    pub is_head: bool,
     pub subject: String,
+}
+
+/// Per-file diffstat inside a [`CommitDetails`] view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitFileStat {
+    pub status: char,
+    pub path: String,
+    pub old_path: Option<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub is_binary: bool,
+}
+
+/// Full metadata and changed-files summary for one commit (matching `diffbandit.nvim`'s `log_view.lua`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitDetails {
+    pub hash: String,
+    pub short_hash: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
+    pub author: String,
+    pub author_email: String,
+    pub author_date: String,
+    pub committer: String,
+    pub committer_email: String,
+    pub committer_date: String,
+    pub message_lines: Vec<String>,
+    pub files: Vec<CommitFileStat>,
 }
 
 /// High-level repository status summary for headers and status bars.
@@ -329,10 +366,22 @@ impl Repo {
     }
 
     pub fn list_commits(&self, limit: usize) -> Result<Vec<CommitInfo>, String> {
+        self.list_commits_opts(limit, true)
+    }
+
+    pub fn list_commits_opts(&self, limit: usize, all_branches: bool) -> Result<Vec<CommitInfo>, String> {
         match self.kind {
-            VcsKind::Git => git::list_commits(&self.root, limit),
+            VcsKind::Git => git::list_commits(&self.root, limit, all_branches),
             VcsKind::Jj => jj::list_commits(&self.root, limit),
             VcsKind::Files => Ok(Vec::new()),
+        }
+    }
+
+    pub fn commit_details(&self, hash: &str) -> Result<CommitDetails, String> {
+        match self.kind {
+            VcsKind::Git => git::commit_details(&self.root, hash),
+            VcsKind::Jj => jj::commit_details(&self.root, hash),
+            VcsKind::Files => Err("commit details require a repository".to_string()),
         }
     }
 

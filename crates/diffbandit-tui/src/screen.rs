@@ -167,11 +167,24 @@ impl Screen {
 
     /// Paint a rectangular region of Kitty Graphics Unicode placeholder cells.
     pub fn put_kitty_placeholders(&mut self, rect: Rect, image_id: u32, bg: Rgb) {
+        self.put_kitty_placeholders_at_offset(rect, image_id, 0, bg);
+    }
+
+    /// Paint Kitty Graphics Unicode placeholder cells starting at `row_offset`
+    /// inside the transmitted virtual image (enables per-row background colors
+    /// such as selected-row highlights beneath a single transmitted image).
+    pub fn put_kitty_placeholders_at_offset(
+        &mut self,
+        rect: Rect,
+        image_id: u32,
+        row_offset: usize,
+        bg: Rgb,
+    ) {
         let fg = kitty::id_to_rgb(image_id);
         let style = Style::default().fg(fg).bg(bg);
         for r in 0..rect.h {
             for c in 0..rect.w {
-                if let Some(ph) = kitty::placeholder(r as usize, c as usize) {
+                if let Some(ph) = kitty::placeholder(row_offset + r as usize, c as usize) {
                     self.set_cell(rect.x + c, rect.y + r, ph, style);
                 }
             }
