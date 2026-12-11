@@ -2,11 +2,12 @@
 //! mouse/keyboard handling (aligned with `diffbandit.nvim`), commit modal, and
 //! `$EDITOR` / `diffbandit.nvim` handoff.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use diffbandit_diff::staging::HunkStageState;
 use diffbandit_diff::{compute_hunks, text, DiffOptions, Hunk, HunkKind};
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
@@ -15,7 +16,10 @@ use diffbandit_gfx::{
     ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb, Ribbon,
     TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
 };
-use diffbandit_vcs::{CommitInfo, DiffScope, FileEntry, LoadedDiff, Repo, RepoSummary, VcsKind};
+use diffbandit_vcs::{
+    CommitInfo, DiffScope, FileEntry, FileStatus, LoadedDiff, Repo, RepoSummary, StageState,
+    UndoStack, VcsKind,
+};
 
 use crate::cli::CliArgs;
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
@@ -89,7 +93,39 @@ struct GfxCache {
 pub struct CommitModal {
     pub open: bool,
     pub message: String,
+    pub draft_before_amend: Option<String>,
     pub amend: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum FileActionKind {
+    ToggleStage,
+    Discard,
+    DeleteUntracked,
+    Ignore(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct FileActionItem {
+    pub label: String,
+    pub kind: FileActionKind,
+}
+
+#[derive(Default)]
+pub struct FileActionsModal {
+    pub open: bool,
+    pub target: Option<FileEntry>,
+    pub items: Vec<FileActionItem>,
+    pub selected: usize,
+}
+
+#[derive(Clone)]
+struct CachedFileDiff {
+    loaded: LoadedDiff,
+    left_lines: Vec<String>,
+    right_lines: Vec<String>,
+    hunks: Vec<Hunk>,
+    staged_states: Vec<HunkStageState>,
 }
 
 pub struct App {
@@ -113,7 +149,10 @@ pub struct App {
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
     pub hunks: Vec<Hunk>,
+    pub hunk_stage_states: Vec<HunkStageState>,
     pub current_hunk: usize, // 1-based (0 = none)
+    diff_cache: HashMap<String, CachedFileDiff>,
+    pub undo_stack: UndoStack,
 
     pub left_topline: usize,  // 1-based
     pub right_topline: usize, // 1-based
@@ -128,6 +167,7 @@ pub struct App {
     pub sidebar_tab: SidebarTab,
     pub show_help: bool,
     pub commit_modal: CommitModal,
+    pub file_actions_modal: FileActionsModal,
 
     pub use_kitty: bool,
     pub in_tmux: bool,
@@ -191,7 +231,10 @@ impl App {
             left_lines: Vec::new(),
             right_lines: Vec::new(),
             hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
             current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
             left_topline: 1,
             right_topline: 1,
             left_cursor: 1,
@@ -208,6 +251,7 @@ impl App {
             },
             show_help: false,
             commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
             use_kitty: !cli.force_cells,
             in_tmux,
             colorspace,
@@ -259,6 +303,7 @@ impl App {
     }
 
     pub fn refresh_all(&mut self) {
+        self.diff_cache.clear();
         let prev_path = self.entries.get(self.selected_file).map(|e| e.path.clone());
         if let Some(ref mut repo) = self.repo {
             repo.refresh_branch();
@@ -375,26 +420,56 @@ impl App {
             self.left_lines.clear();
             self.right_lines.clear();
             self.hunks.clear();
+            self.hunk_stage_states.clear();
             self.current_hunk = 0;
             self.invalidate_gfx();
             return;
         };
 
-        let res = match (&self.repo, &self.scope) {
-            (Some(repo), _) => repo.load_diff(&self.scope, &entry),
-            (None, DiffScope::Files { left, right }) => diffbandit_vcs::load_file_pair(left, right),
-            _ => Err("no repository".to_string()),
-        };
-
-        match res {
-            Ok(loaded) => {
+        let cache_key = format!("{}::{}", self.scope.label(), entry.path);
+        let cached = if let Some(hit) = self.diff_cache.get(&cache_key).cloned() {
+            Ok(hit)
+        } else {
+            let res = match (&self.repo, &self.scope) {
+                (Some(repo), _) => repo.load_diff(&self.scope, &entry),
+                (None, DiffScope::Files { left, right }) => {
+                    diffbandit_vcs::load_file_pair(left, right)
+                }
+                _ => Err("no repository".to_string()),
+            };
+            res.map(|loaded| {
                 let (ll, _) = text::decode(&loaded.left_text);
                 let (rl, _) = text::decode(&loaded.right_text);
-                let hunks = compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
-                self.left_lines = ll;
-                self.right_lines = rl;
-                self.hunks = hunks;
-                self.loaded = Some(loaded);
+                let hunks =
+                    compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
+                let staged_states = match (&self.repo, &self.scope) {
+                    (Some(repo), DiffScope::WorkingTree) => {
+                        repo.staged_hunk_states(&entry, &hunks, DiffOptions::default())
+                    }
+                    (Some(_), DiffScope::Staged) => {
+                        vec![HunkStageState::Staged; hunks.len()]
+                    }
+                    _ => vec![HunkStageState::Unstaged; hunks.len()],
+                };
+                let item = CachedFileDiff {
+                    loaded,
+                    left_lines: ll,
+                    right_lines: rl,
+                    hunks,
+                    staged_states,
+                };
+                self.diff_cache.insert(cache_key, item.clone());
+                item
+            })
+        };
+
+        match cached {
+            Ok(item) => {
+                self.left_lines = item.left_lines;
+                self.right_lines = item.right_lines;
+                self.hunks = item.hunks;
+                self.hunk_stage_states = item.staged_states;
+                self.loaded = Some(item.loaded);
 
                 // Default to right pane unless right is empty (deleted file).
                 self.active_side = if self.right_lines.is_empty() && !self.left_lines.is_empty() {
@@ -447,6 +522,7 @@ impl App {
         self.selected_commit = index;
         let hash = self.commits[index].hash.clone();
         self.scope = DiffScope::Commit(hash);
+        self.diff_cache.clear();
         if let Some(ref repo) = self.repo {
             match repo.list_entries(&self.scope) {
                 Ok(list) => {
@@ -865,19 +941,35 @@ impl App {
         };
 
         if self.focus == Focus::Sidebar || self.hunks.is_empty() {
-            match repo.toggle_stage_file(&entry) {
-                Ok(msg) => {
-                    self.status_msg = msg;
-                    self.refresh_all();
+            if repo.kind == VcsKind::Git {
+                match repo.toggle_stage_file_undoable(&entry) {
+                    Ok((msg, undo)) => {
+                        self.undo_stack.push(undo);
+                        self.status_msg = msg;
+                        self.refresh_preserving_view();
+                    }
+                    Err(e) => self.status_msg = format!("stage error: {e}"),
                 }
-                Err(e) => self.status_msg = format!("stage error: {e}"),
+            } else {
+                match repo.toggle_stage_file(&entry) {
+                    Ok(msg) => {
+                        self.status_msg = msg;
+                        self.refresh_all();
+                    }
+                    Err(e) => self.status_msg = format!("stage error: {e}"),
+                }
             }
-        } else if let Some(hunk) = self.hunks.get(self.current_hunk.saturating_sub(1)).cloned() {
-            let unstage = matches!(self.scope, DiffScope::Staged);
-            match repo.stage_hunk(&entry, &hunk, &self.left_lines, &self.right_lines, unstage) {
-                Ok(msg) => {
+        } else if let Some(hunk_idx) = self.current_hunk.checked_sub(1) {
+            let Some(hunk) = self.hunks.get(hunk_idx).cloned() else {
+                return;
+            };
+            let is_hunk_staged = matches!(self.scope, DiffScope::Staged)
+                || self.hunk_stage_states.get(hunk_idx).copied() == Some(HunkStageState::Staged);
+            match repo.stage_hunk_undoable(&entry, &hunk, is_hunk_staged, DiffOptions::default()) {
+                Ok((msg, undo)) => {
+                    self.undo_stack.push(undo);
                     self.status_msg = msg;
-                    self.refresh_all();
+                    self.refresh_preserving_view();
                 }
                 Err(e) => self.status_msg = format!("hunk stage error: {e}"),
             }
@@ -898,12 +990,180 @@ impl App {
         let Some(hunk) = self.hunks.get(self.current_hunk.saturating_sub(1)).cloned() else {
             return;
         };
-        match repo.apply_left_hunk_to_file(path, &hunk, &self.left_lines, &loaded.right_text) {
-            Ok(msg) => {
+        match repo.apply_left_hunk_undoable(path, &hunk, &self.left_lines, &loaded.right_text) {
+            Ok((msg, undo)) => {
+                self.undo_stack.push(undo);
                 self.status_msg = msg;
-                self.refresh_all();
+                self.refresh_preserving_view();
             }
             Err(e) => self.status_msg = format!("apply error: {e}"),
+        }
+    }
+
+    fn refresh_preserving_view(&mut self) {
+        self.diff_cache.clear();
+        let prev_path = self.entries.get(self.selected_file).map(|e| e.path.clone());
+        if let Some(ref mut repo) = self.repo {
+            repo.refresh_branch();
+            self.repo_summary = repo.summary();
+            if let Ok(list) = repo.list_entries(&self.scope) {
+                self.entries = list;
+            }
+        }
+        let same_file = if let Some(prev) = prev_path {
+            if let Some(idx) = self.entries.iter().position(|e| e.path == prev) {
+                self.selected_file = idx;
+                true
+            } else {
+                self.selected_file = self.selected_file.min(self.entries.len().saturating_sub(1));
+                false
+            }
+        } else {
+            false
+        };
+        self.rebuild_panel_rows(true);
+        self.load_selected_file(same_file);
+    }
+
+    fn perform_undo(&mut self) {
+        let Some(ref repo) = self.repo else {
+            self.status_msg = "Not in a repository".to_string();
+            return;
+        };
+        let Some(entry) = self.undo_stack.pop() else {
+            self.status_msg = "Nothing to undo".to_string();
+            return;
+        };
+        match repo.apply_undo(&entry) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_preserving_view();
+            }
+            Err(e) => {
+                self.status_msg = format!("undo error: {e}");
+            }
+        }
+    }
+
+    fn open_file_actions(&mut self) {
+        if self.repo.is_none() || self.scope.is_read_only() {
+            self.status_msg = "File actions are only available in a working-tree review".to_string();
+            return;
+        }
+        let Some(entry) = self.entries.get(self.selected_file).cloned() else {
+            self.status_msg = "No file selected".to_string();
+            return;
+        };
+
+        let mut items = Vec::new();
+        match entry.stage {
+            StageState::Staged => items.push(FileActionItem {
+                label: format!("Unstage {}", entry.path),
+                kind: FileActionKind::ToggleStage,
+            }),
+            StageState::Unstaged | StageState::Partial | StageState::Untracked => {
+                items.push(FileActionItem {
+                    label: format!("Stage {}", entry.path),
+                    kind: FileActionKind::ToggleStage,
+                });
+            }
+            StageState::ReadOnly => {}
+        }
+
+        if entry.status == FileStatus::Untracked {
+            items.push(FileActionItem {
+                label: format!("Delete untracked file {}", entry.path),
+                kind: FileActionKind::DeleteUntracked,
+            });
+            for pat in Repo::ignore_patterns_for(&entry.path) {
+                items.push(FileActionItem {
+                    label: format!("{} ({})", pat.label, pat.pattern),
+                    kind: FileActionKind::Ignore(pat.pattern),
+                });
+            }
+        } else if entry.stage != StageState::ReadOnly {
+            items.push(FileActionItem {
+                label: format!("Discard changes in {}", entry.path),
+                kind: FileActionKind::Discard,
+            });
+        }
+
+        if items.is_empty() {
+            self.status_msg = format!("No file actions available for {}", entry.path);
+            return;
+        }
+        self.file_actions_modal = FileActionsModal {
+            open: true,
+            target: Some(entry),
+            items,
+            selected: 0,
+        };
+    }
+
+    fn execute_selected_file_action(&mut self) {
+        let Some(entry) = self.file_actions_modal.target.clone() else {
+            self.file_actions_modal.open = false;
+            return;
+        };
+        let Some(item) = self
+            .file_actions_modal
+            .items
+            .get(self.file_actions_modal.selected)
+            .cloned()
+        else {
+            self.file_actions_modal.open = false;
+            return;
+        };
+        self.file_actions_modal.open = false;
+        self.invalidate_gfx();
+
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        let result = match item.kind {
+            FileActionKind::ToggleStage => {
+                if repo.kind == VcsKind::Git {
+                    repo.toggle_stage_file_undoable(&entry).map(|(m, u)| (m, Some(u)))
+                } else {
+                    repo.toggle_stage_file(&entry).map(|m| (m, None))
+                }
+            }
+            FileActionKind::Discard => repo.discard_file(&entry).map(|(m, u)| (m, Some(u))),
+            FileActionKind::DeleteUntracked => {
+                repo.delete_untracked(&entry).map(|(m, u)| (m, Some(u)))
+            }
+            FileActionKind::Ignore(pattern) => {
+                repo.ignore_pattern(&pattern).map(|(m, u)| (m, Some(u)))
+            }
+        };
+        match result {
+            Ok((msg, undo)) => {
+                if let Some(u) = undo {
+                    self.undo_stack.push(u);
+                }
+                self.status_msg = msg;
+                self.refresh_preserving_view();
+            }
+            Err(e) => {
+                self.status_msg = format!("action error: {e}");
+            }
+        }
+    }
+
+    fn toggle_commit_amend(&mut self) {
+        self.commit_modal.amend = !self.commit_modal.amend;
+        if self.commit_modal.amend {
+            if self.commit_modal.message.trim().is_empty() {
+                self.commit_modal.draft_before_amend = Some(self.commit_modal.message.clone());
+                if let Some(ref repo) = self.repo {
+                    if let Ok(head_msg) = repo.head_commit_message() {
+                        self.commit_modal.message =
+                            head_msg.lines().next().unwrap_or("").to_string();
+                    }
+                }
+            }
+        } else if let Some(draft) = self.commit_modal.draft_before_amend.take() {
+            self.commit_modal.message = draft;
         }
     }
 
@@ -950,9 +1210,10 @@ impl App {
             match key.code {
                 KeyCode::Esc => {
                     self.commit_modal.open = false;
+                    self.invalidate_gfx();
                 }
                 KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.commit_modal.amend = !self.commit_modal.amend;
+                    self.toggle_commit_amend();
                 }
                 KeyCode::Enter => {
                     let msg = self.commit_modal.message.clone();
@@ -962,6 +1223,7 @@ impl App {
                             Ok(summary) => {
                                 self.commit_modal.open = false;
                                 self.commit_modal.message.clear();
+                                self.commit_modal.draft_before_amend = None;
                                 self.commit_modal.amend = false;
                                 self.status_msg = summary;
                                 self.refresh_all();
@@ -975,6 +1237,38 @@ impl App {
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.commit_modal.message.push(ch);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // File actions modal captures input while open.
+        if self.file_actions_modal.open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.file_actions_modal.open = false;
+                    self.invalidate_gfx();
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !self.file_actions_modal.items.is_empty() {
+                        self.file_actions_modal.selected = (self.file_actions_modal.selected + 1)
+                            .min(self.file_actions_modal.items.len() - 1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.file_actions_modal.selected =
+                        self.file_actions_modal.selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    self.execute_selected_file_action();
+                }
+                KeyCode::Char(d @ '1'..='9') => {
+                    let idx = (d as usize) - ('1' as usize);
+                    if idx < self.file_actions_modal.items.len() {
+                        self.file_actions_modal.selected = idx;
+                        self.execute_selected_file_action();
+                    }
                 }
                 _ => {}
             }
@@ -1207,6 +1501,12 @@ impl App {
                 self.status_msg = "Refreshed repository".to_string();
             }
             KeyCode::Char(' ') => self.toggle_stage(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.perform_undo();
+            }
+            KeyCode::Char('a') if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files => {
+                self.open_file_actions();
+            }
             KeyCode::Char('E') => self.trigger_editor(true),
             // Navigation: matches diffbandit.nvim!
             // - In panel: j/k move file/commit selection; J/K scroll previewed diff half a page!
@@ -1361,7 +1661,7 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
-        if self.commit_modal.open || self.show_help {
+        if self.commit_modal.open || self.file_actions_modal.open || self.show_help {
             return;
         }
         let col = ev.column;
@@ -1570,6 +1870,8 @@ impl App {
 
         if self.commit_modal.open {
             self.render_commit_modal();
+        } else if self.file_actions_modal.open {
+            self.render_file_actions_modal();
         } else if self.show_help {
             self.render_help_modal();
         }
@@ -2043,7 +2345,11 @@ impl App {
         self.render_code_pane(false, lang);
 
         // Render center bezier ribbon gutter + pixel minimaps (Kitty or cell fallback).
-        if self.use_kitty && !self.show_help && !self.commit_modal.open {
+        if self.use_kitty
+            && !self.show_help
+            && !self.commit_modal.open
+            && !self.file_actions_modal.open
+        {
             self.render_kitty_gfx(kitty_prefix, rows, active_chunk);
         } else {
             self.render_cell_gutter(rows);
@@ -2138,7 +2444,13 @@ impl App {
                 HunkKind::Change => self.theme.ribbons.change.fill,
             });
 
-            // Line number cell (highlighted on cursor row)
+            // Line number cell (highlighted on cursor row; right gutter carries
+            // per-hunk staged indicator `▎` matching diffbandit.nvim)
+            let hunk_stage = inside_hunk.and_then(|h| {
+                self.hunk_stage_states
+                    .get(h.index.saturating_sub(1))
+                    .copied()
+            });
             let num_str = if is_left {
                 format!("{line_num:>4} ")
             } else {
@@ -2161,6 +2473,20 @@ impl App {
             }
             self.screen
                 .put_str(num_rect.x, y, num_rect.w, &num_str, num_style);
+            if !is_left {
+                if let Some(st @ (HunkStageState::Staged | HunkStageState::Partial)) = hunk_stage {
+                    let marker_fg = if st == HunkStageState::Staged {
+                        self.theme.ok
+                    } else {
+                        self.theme.warn
+                    };
+                    let mut m_style = Style::default().fg(marker_fg).bg(band_bg);
+                    if let Some(uc) = ul_color {
+                        m_style = m_style.ul(uc);
+                    }
+                    self.screen.put_str(num_rect.x, y, 1, "▎", m_style);
+                }
+            }
 
             // Intra-line emphasis spans
             let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
@@ -2465,9 +2791,9 @@ impl App {
         let left_text = if !self.status_msg.is_empty() {
             format!(" {} ", self.status_msg)
         } else if self.focus == Focus::Sidebar {
-            " j/k nav │ h/l/za fold │ t tree/list │ J/K scroll diff │ Enter diff │ ]c/[c hunk │ Space stage │ cc commit │ E nvim │ g? help │ q quit ".to_string()
+            " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ u undo │ cc commit │ J/K scroll │ E nvim │ g? help │ q quit ".to_string()
         } else {
-            " j/k cursor │ Ctrl-d/u scroll │ ]c/[c hunk │ ]f/[f file │ [d/]d top/bot │ >> apply │ Space stage │ C panel │ s lock │ gf edit │ E nvim │ g? help │ q quit ".to_string()
+            " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ u undo │ C panel │ s lock │ gf edit │ E nvim │ g? help │ q quit ".to_string()
         };
         let fg = if self.status_msg.starts_with("error") || self.status_msg.contains("failed") {
             self.theme.error
@@ -2529,6 +2855,69 @@ impl App {
         );
     }
 
+    fn render_file_actions_modal(&mut self) {
+        let count = self.file_actions_modal.items.len();
+        let w = (self.screen.width * 3 / 5).clamp(44, 72).min(self.screen.width.saturating_sub(2));
+        let h = ((count as u16) + 4).clamp(6, self.screen.height.saturating_sub(2));
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        self.screen
+            .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
+
+        let path_lbl = self
+            .file_actions_modal
+            .target
+            .as_ref()
+            .map(|e| e.path.as_str())
+            .unwrap_or("file");
+        let title = format!("File Actions: {path_lbl} (Enter / 1-9 / Esc)");
+        self.screen.draw_box(
+            rect,
+            &title,
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(self.theme.warn)
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+
+        for (i, item) in self.file_actions_modal.items.iter().enumerate() {
+            let ry = rect.y + 2 + i as u16;
+            if ry >= rect.y + rect.h - 1 {
+                break;
+            }
+            let selected = i == self.file_actions_modal.selected;
+            let bg = if selected {
+                self.theme.bg_selected
+            } else {
+                self.theme.bg_alt
+            };
+            self.screen
+                .fill_rect(Rect::new(rect.x + 1, ry, rect.w.saturating_sub(2), 1), Style::default().bg(bg));
+            let prefix = format!(" {}. ", i + 1);
+            let pw = self.screen.put_str(
+                rect.x + 2,
+                ry,
+                6,
+                &prefix,
+                Style::default().fg(self.theme.accent).bg(bg).bold(),
+            );
+            let fg = match item.kind {
+                FileActionKind::Discard | FileActionKind::DeleteUntracked => self.theme.error,
+                FileActionKind::ToggleStage => self.theme.ok,
+                FileActionKind::Ignore(_) => self.theme.fg,
+            };
+            self.screen.put_str(
+                rect.x + 2 + pw,
+                ry,
+                rect.w.saturating_sub(4 + pw),
+                &item.label,
+                Style::default().fg(fg).bg(bg),
+            );
+        }
+    }
+
     fn render_help_modal(&mut self) {
         let w = 72u16.min(self.screen.width.saturating_sub(2));
         let h = 24u16.min(self.screen.height.saturating_sub(2));
@@ -2559,8 +2948,9 @@ impl App {
             ("C / L, 1 / 2", "Focus Files panel / Focus Commit Log"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
             ("gzp / gzk", "Toggle panel visibility │ toggle Kitty vs cells"),
-            ("Space / >>", "Stage/unstage file or hunk │ apply left hunk"),
-            ("cc", "Commit staged changes (Ctrl-A toggles amend)"),
+            ("Space / >> / u", "Stage/unstage file or hunk │ apply left hunk │ undo"),
+            ("a", "Panel: file actions (discard, delete untracked, ignore)"),
+            ("cc", "Commit staged changes (Ctrl-A toggles amend + prefill)"),
             ("s", "Toggle scroll-lock ON/OFF"),
             ("gf / E", "Open in $EDITOR at line │ hand off to diffbandit.nvim"),
             ("Mouse", "Scroll panes, drag pixel minimaps, click ribbons/files"),
@@ -2901,6 +3291,166 @@ mod tests {
         assert_eq!(app.panel_rows.len(), 5);
 
         let _ = app.render(120, 28);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tui_hunk_staging_markers_undo_file_actions_and_amend_prefill() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_stage_actions_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("main.rs"), "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n")
+            .unwrap();
+        run_git(&["add", "main.rs"]);
+        run_git(&["commit", "-q", "-m", "initial baseline subject"]);
+
+        // Two distinct hunks in main.rs + one untracked file.
+        std::fs::write(
+            dir.join("main.rs"),
+            "fn a_new() {}\nfn b() {}\nfn c() {}\nfn d_new() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("scratch.log"), "temp\n").unwrap();
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            hunks: Vec::new(),
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Diff,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            use_kitty: false,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(120, 30),
+        };
+        app.refresh_all();
+        // Ensure main.rs is selected.
+        let main_idx = app.entries.iter().position(|e| e.path == "main.rs").unwrap();
+        app.selected_file = main_idx;
+        app.rebuild_panel_rows(true);
+        app.load_selected_file(false);
+        assert_eq!(app.hunks.len(), 2);
+        assert_eq!(
+            app.hunk_stage_states,
+            vec![HunkStageState::Unstaged, HunkStageState::Unstaged]
+        );
+
+        // Stage hunk #1 via Space in Diff focus -> staged marker updates!
+        app.focus = Focus::Diff;
+        app.current_hunk = 1;
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            app.hunk_stage_states,
+            vec![HunkStageState::Staged, HunkStageState::Unstaged]
+        );
+        let frame = app.render(120, 30);
+        assert!(frame.contains("▎"));
+
+        // Press `u` to undo staging hunk #1.
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert_eq!(
+            app.hunk_stage_states,
+            vec![HunkStageState::Unstaged, HunkStageState::Unstaged]
+        );
+
+        // Open `a` file actions modal on scratch.log and ignore `*.log`, then undo with `u`.
+        let log_idx = app
+            .entries
+            .iter()
+            .position(|e| e.path == "scratch.log")
+            .unwrap();
+        app.focus = Focus::Sidebar;
+        app.selected_file = log_idx;
+        app.rebuild_panel_rows(true);
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(app.file_actions_modal.open);
+        assert!(app.file_actions_modal.items.len() >= 3);
+        let _ = app.render(120, 30);
+        // Select "Delete untracked file" (item index 1 -> key '2') and undo it with 'u'.
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        assert!(!app.file_actions_modal.open);
+        assert!(!dir.join("scratch.log").exists());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        assert!(dir.join("scratch.log").exists());
+
+        // Open commit modal (`cc`) and toggle amend (`Ctrl-A`) -> prefills HEAD message!
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.commit_modal.open);
+        assert!(app.commit_modal.message.is_empty());
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.commit_modal.amend);
+        assert_eq!(app.commit_modal.message, "initial baseline subject");
+        // Toggling amend off restores empty draft.
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(!app.commit_modal.amend);
+        assert!(app.commit_modal.message.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
