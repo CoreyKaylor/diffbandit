@@ -5,10 +5,14 @@
 
 pub mod git;
 pub mod jj;
+pub mod undo;
 
 use std::path::{Path, PathBuf};
 
-use diffbandit_diff::{text, Hunk};
+use diffbandit_diff::staging::{self, HunkStageState};
+use diffbandit_diff::{text, DiffOptions, Hunk};
+
+pub use undo::{UndoEntry, UndoStack, UndoTarget};
 
 /// Active version-control system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +160,49 @@ pub struct CommitInfo {
     pub subject: String,
 }
 
+/// High-level repository status summary for headers and status bars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoSummary {
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub staged_count: usize,
+    pub unstaged_count: usize,
+    pub untracked_count: usize,
+    pub conflicted_count: usize,
+    pub head_subject: Option<String>,
+}
+
+/// HEAD, index, and working-tree text snapshots for a single file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileBlobs {
+    pub head: Option<String>,
+    pub index: Option<String>,
+    pub worktree: Option<String>,
+    pub is_binary: bool,
+}
+
+/// Three-way conflict blobs for an unmerged/conflicted entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictBlobs {
+    pub path: String,
+    pub base: String,
+    pub local: String,
+    pub remote: String,
+    pub worktree: String,
+    pub local_label: String,
+    pub remote_label: String,
+    pub is_binary: bool,
+}
+
+/// Candidate `.gitignore` rule for a file path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnorePattern {
+    pub label: String,
+    pub pattern: String,
+}
+
 /// Repository handle encapsulating detected VCS kind and root directory.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -279,20 +326,37 @@ impl Repo {
         &self,
         entry: &FileEntry,
         hunk: &Hunk,
-        left_lines: &[String],
-        right_lines: &[String],
+        _left_lines: &[String],
+        _right_lines: &[String],
         unstage: bool,
     ) -> Result<String, String> {
+        let (msg, _undo) = self.stage_hunk_undoable(entry, hunk, unstage, DiffOptions::default())?;
+        Ok(msg)
+    }
+
+    pub fn stage_hunk_undoable(
+        &self,
+        entry: &FileEntry,
+        hunk: &Hunk,
+        unstage: bool,
+        opts: DiffOptions,
+    ) -> Result<(String, UndoEntry), String> {
         match self.kind {
-            VcsKind::Git => git::apply_hunk_index(
-                &self.root,
-                entry,
-                hunk,
-                left_lines,
-                right_lines,
-                unstage,
+            VcsKind::Git => git::stage_hunk_undoable(&self.root, entry, hunk, unstage, opts),
+            VcsKind::Jj => Err(
+                "hunk-level jj squash coming soon (use Space in panel to squash file)".to_string(),
             ),
-            VcsKind::Jj => Err("hunk-level jj squash coming soon (use Space in panel to squash file)".to_string()),
+            VcsKind::Files => Err("staging is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn toggle_stage_file_undoable(
+        &self,
+        entry: &FileEntry,
+    ) -> Result<(String, UndoEntry), String> {
+        match self.kind {
+            VcsKind::Git => git::toggle_stage_file_undoable(&self.root, entry),
+            VcsKind::Jj => Err("undoable jj squash coming in Phase 2 (use jj undo)".to_string()),
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -305,13 +369,332 @@ impl Repo {
         left_lines: &[String],
         right_text: &str,
     ) -> Result<String, String> {
+        let (msg, _undo) =
+            self.apply_left_hunk_undoable(editable_path, hunk, left_lines, right_text)?;
+        Ok(msg)
+    }
+
+    /// Apply left side of `hunk` into `editable_path` and return a snapshot undo entry.
+    pub fn apply_left_hunk_undoable(
+        &self,
+        editable_path: &Path,
+        hunk: &Hunk,
+        left_lines: &[String],
+        right_text: &str,
+    ) -> Result<(String, UndoEntry), String> {
+        let before = std::fs::read(editable_path).ok();
         let (right_lines, fmt) = text::decode(right_text);
         let replacement = text::copy_range(left_lines, hunk.left.start, hunk.left.count);
-        let updated = text::replace_range(&right_lines, hunk.right.start, hunk.right.count, &replacement);
+        let updated =
+            text::replace_range(&right_lines, hunk.right.start, hunk.right.count, &replacement);
         let encoded = text::encode(&updated, fmt);
-        std::fs::write(editable_path, encoded)
+        let after_bytes = encoded.into_bytes();
+        std::fs::write(editable_path, &after_bytes)
             .map_err(|e| format!("failed to write {}: {e}", editable_path.display()))?;
-        Ok(format!("Applied left hunk #{} to {}", hunk.index, editable_path.display()))
+
+        let rel = editable_path
+            .strip_prefix(&self.root)
+            .unwrap_or(editable_path)
+            .to_string_lossy()
+            .into_owned();
+        let msg = format!("Applied left hunk #{} to {rel}", hunk.index);
+        Ok((
+            msg.clone(),
+            UndoEntry {
+                description: msg,
+                target: UndoTarget::WorktreeFile {
+                    path: rel,
+                    before,
+                    after: Some(after_bytes),
+                },
+            },
+        ))
+    }
+
+    pub fn summary(&self) -> RepoSummary {
+        match self.kind {
+            VcsKind::Git => git::summary(&self.root),
+            VcsKind::Jj => jj::summary(&self.root),
+            VcsKind::Files => RepoSummary {
+                branch: "files".to_string(),
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn head_commit_message(&self) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::head_commit_message(&self.root),
+            VcsKind::Jj => jj::head_commit_message(&self.root),
+            VcsKind::Files => Err("no commit history outside a repository".to_string()),
+        }
+    }
+
+    pub fn read_file_blobs(&self, entry: &FileEntry) -> FileBlobs {
+        match self.kind {
+            VcsKind::Git => git::read_file_blobs(&self.root, entry),
+            VcsKind::Jj => jj::read_file_blobs(&self.root, entry),
+            VcsKind::Files => FileBlobs::default(),
+        }
+    }
+
+    /// Compute per-hunk staging state for `hunks` (from a `WorkingTree` diff).
+    pub fn staged_hunk_states(
+        &self,
+        entry: &FileEntry,
+        hunks: &[Hunk],
+        opts: DiffOptions,
+    ) -> Vec<HunkStageState> {
+        if self.kind != VcsKind::Git || hunks.is_empty() {
+            return vec![HunkStageState::Unstaged; hunks.len()];
+        }
+        if entry.stage == StageState::Staged {
+            return vec![HunkStageState::Staged; hunks.len()];
+        }
+        if matches!(
+            entry.stage,
+            StageState::Unstaged | StageState::Untracked | StageState::ReadOnly
+        ) {
+            return vec![HunkStageState::Unstaged; hunks.len()];
+        }
+        let blobs = self.read_file_blobs(entry);
+        if blobs.is_binary {
+            return vec![HunkStageState::Unstaged; hunks.len()];
+        }
+        staging::staged_hunk_states(
+            blobs.head.as_deref().unwrap_or(""),
+            blobs.index.as_deref().unwrap_or(""),
+            blobs.worktree.as_deref().unwrap_or(""),
+            hunks,
+            opts,
+        )
+    }
+
+    pub fn discard_file(&self, entry: &FileEntry) -> Result<(String, UndoEntry), String> {
+        match self.kind {
+            VcsKind::Git => git::discard_file(&self.root, entry),
+            VcsKind::Jj => jj::discard_file(&self.root, entry),
+            VcsKind::Files => Err("discard is only available in a repository".to_string()),
+        }
+    }
+
+    pub fn delete_untracked(&self, entry: &FileEntry) -> Result<(String, UndoEntry), String> {
+        if entry.status != FileStatus::Untracked {
+            return Err(format!("{} is not an untracked file", entry.path));
+        }
+        let full = self.root.join(&entry.path);
+        let before = std::fs::read(&full)
+            .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
+        std::fs::remove_file(&full)
+            .map_err(|e| format!("failed to delete {}: {e}", full.display()))?;
+        let msg = format!("Deleted untracked file {}", entry.path);
+        Ok((
+            msg.clone(),
+            UndoEntry {
+                description: msg,
+                target: UndoTarget::WorktreeFile {
+                    path: entry.path.clone(),
+                    before: Some(before),
+                    after: None,
+                },
+            },
+        ))
+    }
+
+    /// Suggest `.gitignore` rules for `path` (exact path, extension, parent dir).
+    pub fn ignore_patterns_for(path: &str) -> Vec<IgnorePattern> {
+        let normalized = path.replace('\\', "/");
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        let escape = |s: &str| -> String {
+            let mut out = String::with_capacity(s.len());
+            for (i, ch) in s.chars().enumerate() {
+                if (i == 0 && (ch == '#' || ch == '!')) || matches!(ch, '*' | '?' | '[' | ']') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        };
+
+        let mut patterns = vec![IgnorePattern {
+            label: "Ignore exact path".to_string(),
+            pattern: format!("/{}", escape(&normalized)),
+        }];
+        let filename = normalized.rsplit('/').next().unwrap_or(&normalized);
+        if let Some((_, ext)) = filename.rsplit_once('.') {
+            if !ext.is_empty() && filename.len() > ext.len() + 1 {
+                patterns.push(IgnorePattern {
+                    label: format!("Ignore *.{ext}"),
+                    pattern: format!("*.{}", escape(ext)),
+                });
+            }
+        }
+        if let Some((dir, _)) = normalized.rsplit_once('/') {
+            if !dir.is_empty() {
+                patterns.push(IgnorePattern {
+                    label: format!("Ignore {dir}/"),
+                    pattern: format!("/{}/", escape(dir)),
+                });
+            }
+        }
+        patterns
+    }
+
+    /// Append `pattern` to `.gitignore` at repo root and return a snapshot undo entry.
+    pub fn ignore_pattern(&self, pattern: &str) -> Result<(String, UndoEntry), String> {
+        let trimmed = pattern.trim();
+        if trimmed.is_empty() {
+            return Err("ignore pattern cannot be empty".to_string());
+        }
+        let gitignore = self.root.join(".gitignore");
+        let before = std::fs::read(&gitignore).ok();
+        let mut content = before
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        if content.lines().any(|l| l.trim() == trimmed) {
+            return Err(format!("{trimmed} is already in .gitignore"));
+        }
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push_str(trimmed);
+        content.push('\n');
+        let after = content.into_bytes();
+        std::fs::write(&gitignore, &after)
+            .map_err(|e| format!("failed to write .gitignore: {e}"))?;
+        let msg = format!("Added {trimmed} to .gitignore");
+        Ok((
+            msg.clone(),
+            UndoEntry {
+                description: msg,
+                target: UndoTarget::WorktreeFile {
+                    path: ".gitignore".to_string(),
+                    before,
+                    after: Some(after),
+                },
+            },
+        ))
+    }
+
+    /// Safely restore a recorded [`UndoEntry`] if the target still matches its
+    /// post-action snapshot.
+    pub fn apply_undo(&self, entry: &UndoEntry) -> Result<String, String> {
+        let restore_file = |rel: &str,
+                            before: &Option<Vec<u8>>,
+                            after: &Option<Vec<u8>>|
+         -> Result<(), String> {
+            let full = if Path::new(rel).is_absolute() {
+                PathBuf::from(rel)
+            } else {
+                self.root.join(rel)
+            };
+            let current = std::fs::read(&full).ok();
+            if &current != after {
+                return Err(format!(
+                    "cannot undo: {rel} changed on disk after the DiffBandit action"
+                ));
+            }
+            match before {
+                Some(bytes) => {
+                    if let Some(parent) = full.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to recreate dir: {e}"))?;
+                    }
+                    std::fs::write(&full, bytes)
+                        .map_err(|e| format!("failed to restore {rel}: {e}"))
+                }
+                None => {
+                    if full.exists() {
+                        std::fs::remove_file(&full)
+                            .map_err(|e| format!("failed to remove {rel}: {e}"))?;
+                    }
+                    Ok(())
+                }
+            }
+        };
+
+        let restore_index = |rel: &str,
+                             before: &Option<Vec<u8>>,
+                             after: &Option<Vec<u8>>,
+                             before_mode: &Option<String>|
+         -> Result<(), String> {
+            if self.kind != VcsKind::Git {
+                return Err("index undo is only supported in Git repositories".to_string());
+            }
+            let current = git::read_index_bytes(&self.root, rel);
+            if &current != after {
+                return Err(format!(
+                    "cannot undo: staged index for {rel} changed after the DiffBandit action"
+                ));
+            }
+            git::write_index_blob(&self.root, rel, before.as_deref(), before_mode.as_deref())
+        };
+
+        match &entry.target {
+            UndoTarget::WorktreeFile {
+                path,
+                before,
+                after,
+            } => {
+                restore_file(path, before, after)?;
+            }
+            UndoTarget::GitIndexBlob {
+                path,
+                before,
+                after,
+                before_mode,
+            } => {
+                restore_index(path, before, after, before_mode)?;
+            }
+            UndoTarget::GitBoth {
+                path,
+                index_before,
+                index_after,
+                index_before_mode,
+                worktree_before,
+                worktree_after,
+            } => {
+                // Verify both sides before mutating either so undo is atomic.
+                let full = self.root.join(path);
+                if &std::fs::read(&full).ok() != worktree_after {
+                    return Err(format!(
+                        "cannot undo: {path} changed on disk after the DiffBandit action"
+                    ));
+                }
+                if &git::read_index_bytes(&self.root, path) != index_after {
+                    return Err(format!(
+                        "cannot undo: staged index for {path} changed after the DiffBandit action"
+                    ));
+                }
+                restore_index(path, index_before, index_after, index_before_mode)?;
+                restore_file(path, worktree_before, worktree_after)?;
+            }
+        }
+        Ok(format!("Undid: {}", entry.description))
+    }
+
+    pub fn load_conflict(&self, entry: &FileEntry) -> Result<ConflictBlobs, String> {
+        match self.kind {
+            VcsKind::Git => git::load_conflict(&self.root, entry),
+            VcsKind::Jj => jj::load_conflict(&self.root, entry),
+            VcsKind::Files => Err("conflict loading requires a repository".to_string()),
+        }
+    }
+
+    pub fn save_resolved_conflict(
+        &self,
+        path: &str,
+        content: &str,
+        stage: bool,
+    ) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::save_resolved_conflict(&self.root, path, content, stage),
+            VcsKind::Jj => jj::save_resolved_conflict(&self.root, path, content),
+            VcsKind::Files => Err("conflict saving requires a repository".to_string()),
+        }
     }
 
     pub fn commit(&self, message: &str, amend: bool) -> Result<String, String> {
@@ -356,4 +739,221 @@ pub fn load_file_pair(left: &Path, right: &Path) -> Result<LoadedDiff, String> {
         editable_path: right.exists().then(|| right.to_path_buf()),
         is_binary: lb || rb,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempRepo {
+        dir: PathBuf,
+        repo: Repo,
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .expect("git command should spawn");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn make_temp_git_repo() -> TempRepo {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_vcs_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_cmd(&dir, &["init", "-q", "-b", "main"]);
+        git_cmd(&dir, &["config", "user.email", "test@example.com"]);
+        git_cmd(&dir, &["config", "user.name", "Test User"]);
+        git_cmd(&dir, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("app.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        git_cmd(&dir, &["add", "app.txt"]);
+        git_cmd(&dir, &["commit", "-q", "-m", "initial commit"]);
+        let repo = Repo::discover(&dir).unwrap();
+        TempRepo { dir, repo }
+    }
+
+    #[test]
+    fn git_summary_blobs_hunk_staging_and_undo() {
+        let tr = make_temp_git_repo();
+        let file_path = tr.dir.join("app.txt");
+        std::fs::write(&file_path, "ONE\ntwo\nthree\nfour\nFIVE\n").unwrap();
+        std::fs::write(tr.dir.join("notes.tmp"), "scratch\n").unwrap();
+
+        let summary = tr.repo.summary();
+        assert_eq!(summary.branch, "main");
+        assert_eq!(summary.unstaged_count, 1);
+        assert_eq!(summary.untracked_count, 1);
+        assert_eq!(summary.staged_count, 0);
+        assert_eq!(summary.head_subject.as_deref(), Some("initial commit"));
+        assert_eq!(tr.repo.head_commit_message().unwrap(), "initial commit");
+
+        let entries = tr.repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let app = entries.iter().find(|e| e.path == "app.txt").unwrap().clone();
+        let loaded = tr.repo.load_diff(&DiffScope::WorkingTree, &app).unwrap();
+        let hunks =
+            diffbandit_diff::compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
+        assert_eq!(hunks.len(), 2);
+
+        // Stage only hunk #2, verify partial staged state and per-hunk states.
+        let mut stack = UndoStack::new();
+        let (_msg, undo_stage) = tr
+            .repo
+            .stage_hunk_undoable(&app, &hunks[1], false, DiffOptions::default())
+            .unwrap();
+        stack.push(undo_stage);
+
+        let entries2 = tr.repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let app2 = entries2.iter().find(|e| e.path == "app.txt").unwrap().clone();
+        assert_eq!(app2.stage, StageState::Partial);
+        let states = tr.repo.staged_hunk_states(&app2, &hunks, DiffOptions::default());
+        assert_eq!(
+            states,
+            vec![
+                diffbandit_diff::staging::HunkStageState::Unstaged,
+                diffbandit_diff::staging::HunkStageState::Staged
+            ]
+        );
+
+        // Undo hunk #2 staging -> returns to fully unstaged.
+        let entry = stack.pop().unwrap();
+        tr.repo.apply_undo(&entry).unwrap();
+        let entries3 = tr.repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let app3 = entries3.iter().find(|e| e.path == "app.txt").unwrap();
+        assert_eq!(app3.stage, StageState::Unstaged);
+    }
+
+    #[test]
+    fn git_discard_delete_ignore_and_safe_undo() {
+        let tr = make_temp_git_repo();
+        std::fs::write(tr.dir.join("app.txt"), "modified\n").unwrap();
+        std::fs::write(tr.dir.join("temp.log"), "ephemeral\n").unwrap();
+
+        let entries = tr.repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let app = entries.iter().find(|e| e.path == "app.txt").unwrap().clone();
+        let temp = entries.iter().find(|e| e.path == "temp.log").unwrap().clone();
+
+        // Discard tracked file & undo restores modification.
+        let (_, undo_discard) = tr.repo.discard_file(&app).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join("app.txt")).unwrap(),
+            "one\ntwo\nthree\nfour\nfive\n"
+        );
+        tr.repo.apply_undo(&undo_discard).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join("app.txt")).unwrap(),
+            "modified\n"
+        );
+
+        // Undo refuses to clobber external modification.
+        let (_, undo_discard2) = tr.repo.discard_file(&app).unwrap();
+        std::fs::write(tr.dir.join("app.txt"), "external edit\n").unwrap();
+        assert!(tr.repo.apply_undo(&undo_discard2).is_err());
+
+        // Delete untracked file & undo restores it cleanly.
+        let (_, undo_del) = tr.repo.delete_untracked(&temp).unwrap();
+        assert!(!tr.dir.join("temp.log").exists());
+        tr.repo.apply_undo(&undo_del).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join("temp.log")).unwrap(),
+            "ephemeral\n"
+        );
+
+        // Ignore pattern suggestions & .gitignore edit + undo.
+        let patterns = Repo::ignore_patterns_for("src/temp.log");
+        assert_eq!(patterns.len(), 3);
+        let (_, undo_ign) = tr.repo.ignore_pattern("*.log").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join(".gitignore")).unwrap(),
+            "*.log\n"
+        );
+        tr.repo.apply_undo(&undo_ign).unwrap();
+        assert!(!tr.dir.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn git_conflict_load_resolve_and_save() {
+        let tr = make_temp_git_repo();
+        git_cmd(&tr.dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(tr.dir.join("app.txt"), "one\nfeature_two\nthree\nfour\nfive\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "feature change"]);
+
+        git_cmd(&tr.dir, &["checkout", "-q", "main"]);
+        std::fs::write(tr.dir.join("app.txt"), "one\nmain_two\nthree\nfour\nfive\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "main change"]);
+
+        // Produce a real merge conflict.
+        let merge_out = Command::new("git")
+            .current_dir(&tr.dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["merge", "feature"])
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success(), "merge should conflict");
+
+        let summary = tr.repo.summary();
+        assert_eq!(summary.conflicted_count, 1);
+
+        let entries = tr.repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let entry = entries.iter().find(|e| e.path == "app.txt").unwrap();
+        assert_eq!(entry.status, FileStatus::Conflicted);
+
+        let blobs = tr.repo.load_conflict(entry).unwrap();
+        assert_eq!(blobs.base, "one\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(blobs.local, "one\nmain_two\nthree\nfour\nfive\n");
+        assert_eq!(blobs.remote, "one\nfeature_two\nthree\nfour\nfive\n");
+        assert!(blobs.remote_label.contains("MERGE_HEAD"));
+
+        let mut doc = diffbandit_diff::merge::MergeDocument::new(
+            &blobs.base,
+            &blobs.local,
+            &blobs.remote,
+            DiffOptions::default(),
+        );
+        assert_eq!(doc.unresolved_count(), 1);
+        assert!(doc.accept_both(0, true));
+        assert!(doc.is_resolved());
+
+        tr.repo
+            .save_resolved_conflict("app.txt", &doc.result_text(), true)
+            .unwrap();
+        assert_eq!(tr.repo.summary().conflicted_count, 0);
+        assert_eq!(
+            std::fs::read_to_string(tr.dir.join("app.txt")).unwrap(),
+            "one\nmain_two\nfeature_two\nthree\nfour\nfive\n"
+        );
+    }
+
+    #[test]
+    fn jj_conflict_marker_parser() {
+        let diff3 = "keep\n<<<<<<< HEAD\nlocal_val\n||||||| base\nbase_val\n=======\nremote_val\n>>>>>>> other\ntail\n";
+        let (base, local, remote) = jj::parse_conflict_markers(diff3).unwrap();
+        assert_eq!(base, "keep\nbase_val\ntail\n");
+        assert_eq!(local, "keep\nlocal_val\ntail\n");
+        assert_eq!(remote, "keep\nremote_val\ntail\n");
+    }
 }

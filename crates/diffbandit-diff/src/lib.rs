@@ -18,6 +18,7 @@ pub mod merge;
 pub mod myers;
 pub mod range;
 pub mod smart_align;
+pub mod staging;
 pub mod text;
 pub mod word_diff;
 
@@ -631,5 +632,144 @@ mod tests {
         assert_eq!(cs.left.len(), 1);
         assert_eq!(cs.right_changes.len(), 1);
         assert_eq!(cs.prefix_len, "こんにちは".len());
+    }
+
+    #[test]
+    fn hunk_staging_multi_hunk_offset_and_eol() {
+        use crate::staging::{apply_hunk_to_index_text, staged_hunk_states, HunkStageState};
+
+        let head = "line1\nline2\nline3\nline4\nline5\nline6\n";
+        let worktree = "line1_a\nline1_b\nline2\nline3\nline4\nline5_new\nline6\n";
+        let hunks = compute_hunks(head, worktree, DiffOptions::default());
+        assert_eq!(hunks.len(), 2);
+
+        // Initially nothing staged.
+        assert_eq!(
+            staged_hunk_states(head, head, worktree, &hunks, DiffOptions::default()),
+            vec![HunkStageState::Unstaged, HunkStageState::Unstaged]
+        );
+
+        // Stage hunk #2 first, then stage hunk #1 (line numbers shift!).
+        let idx1 = apply_hunk_to_index_text(
+            head,
+            head,
+            worktree,
+            &hunks[1],
+            false,
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            staged_hunk_states(head, &idx1, worktree, &hunks, DiffOptions::default()),
+            vec![HunkStageState::Unstaged, HunkStageState::Staged]
+        );
+
+        let idx2 = apply_hunk_to_index_text(
+            head,
+            &idx1,
+            worktree,
+            &hunks[0],
+            false,
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(idx2, worktree);
+        assert_eq!(
+            staged_hunk_states(head, &idx2, worktree, &hunks, DiffOptions::default()),
+            vec![HunkStageState::Staged, HunkStageState::Staged]
+        );
+
+        // Unstage hunk #1 while hunk #2 stays staged.
+        let idx3 = apply_hunk_to_index_text(
+            head,
+            &idx2,
+            worktree,
+            &hunks[0],
+            true,
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(idx3, idx1);
+        assert_eq!(
+            staged_hunk_states(head, &idx3, worktree, &hunks, DiffOptions::default()),
+            vec![HunkStageState::Unstaged, HunkStageState::Staged]
+        );
+
+        // EOL-only hunk staging and unstaging.
+        let eol_head = "alpha\nbeta\n";
+        let eol_wt = "alpha\nbeta";
+        let eol_hunks = compute_hunks(eol_head, eol_wt, DiffOptions::default());
+        assert_eq!(eol_hunks.len(), 1);
+        let staged_eol = apply_hunk_to_index_text(
+            eol_head,
+            eol_head,
+            eol_wt,
+            &eol_hunks[0],
+            false,
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(staged_eol, eol_wt);
+        let unstaged_eol = apply_hunk_to_index_text(
+            eol_head,
+            &staged_eol,
+            eol_wt,
+            &eol_hunks[0],
+            true,
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(unstaged_eol, eol_head);
+    }
+
+    #[test]
+    fn merge_document_lifecycle_and_undo_redo() {
+        use crate::merge::{ConflictChoice, MergeDocument, SimpleResolveOptions};
+
+        let base = "top\nctx1\nfoo(a, b)\nmid\nval = 1\nctx2\nbottom\n";
+        let local = "TOP_NONCONFLICT\nctx1\nbar(a, b)\nmid\nval = 2\nctx2\nbottom\n";
+        let remote = "top\nctx1\nfoo(a, b, c)\nmid\nval = 3\nctx2\nBOTTOM_NONCONFLICT\n";
+
+        let mut doc = MergeDocument::new(base, local, remote, DiffOptions::default());
+        // Non-conflicting top & bottom changes are applied automatically.
+        assert_eq!(doc.slots.len(), 2);
+        assert_eq!(doc.unresolved_count(), 2);
+        assert_eq!(doc.result_lines[0], "TOP_NONCONFLICT");
+        assert_eq!(doc.result_lines.last().unwrap(), "BOTTOM_NONCONFLICT");
+
+        // Simple resolve solves slot 0 (`bar(a, b, c)`) and leaves slot 1 (`val = 2` vs `3`).
+        let summary = doc.resolve_all_simple(SimpleResolveOptions::default());
+        assert_eq!(summary.resolved, 1);
+        assert_eq!(summary.remaining, 1);
+        assert_eq!(doc.slots[0].choice, ConflictChoice::SimpleResolved);
+        assert_eq!(doc.slots[1].choice, ConflictChoice::Unresolved);
+        assert_eq!(doc.result_lines[2], "bar(a, b, c)");
+
+        // Accept both (local first) on slot 1 — expands line count and marks resolved.
+        assert!(doc.accept_both(1, true));
+        assert!(doc.is_resolved());
+        assert_eq!(
+            doc.result_text(),
+            "TOP_NONCONFLICT\nctx1\nbar(a, b, c)\nmid\nval = 2\nval = 3\nctx2\nBOTTOM_NONCONFLICT\n"
+        );
+
+        // Undo reverts slot 1 back to unresolved; redo restores it.
+        assert!(doc.undo());
+        assert_eq!(doc.unresolved_count(), 1);
+        assert_eq!(doc.slots[1].choice, ConflictChoice::Unresolved);
+        assert!(doc.redo());
+        assert!(doc.is_resolved());
+
+        // Reset slot 1 and accept remote.
+        assert!(doc.reset_conflict(1));
+        assert_eq!(doc.slots[1].choice, ConflictChoice::Unresolved);
+        assert!(doc.accept_remote(1));
+        assert_eq!(doc.slots[1].choice, ConflictChoice::Remote);
+        assert_eq!(
+            doc.result_text(),
+            "TOP_NONCONFLICT\nctx1\nbar(a, b, c)\nmid\nval = 3\nctx2\nBOTTOM_NONCONFLICT\n"
+        );
+        assert!(!doc.left_diff_hunks().is_empty());
+        assert!(!doc.right_diff_hunks().is_empty());
     }
 }

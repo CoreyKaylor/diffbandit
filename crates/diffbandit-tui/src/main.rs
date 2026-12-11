@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod panel_tree;
 mod screen;
 mod scroll;
 mod syntax;

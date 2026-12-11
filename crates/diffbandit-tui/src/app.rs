@@ -2,6 +2,7 @@
 //! mouse/keyboard handling (aligned with `diffbandit.nvim`), commit modal, and
 //! `$EDITOR` / `diffbandit.nvim` handoff.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -14,9 +15,10 @@ use diffbandit_gfx::{
     ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb, Ribbon,
     TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
 };
-use diffbandit_vcs::{CommitInfo, DiffScope, FileEntry, LoadedDiff, Repo, VcsKind};
+use diffbandit_vcs::{CommitInfo, DiffScope, FileEntry, LoadedDiff, Repo, RepoSummary, VcsKind};
 
 use crate::cli::CliArgs;
+use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
 use crate::syntax::{self, Lang};
@@ -92,10 +94,15 @@ pub struct CommitModal {
 
 pub struct App {
     pub repo: Option<Repo>,
+    pub repo_summary: RepoSummary,
     pub scope: DiffScope,
     pub base_scope: DiffScope,
     pub entries: Vec<FileEntry>,
     pub selected_file: usize,
+    pub panel_view: PanelViewMode,
+    pub collapsed_dirs: HashSet<String>,
+    pub panel_rows: Vec<PanelRow>,
+    pub selected_row: usize,
     pub sidebar_scroll: usize,
 
     pub commits: Vec<CommitInfo>,
@@ -167,10 +174,15 @@ impl App {
 
         let mut app = Self {
             repo,
+            repo_summary: RepoSummary::default(),
             base_scope: scope.clone(),
             scope,
             entries: Vec::new(),
             selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
             sidebar_scroll: 0,
             commits: Vec::new(),
             selected_commit: 0,
@@ -250,6 +262,7 @@ impl App {
         let prev_path = self.entries.get(self.selected_file).map(|e| e.path.clone());
         if let Some(ref mut repo) = self.repo {
             repo.refresh_branch();
+            self.repo_summary = repo.summary();
             match repo.list_commits(200) {
                 Ok(c) => self.commits = c,
                 Err(_) => self.commits.clear(),
@@ -262,6 +275,10 @@ impl App {
                 }
             }
         } else if let DiffScope::Files { right, .. } = &self.scope {
+            self.repo_summary = RepoSummary {
+                branch: "files".to_string(),
+                ..Default::default()
+            };
             self.entries = vec![FileEntry {
                 path: right.display().to_string(),
                 old_path: None,
@@ -280,7 +297,76 @@ impl App {
             self.selected_file = 0;
         }
 
+        self.rebuild_panel_rows(true);
         self.load_selected_file(false);
+    }
+
+    pub fn rebuild_panel_rows(&mut self, sync_to_selected_file: bool) {
+        self.panel_rows =
+            panel_tree::build_rows(&self.entries, self.panel_view, &self.collapsed_dirs);
+        if self.panel_rows.is_empty() {
+            self.selected_row = 0;
+            return;
+        }
+        if sync_to_selected_file {
+            if let Some(r) = panel_tree::find_row_for_entry(&self.panel_rows, self.selected_file) {
+                self.selected_row = r;
+                return;
+            }
+        }
+        if self.selected_row >= self.panel_rows.len()
+            || !self.panel_rows[self.selected_row].is_selectable()
+        {
+            self.selected_row = panel_tree::find_row_for_entry(&self.panel_rows, self.selected_file)
+                .or_else(|| panel_tree::first_selectable_row(&self.panel_rows))
+                .unwrap_or(0);
+        }
+    }
+
+    fn sync_selected_row_to_file(&mut self) {
+        if let Some(r) = panel_tree::find_row_for_entry(&self.panel_rows, self.selected_file) {
+            self.selected_row = r;
+        }
+    }
+
+    fn toggle_dir_at_row(&mut self, row_idx: usize) -> bool {
+        let Some(key) = self
+            .panel_rows
+            .get(row_idx)
+            .and_then(|r| r.dir_key().map(String::from))
+        else {
+            return false;
+        };
+        if !self.collapsed_dirs.remove(&key) {
+            self.collapsed_dirs.insert(key.clone());
+        }
+        self.rebuild_panel_rows(false);
+        if let Some(new_idx) = self
+            .panel_rows
+            .iter()
+            .position(|r| r.dir_key() == Some(key.as_str()))
+        {
+            self.selected_row = new_idx;
+        }
+        true
+    }
+
+    fn toggle_dir_under_cursor(&mut self) {
+        if self.panel_view != PanelViewMode::Tree {
+            return;
+        }
+        if self.toggle_dir_at_row(self.selected_row) {
+            return;
+        }
+        if let Some(parent) = panel_tree::parent_dir_row(&self.panel_rows, self.selected_row) {
+            self.toggle_dir_at_row(parent);
+        }
+    }
+
+    fn toggle_panel_view(&mut self) {
+        self.panel_view = self.panel_view.toggle();
+        self.rebuild_panel_rows(true);
+        self.status_msg = format!("Files panel: {} view", self.panel_view.label());
     }
 
     pub fn load_selected_file(&mut self, preserve_scroll: bool) {
@@ -366,6 +452,7 @@ impl App {
                 Ok(list) => {
                     self.entries = list;
                     self.selected_file = 0;
+                    self.rebuild_panel_rows(true);
                     self.load_selected_file(false);
                 }
                 Err(e) => self.status_msg = format!("commit load error: {e}"),
@@ -541,11 +628,24 @@ impl App {
         if self.entries.is_empty() {
             return;
         }
+        let visible = panel_tree::visible_file_indices(&self.panel_rows);
+        if let Some(pos) = visible.iter().position(|&idx| idx == self.selected_file) {
+            if pos + 1 < visible.len() {
+                self.selected_file = visible[pos + 1];
+                self.sync_selected_row_to_file();
+                self.load_selected_file(false);
+                return;
+            } else if visible.len() == self.entries.len() {
+                self.status_msg = "already at last changed file".to_string();
+                return;
+            }
+        }
         if self.selected_file + 1 >= self.entries.len() {
             self.status_msg = "already at last changed file".to_string();
             return;
         }
         self.selected_file += 1;
+        self.sync_selected_row_to_file();
         self.load_selected_file(false);
     }
 
@@ -554,11 +654,24 @@ impl App {
         if self.entries.is_empty() {
             return;
         }
+        let visible = panel_tree::visible_file_indices(&self.panel_rows);
+        if let Some(pos) = visible.iter().position(|&idx| idx == self.selected_file) {
+            if pos > 0 {
+                self.selected_file = visible[pos - 1];
+                self.sync_selected_row_to_file();
+                self.load_selected_file(false);
+                return;
+            } else if visible.len() == self.entries.len() {
+                self.status_msg = "already at first changed file".to_string();
+                return;
+            }
+        }
         if self.selected_file == 0 {
             self.status_msg = "already at first changed file".to_string();
             return;
         }
         self.selected_file -= 1;
+        self.sync_selected_row_to_file();
         self.load_selected_file(false);
     }
 
@@ -924,13 +1037,22 @@ impl App {
                         if self.focus == Focus::Sidebar {
                             match self.sidebar_tab {
                                 SidebarTab::Files => {
-                                    self.selected_file = 0;
-                                    self.load_selected_file(false);
+                                    if let Some(first) =
+                                        panel_tree::first_selectable_row(&self.panel_rows)
+                                    {
+                                        self.select_panel_row(first);
+                                    }
                                 }
                                 SidebarTab::Log => self.select_commit(0),
                             }
                         } else {
                             self.align_top();
+                        }
+                        return;
+                    }
+                    "za" => {
+                        if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files {
+                            self.toggle_dir_under_cursor();
                         }
                         return;
                     }
@@ -1017,8 +1139,11 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Char(p @ (']' | '[' | 'g' | '>' | 'c')) => {
+            KeyCode::Char(p @ (']' | '[' | 'g' | '>' | 'c' | 'z')) => {
                 self.pending_keys.push(p);
+            }
+            KeyCode::Char('t') if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files => {
+                self.toggle_panel_view();
             }
             KeyCode::Tab => {
                 if self.sidebar_open {
@@ -1125,18 +1250,50 @@ impl App {
                 self.scroll_side(-page, is_left);
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.hscroll = self.hscroll.saturating_sub(4);
+                if self.focus == Focus::Sidebar
+                    && self.sidebar_tab == SidebarTab::Files
+                    && self.panel_view == PanelViewMode::Tree
+                {
+                    match self.panel_rows.get(self.selected_row) {
+                        Some(PanelRow::Dir { collapsed: false, .. }) => {
+                            self.toggle_dir_at_row(self.selected_row);
+                        }
+                        _ => {
+                            if let Some(parent) =
+                                panel_tree::parent_dir_row(&self.panel_rows, self.selected_row)
+                            {
+                                self.selected_row = parent;
+                            }
+                        }
+                    }
+                } else {
+                    self.hscroll = self.hscroll.saturating_sub(4);
+                }
             }
             KeyCode::Char('l') | KeyCode::Right => {
-                self.hscroll += 4;
+                if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files {
+                    match self.panel_rows.get(self.selected_row) {
+                        Some(PanelRow::Dir { collapsed: true, .. }) => {
+                            self.toggle_dir_at_row(self.selected_row);
+                        }
+                        Some(PanelRow::Dir { collapsed: false, .. }) => {
+                            self.sidebar_move(1);
+                        }
+                        Some(PanelRow::File { .. }) => {
+                            self.focus = Focus::Diff;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.hscroll += 4;
+                }
             }
             KeyCode::Char('G') => {
                 if self.focus == Focus::Sidebar {
                     match self.sidebar_tab {
                         SidebarTab::Files => {
-                            if !self.entries.is_empty() {
-                                self.selected_file = self.entries.len() - 1;
-                                self.load_selected_file(false);
+                            if let Some(last) = panel_tree::last_selectable_row(&self.panel_rows) {
+                                self.select_panel_row(last);
                             }
                         }
                         SidebarTab::Log => {
@@ -1152,6 +1309,8 @@ impl App {
             KeyCode::Enter if self.focus == Focus::Sidebar => {
                 if self.sidebar_tab == SidebarTab::Log {
                     self.sidebar_tab = SidebarTab::Files;
+                } else if matches!(self.panel_rows.get(self.selected_row), Some(PanelRow::Dir { .. })) {
+                    self.toggle_dir_at_row(self.selected_row);
                 } else {
                     self.focus = Focus::Diff;
                 }
@@ -1160,17 +1319,32 @@ impl App {
         }
     }
 
+    fn select_panel_row(&mut self, row_idx: usize) {
+        let Some(row) = self.panel_rows.get(row_idx) else {
+            return;
+        };
+        if !row.is_selectable() {
+            return;
+        }
+        self.selected_row = row_idx;
+        if let Some(entry_idx) = row.entry_index() {
+            if entry_idx != self.selected_file {
+                self.selected_file = entry_idx;
+                self.load_selected_file(false);
+            }
+        }
+    }
+
     fn sidebar_move(&mut self, delta: isize) {
         match self.sidebar_tab {
             SidebarTab::Files => {
-                if self.entries.is_empty() {
+                if self.panel_rows.is_empty() {
                     return;
                 }
-                let next = (self.selected_file as isize + delta)
-                    .clamp(0, self.entries.len() as isize - 1) as usize;
-                if next != self.selected_file {
-                    self.selected_file = next;
-                    self.load_selected_file(false);
+                if let Some(next_row) =
+                    panel_tree::next_selectable_row(&self.panel_rows, self.selected_row, delta)
+                {
+                    self.select_panel_row(next_row);
                 }
             }
             SidebarTab::Log => {
@@ -1250,10 +1424,15 @@ impl App {
                         let offset = (row - self.layout.sidebar_body.y) as usize;
                         match self.sidebar_tab {
                             SidebarTab::Files => {
-                                let idx = self.sidebar_scroll + offset;
-                                if idx < self.entries.len() {
-                                    self.selected_file = idx;
-                                    self.load_selected_file(false);
+                                let row_idx = self.sidebar_scroll + offset;
+                                match self.panel_rows.get(row_idx) {
+                                    Some(PanelRow::Dir { .. }) => {
+                                        self.toggle_dir_at_row(row_idx);
+                                    }
+                                    Some(PanelRow::File { .. }) => {
+                                        self.select_panel_row(row_idx);
+                                    }
+                                    _ => {}
                                 }
                             }
                             SidebarTab::Log => {
@@ -1408,7 +1587,16 @@ impl App {
             None => " Files ".to_string(),
         };
         let repo_name = match &self.repo {
-            Some(r) => format!(" {} ({}) ", r.name(), r.branch),
+            Some(r) => {
+                let mut ab = String::new();
+                if self.repo_summary.ahead > 0 {
+                    ab.push_str(&format!(" ↑{}", self.repo_summary.ahead));
+                }
+                if self.repo_summary.behind > 0 {
+                    ab.push_str(&format!(" ↓{}", self.repo_summary.behind));
+                }
+                format!(" {} ({}{ab}) ", r.name(), r.branch)
+            }
             None => " standalone ".to_string(),
         };
         let scope_lbl = format!(" {} ", self.scope.label());
@@ -1421,6 +1609,24 @@ impl App {
             " 0 hunks ".to_string()
         } else {
             format!(" hunk {}/{} ", self.current_hunk.max(1), self.hunks.len())
+        };
+        let mut counts_parts = Vec::new();
+        if self.repo_summary.conflicted_count > 0 {
+            counts_parts.push(format!("!{}", self.repo_summary.conflicted_count));
+        }
+        if self.repo_summary.staged_count > 0 {
+            counts_parts.push(format!("▣{}", self.repo_summary.staged_count));
+        }
+        if self.repo_summary.unstaged_count > 0 {
+            counts_parts.push(format!("□{}", self.repo_summary.unstaged_count));
+        }
+        if self.repo_summary.untracked_count > 0 {
+            counts_parts.push(format!("?{}", self.repo_summary.untracked_count));
+        }
+        let counts_stat = if counts_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {} ", counts_parts.join(" "))
         };
         let lock_stat = if self.scroll_lock { " lock:ON " } else { " lock:OFF " };
         let gfx_stat = if self.use_kitty { " kitty " } else { " cells " };
@@ -1469,6 +1675,20 @@ impl App {
             &hunk_stat,
             Style::default().fg(self.theme.warn).bg(self.theme.bg_bar),
         );
+        if !counts_stat.is_empty() {
+            let counts_fg = if self.repo_summary.conflicted_count > 0 {
+                self.theme.error
+            } else {
+                self.theme.ok
+            };
+            x += self.screen.put_str(
+                x,
+                0,
+                bar.w.saturating_sub(x),
+                &counts_stat,
+                Style::default().fg(counts_fg).bg(self.theme.bg_bar),
+            );
+        }
         let right_info = format!("{lock_stat}{gfx_stat}");
         let rx = bar.w.saturating_sub(right_info.len() as u16);
         if rx > x {
@@ -1506,7 +1726,11 @@ impl App {
             self.theme.border
         };
         let title = match self.sidebar_tab {
-            SidebarTab::Files => format!("1:Files ({}) │ 2:Log", self.entries.len()),
+            SidebarTab::Files => format!(
+                "1:Files ({}) [{}] │ 2:Log",
+                self.entries.len(),
+                self.panel_view.label()
+            ),
             SidebarTab::Log => format!("1:Files │ 2:Log ({})", self.commits.len()),
         };
         self.screen.draw_box(
@@ -1531,13 +1755,7 @@ impl App {
 
         match self.sidebar_tab {
             SidebarTab::Files => {
-                if self.selected_file < self.sidebar_scroll {
-                    self.sidebar_scroll = self.selected_file;
-                } else if self.selected_file >= self.sidebar_scroll + max_rows {
-                    self.sidebar_scroll = self.selected_file + 1 - max_rows;
-                }
-
-                if self.entries.is_empty() {
+                if self.panel_rows.is_empty() {
                     self.screen.put_str(
                         body.x + 1,
                         body.y + 1,
@@ -1548,51 +1766,164 @@ impl App {
                     return;
                 }
 
-                for row in 0..max_rows {
-                    let idx = self.sidebar_scroll + row;
-                    let Some(entry) = self.entries.get(idx) else { break };
-                    let y = body.y + row as u16;
-                    let selected = idx == self.selected_file;
-                    let row_bg = if selected {
-                        self.theme.bg_selected
-                    } else {
-                        self.theme.bg_alt
-                    };
-                    self.screen
-                        .fill_rect(Rect::new(body.x, y, body.w, 1), Style::default().bg(row_bg));
+                let cur_row = self.selected_row.min(self.panel_rows.len() - 1);
+                if cur_row < self.sidebar_scroll {
+                    self.sidebar_scroll = cur_row;
+                } else if cur_row >= self.sidebar_scroll + max_rows {
+                    self.sidebar_scroll = cur_row + 1 - max_rows;
+                }
+                // Keep a section header just above row 0 visible when scrolled to the first item.
+                if self.sidebar_scroll == 1
+                    && matches!(self.panel_rows.first(), Some(PanelRow::Section { .. }))
+                    && cur_row < max_rows
+                {
+                    self.sidebar_scroll = 0;
+                }
 
-                    let status_color = match entry.status {
-                        diffbandit_vcs::FileStatus::Added
-                        | diffbandit_vcs::FileStatus::Untracked => self.theme.ok,
-                        diffbandit_vcs::FileStatus::Deleted
-                        | diffbandit_vcs::FileStatus::Conflicted => self.theme.error,
-                        _ => self.theme.accent,
+                for row_offset in 0..max_rows {
+                    let row_idx = self.sidebar_scroll + row_offset;
+                    let Some(panel_row) = self.panel_rows.get(row_idx) else {
+                        break;
                     };
-                    let marker = if selected { "▎" } else { " " };
-                    self.screen.put_str(
-                        body.x,
-                        y,
-                        1,
-                        marker,
-                        Style::default().fg(self.theme.accent).bg(row_bg),
-                    );
-                    let prefix = format!("{} {} ", entry.stage.glyph(), entry.status.code());
-                    let pw = self.screen.put_str(
-                        body.x + 1,
-                        y,
-                        body.w.saturating_sub(1),
-                        &prefix,
-                        Style::default().fg(status_color).bg(row_bg),
-                    );
-                    self.screen.put_str(
-                        body.x + 1 + pw,
-                        y,
-                        body.w.saturating_sub(1 + pw),
-                        &entry.path,
-                        Style::default()
-                            .fg(if selected { self.theme.fg } else { self.theme.fg_muted })
-                            .bg(row_bg),
-                    );
+                    let y = body.y + row_offset as u16;
+                    let is_cursor = row_idx == cur_row;
+
+                    match panel_row {
+                        PanelRow::Section { title, count } => {
+                            let sec_fg = if *title == "Merge Conflicts" {
+                                self.theme.error
+                            } else if *title == "Unversioned Files" {
+                                self.theme.ok
+                            } else {
+                                self.theme.accent
+                            };
+                            let text = format!("▾ {title} ({count})");
+                            self.screen.put_str(
+                                body.x + 1,
+                                y,
+                                body.w.saturating_sub(1),
+                                &text,
+                                Style::default().fg(sec_fg).bg(self.theme.bg_alt).bold(),
+                            );
+                        }
+                        PanelRow::Dir {
+                            name,
+                            depth,
+                            collapsed,
+                            file_count,
+                            ..
+                        } => {
+                            let row_bg = if is_cursor {
+                                self.theme.bg_selected
+                            } else {
+                                self.theme.bg_alt
+                            };
+                            self.screen.fill_rect(
+                                Rect::new(body.x, y, body.w, 1),
+                                Style::default().bg(row_bg),
+                            );
+                            let indent = (*depth as u16) * 2;
+                            let arrow = if *collapsed { "▸" } else { "▾" };
+                            let label = format!("{arrow} {name}/");
+                            let x0 = body.x + 1 + indent;
+                            let avail = body.w.saturating_sub(1 + indent);
+                            let nw = self.screen.put_str(
+                                x0,
+                                y,
+                                avail,
+                                &label,
+                                Style::default()
+                                    .fg(if is_cursor {
+                                        self.theme.fg
+                                    } else {
+                                        self.theme.accent_alt
+                                    })
+                                    .bg(row_bg)
+                                    .bold(),
+                            );
+                            if *collapsed && avail > nw + 2 {
+                                let badge = format!(" ({file_count})");
+                                self.screen.put_str(
+                                    x0 + nw,
+                                    y,
+                                    avail.saturating_sub(nw),
+                                    &badge,
+                                    Style::default().fg(self.theme.fg_muted).bg(row_bg),
+                                );
+                            }
+                        }
+                        PanelRow::File {
+                            entry_index,
+                            name,
+                            dir_hint,
+                            depth,
+                        } => {
+                            let Some(entry) = self.entries.get(*entry_index) else {
+                                continue;
+                            };
+                            let is_open_file = *entry_index == self.selected_file;
+                            let row_bg = if is_cursor {
+                                self.theme.bg_selected
+                            } else {
+                                self.theme.bg_alt
+                            };
+                            self.screen.fill_rect(
+                                Rect::new(body.x, y, body.w, 1),
+                                Style::default().bg(row_bg),
+                            );
+
+                            let status_color = match entry.status {
+                                diffbandit_vcs::FileStatus::Added
+                                | diffbandit_vcs::FileStatus::Untracked => self.theme.ok,
+                                diffbandit_vcs::FileStatus::Deleted
+                                | diffbandit_vcs::FileStatus::Conflicted => self.theme.error,
+                                _ => self.theme.accent,
+                            };
+                            let marker = if is_open_file { "▎" } else { " " };
+                            self.screen.put_str(
+                                body.x,
+                                y,
+                                1,
+                                marker,
+                                Style::default().fg(self.theme.accent).bg(row_bg),
+                            );
+                            let indent = (*depth as u16) * 2;
+                            let x0 = body.x + 1 + indent;
+                            let avail = body.w.saturating_sub(1 + indent);
+                            let prefix =
+                                format!("{} {} ", entry.stage.glyph(), entry.status.code());
+                            let pw = self.screen.put_str(
+                                x0,
+                                y,
+                                avail,
+                                &prefix,
+                                Style::default().fg(status_color).bg(row_bg),
+                            );
+                            let nw = self.screen.put_str(
+                                x0 + pw,
+                                y,
+                                avail.saturating_sub(pw),
+                                name,
+                                Style::default()
+                                    .fg(if is_cursor || is_open_file {
+                                        self.theme.fg
+                                    } else {
+                                        self.theme.fg_muted
+                                    })
+                                    .bg(row_bg),
+                            );
+                            if !dir_hint.is_empty() && avail > pw + nw + 2 {
+                                let hint = format!(" {dir_hint}");
+                                self.screen.put_str(
+                                    x0 + pw + nw,
+                                    y,
+                                    avail.saturating_sub(pw + nw),
+                                    &hint,
+                                    Style::default().fg(self.theme.fg_dim).bg(row_bg),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             SidebarTab::Log => {
@@ -2134,7 +2465,7 @@ impl App {
         let left_text = if !self.status_msg.is_empty() {
             format!(" {} ", self.status_msg)
         } else if self.focus == Focus::Sidebar {
-            " j/k files │ J/K scroll diff │ Enter diff │ ]c/[c hunk │ ]f/[f file │ Space stage │ cc commit │ gf edit │ E nvim │ gzp panel │ g? help │ q quit ".to_string()
+            " j/k nav │ h/l/za fold │ t tree/list │ J/K scroll diff │ Enter diff │ ]c/[c hunk │ Space stage │ cc commit │ E nvim │ g? help │ q quit ".to_string()
         } else {
             " j/k cursor │ Ctrl-d/u scroll │ ]c/[c hunk │ ]f/[f file │ [d/]d top/bot │ >> apply │ Space stage │ C panel │ s lock │ gf edit │ E nvim │ g? help │ q quit ".to_string()
         };
@@ -2226,6 +2557,7 @@ impl App {
             ("Enter / Tab", "Focus diff from panel │ toggle sidebar/diff focus"),
             ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
             ("C / L, 1 / 2", "Focus Files panel / Focus Commit Log"),
+            ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
             ("gzp / gzk", "Toggle panel visibility │ toggle Kitty vs cells"),
             ("Space / >>", "Stage/unstage file or hunk │ apply left hunk"),
             ("cc", "Commit staged changes (Ctrl-A toggles amend)"),
@@ -2501,6 +2833,74 @@ mod tests {
         assert_eq!(app.current_hunk, 2);
         assert_eq!(app.right_cursor, 22);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidebar_tree_toggle_and_directory_folding() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_tree_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("l.txt");
+        let right = dir.join("r.txt");
+        std::fs::write(&left, "a\n").unwrap();
+        std::fs::write(&right, "b\n").unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        app.sidebar_open = true;
+        app.focus = Focus::Sidebar;
+        app.entries = vec![
+            FileEntry {
+                path: "src/ui/alpha.rs".to_string(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Modified,
+                stage: diffbandit_vcs::StageState::Unstaged,
+            },
+            FileEntry {
+                path: "src/ui/beta.rs".to_string(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Modified,
+                stage: diffbandit_vcs::StageState::Staged,
+            },
+            FileEntry {
+                path: "notes.tmp".to_string(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Untracked,
+                stage: diffbandit_vcs::StageState::Untracked,
+            },
+        ];
+        app.selected_file = 0;
+        app.rebuild_panel_rows(true);
+
+        // Tree mode has Section("Changes") + Dir("src/ui") + 2 files + Section("Unversioned") + 1 file.
+        assert_eq!(app.panel_view, PanelViewMode::Tree);
+        assert_eq!(app.panel_rows.len(), 6);
+        assert_eq!(app.panel_rows[app.selected_row].entry_index(), Some(0));
+
+        // Pressing `za` on a nested file collapses its enclosing directory.
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(app.panel_rows.len(), 4);
+        assert!(matches!(
+            app.panel_rows[app.selected_row],
+            PanelRow::Dir { collapsed: true, .. }
+        ));
+
+        // Pressing `l` expands the directory again.
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(app.panel_rows.len(), 6);
+
+        // Pressing `t` switches to flat List mode (no Dir rows).
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert_eq!(app.panel_view, PanelViewMode::List);
+        assert_eq!(app.panel_rows.len(), 5);
+
+        let _ = app.render(120, 28);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

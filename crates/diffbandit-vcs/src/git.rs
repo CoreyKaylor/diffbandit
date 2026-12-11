@@ -4,11 +4,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use diffbandit_diff::Hunk;
+use diffbandit_diff::{staging, DiffOptions, Hunk};
 
+use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, CommitInfo, DiffScope, FileEntry, FileStatus, LoadedDiff,
-    StageState,
+    is_binary_bytes, read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileBlobs, FileEntry,
+    FileStatus, LoadedDiff, RepoSummary, StageState,
 };
 
 fn run_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -496,4 +497,386 @@ pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String, String>
     let out = run_git_str(root, &args)?;
     let first_line = out.lines().next().unwrap_or("Committed").trim();
     Ok(first_line.to_string())
+}
+
+pub fn head_commit_message(root: &Path) -> Result<String, String> {
+    let msg = run_git_str(root, &["log", "-1", "--pretty=%B"])?;
+    Ok(msg.trim_end_matches('\n').to_string())
+}
+
+pub fn summary(root: &Path) -> RepoSummary {
+    let branch = current_branch(root).unwrap_or_else(|| "HEAD".to_string());
+    let upstream = run_git_str(
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let (ahead, behind) = if upstream.is_some() {
+        run_git_str(root, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
+            .ok()
+            .and_then(|s| {
+                let mut parts = s.split_whitespace();
+                let a = parts.next()?.parse::<usize>().ok()?;
+                let b = parts.next()?.parse::<usize>().ok()?;
+                Some((a, b))
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    let mut staged_count = 0;
+    let mut unstaged_count = 0;
+    let mut untracked_count = 0;
+    let mut conflicted_count = 0;
+    if let Ok(bytes) = run_git(root, &["status", "--porcelain=v1", "-z", "-uall"]) {
+        for entry in parse_porcelain_v1_z(&bytes, false) {
+            if entry.status == FileStatus::Conflicted {
+                conflicted_count += 1;
+            } else {
+                match entry.stage {
+                    StageState::Staged => staged_count += 1,
+                    StageState::Partial => {
+                        staged_count += 1;
+                        unstaged_count += 1;
+                    }
+                    StageState::Unstaged => unstaged_count += 1,
+                    StageState::Untracked => untracked_count += 1,
+                    StageState::ReadOnly => {}
+                }
+            }
+        }
+    }
+
+    let head_subject = run_git_str(root, &["log", "-1", "--format=%s"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    RepoSummary {
+        branch,
+        upstream,
+        ahead,
+        behind,
+        staged_count,
+        unstaged_count,
+        untracked_count,
+        conflicted_count,
+        head_subject,
+    }
+}
+
+pub fn read_index_bytes(root: &Path, path: &str) -> Option<Vec<u8>> {
+    run_git(root, &["show", &format!(":{path}")]).ok()
+}
+
+pub fn index_mode(root: &Path, path: &str) -> Option<String> {
+    let out = run_git_str(root, &["ls-files", "--stage", "--", path]).ok()?;
+    let first = out.lines().next()?;
+    let mode = first.split_whitespace().next()?;
+    if mode.len() == 6 && mode.chars().all(|c| c.is_ascii_digit()) {
+        Some(mode.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn write_index_blob(
+    root: &Path,
+    path: &str,
+    content: Option<&[u8]>,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    let Some(bytes) = content else {
+        run_git(root, &["update-index", "--force-remove", "--", path])?;
+        return Ok(());
+    };
+
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn git hash-object: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| format!("failed to feed git hash-object: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git hash-object failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mode_str = mode
+        .map(String::from)
+        .or_else(|| index_mode(root, path))
+        .unwrap_or_else(|| "100644".to_string());
+    let cacheinfo = format!("{mode_str},{oid},{path}");
+    run_git(root, &["update-index", "--add", "--cacheinfo", &cacheinfo])?;
+    Ok(())
+}
+
+pub fn read_file_blobs(root: &Path, entry: &FileEntry) -> FileBlobs {
+    let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+    let head_bytes = if entry.status == FileStatus::Untracked {
+        None
+    } else {
+        run_git(root, &["show", &format!("HEAD:{left_path}")]).ok()
+    };
+    let index_bytes = read_index_bytes(root, &entry.path);
+    let full = root.join(&entry.path);
+    let worktree_bytes = std::fs::read(&full).ok();
+
+    let is_binary = head_bytes.as_deref().is_some_and(is_binary_bytes)
+        || index_bytes.as_deref().is_some_and(is_binary_bytes)
+        || worktree_bytes.as_deref().is_some_and(is_binary_bytes);
+
+    if is_binary {
+        return FileBlobs {
+            head: None,
+            index: None,
+            worktree: None,
+            is_binary: true,
+        };
+    }
+
+    FileBlobs {
+        head: head_bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
+        index: index_bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
+        worktree: worktree_bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
+        is_binary: false,
+    }
+}
+
+/// Stage or unstage a single hunk directly into the Git index via blob
+/// hashing, returning an undo snapshot.
+pub fn stage_hunk_undoable(
+    root: &Path,
+    entry: &FileEntry,
+    hunk: &Hunk,
+    unstage: bool,
+    opts: DiffOptions,
+) -> Result<(String, UndoEntry), String> {
+    if entry.stage == StageState::ReadOnly {
+        return Err("read-only review: staging disabled".to_string());
+    }
+    let before_index = read_index_bytes(root, &entry.path);
+    let before_mode = index_mode(root, &entry.path);
+
+    if entry.stage == StageState::Untracked {
+        if unstage {
+            return Err(format!("{} is untracked", entry.path));
+        }
+        run_git(root, &["add", "--", &entry.path])?;
+        let after_index = read_index_bytes(root, &entry.path);
+        let msg = format!("Staged untracked file {}", entry.path);
+        return Ok((
+            msg.clone(),
+            UndoEntry {
+                description: msg,
+                target: UndoTarget::GitIndexBlob {
+                    path: entry.path.clone(),
+                    before: before_index,
+                    after: after_index,
+                    before_mode,
+                },
+            },
+        ));
+    }
+
+    let blobs = read_file_blobs(root, entry);
+    if blobs.is_binary {
+        return Err("hunk staging is not supported for binary files".to_string());
+    }
+    let head_text = blobs.head.as_deref().unwrap_or("");
+    let index_text = blobs.index.as_deref().unwrap_or("");
+    let worktree_text = blobs.worktree.as_deref().unwrap_or("");
+
+    let updated = staging::apply_hunk_to_index_text(
+        head_text,
+        index_text,
+        worktree_text,
+        hunk,
+        unstage,
+        opts,
+    )?;
+
+    // If unstaging removed an added file completely back to empty when HEAD had no file,
+    // remove it from the index; otherwise write the new blob.
+    let remove_from_index = unstage && blobs.head.is_none() && updated.is_empty();
+    let after_bytes = if remove_from_index {
+        write_index_blob(root, &entry.path, None, None)?;
+        None
+    } else {
+        let bytes = updated.into_bytes();
+        write_index_blob(root, &entry.path, Some(&bytes), before_mode.as_deref())?;
+        Some(bytes)
+    };
+
+    let msg = if unstage {
+        format!("Unstaged hunk #{} in {}", hunk.index, entry.path)
+    } else {
+        format!("Staged hunk #{} in {}", hunk.index, entry.path)
+    };
+    Ok((
+        msg.clone(),
+        UndoEntry {
+            description: msg,
+            target: UndoTarget::GitIndexBlob {
+                path: entry.path.clone(),
+                before: before_index,
+                after: after_bytes,
+                before_mode,
+            },
+        },
+    ))
+}
+
+pub fn toggle_stage_file_undoable(
+    root: &Path,
+    entry: &FileEntry,
+) -> Result<(String, UndoEntry), String> {
+    let before = read_index_bytes(root, &entry.path);
+    let before_mode = index_mode(root, &entry.path);
+    let msg = toggle_stage_file(root, entry)?;
+    let after = read_index_bytes(root, &entry.path);
+    Ok((
+        msg.clone(),
+        UndoEntry {
+            description: msg,
+            target: UndoTarget::GitIndexBlob {
+                path: entry.path.clone(),
+                before,
+                after,
+                before_mode,
+            },
+        },
+    ))
+}
+
+/// Discard working-tree modifications for a tracked file back to HEAD/index.
+pub fn discard_file(root: &Path, entry: &FileEntry) -> Result<(String, UndoEntry), String> {
+    if entry.stage == StageState::ReadOnly {
+        return Err("read-only review: discard disabled".to_string());
+    }
+    if entry.status == FileStatus::Untracked {
+        return Err(format!(
+            "{} is untracked (use delete_untracked instead)",
+            entry.path
+        ));
+    }
+    let full = root.join(&entry.path);
+    let worktree_before = std::fs::read(&full).ok();
+    let index_before = read_index_bytes(root, &entry.path);
+    let index_before_mode = index_mode(root, &entry.path);
+
+    // Prefer restoring from HEAD if the file is staged-only, else restore worktree from index.
+    let touched_index = if entry.stage == StageState::Staged {
+        if run_git(root, &["restore", "--staged", "--worktree", "--", &entry.path]).is_err() {
+            run_git(root, &["checkout", "HEAD", "--", &entry.path])?;
+        }
+        true
+    } else {
+        if run_git(root, &["restore", "--worktree", "--", &entry.path]).is_err() {
+            run_git(root, &["checkout", "--", &entry.path])?;
+        }
+        false
+    };
+
+    let worktree_after = std::fs::read(&full).ok();
+    let msg = format!("Discarded changes in {}", entry.path);
+    let target = if touched_index {
+        let index_after = read_index_bytes(root, &entry.path);
+        UndoTarget::GitBoth {
+            path: entry.path.clone(),
+            index_before,
+            index_after,
+            index_before_mode,
+            worktree_before,
+            worktree_after,
+        }
+    } else {
+        UndoTarget::WorktreeFile {
+            path: entry.path.clone(),
+            before: worktree_before,
+            after: worktree_after,
+        }
+    };
+    Ok((msg.clone(), UndoEntry { description: msg, target }))
+}
+
+fn conflict_side_labels(root: &Path) -> (String, String) {
+    let git_dir = run_git_str(root, &["rev-parse", "--git-dir"])
+        .map(|s| {
+            let p = PathBuf::from(s.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                root.join(p)
+            }
+        })
+        .unwrap_or_else(|_| root.join(".git"));
+
+    let local = current_branch(root)
+        .map(|b| format!("LOCAL ({b})"))
+        .unwrap_or_else(|| "LOCAL (HEAD)".to_string());
+    let remote = if git_dir.join("MERGE_HEAD").exists() {
+        "REMOTE (MERGE_HEAD)".to_string()
+    } else if git_dir.join("REBASE_HEAD").exists() || git_dir.join("rebase-merge").exists() {
+        "REMOTE (REBASE)".to_string()
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        "REMOTE (CHERRY_PICK)".to_string()
+    } else {
+        "REMOTE".to_string()
+    };
+    (local, remote)
+}
+
+pub fn load_conflict(root: &Path, entry: &FileEntry) -> Result<ConflictBlobs, String> {
+    let (base, b_bin) = read_git_object(root, &format!(":1:{}", entry.path));
+    let (local, l_bin) = read_git_object(root, &format!(":2:{}", entry.path));
+    let (remote, r_bin) = read_git_object(root, &format!(":3:{}", entry.path));
+    let (worktree, w_bin) = read_file_lossy(&root.join(&entry.path));
+    let (local_label, remote_label) = conflict_side_labels(root);
+
+    Ok(ConflictBlobs {
+        path: entry.path.clone(),
+        base,
+        local,
+        remote,
+        worktree,
+        local_label,
+        remote_label,
+        is_binary: b_bin || l_bin || r_bin || w_bin,
+    })
+}
+
+pub fn save_resolved_conflict(
+    root: &Path,
+    path: &str,
+    content: &str,
+    stage: bool,
+) -> Result<String, String> {
+    let full = root.join(path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent dir for {}: {e}", full.display()))?;
+    }
+    std::fs::write(&full, content)
+        .map_err(|e| format!("failed to write {}: {e}", full.display()))?;
+    if stage {
+        run_git(root, &["add", "--", path])?;
+        Ok(format!("Resolved and staged {path}"))
+    } else {
+        Ok(format!("Saved resolution to {path}"))
+    }
 }

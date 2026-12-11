@@ -3,9 +3,10 @@
 use std::path::Path;
 use std::process::Command;
 
+use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, CommitInfo, DiffScope, FileEntry, FileStatus, LoadedDiff,
-    StageState,
+    is_binary_bytes, read_file_lossy, CommitInfo, ConflictBlobs, DiffScope, FileBlobs, FileEntry,
+    FileStatus, LoadedDiff, RepoSummary, StageState,
 };
 
 pub fn is_available() -> bool {
@@ -245,4 +246,232 @@ pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String, String>
         run_jj(root, &["commit", "-m", message])?;
         Ok("Committed @ with jj".to_string())
     }
+}
+
+pub fn head_commit_message(root: &Path) -> Result<String, String> {
+    let msg = run_jj_str(root, &["log", "-r", "@-", "--no-graph", "-T", "description"])?;
+    Ok(msg.trim_end_matches('\n').to_string())
+}
+
+pub fn summary(root: &Path) -> RepoSummary {
+    let branch = current_summary(root).unwrap_or_else(|| "@".to_string());
+    let head_subject = run_jj_str(
+        root,
+        &[
+            "log",
+            "-r",
+            "@",
+            "--no-graph",
+            "-T",
+            "description.first_line()",
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let mut unstaged_count = 0;
+    let mut conflicted_count = 0;
+    if let Ok(entries) = list_entries(root, &DiffScope::WorkingTree) {
+        unstaged_count = entries.len();
+    }
+    if let Ok(out) = run_jj_str(root, &["resolve", "--list"]) {
+        conflicted_count = out.lines().filter(|l| !l.trim().is_empty()).count();
+    }
+
+    RepoSummary {
+        branch,
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        staged_count: 0,
+        unstaged_count,
+        untracked_count: 0,
+        conflicted_count,
+        head_subject,
+    }
+}
+
+pub fn read_file_blobs(root: &Path, entry: &FileEntry) -> FileBlobs {
+    let (parent_text, p_bin) = jj_file_show(root, "@-", &entry.path);
+    let full = root.join(&entry.path);
+    let (wt_text, w_bin) = read_file_lossy(&full);
+    if p_bin || w_bin {
+        return FileBlobs {
+            head: None,
+            index: None,
+            worktree: None,
+            is_binary: true,
+        };
+    }
+    let parent_opt = (!parent_text.is_empty() || entry.status != FileStatus::Added).then_some(parent_text);
+    FileBlobs {
+        head: parent_opt.clone(),
+        index: parent_opt,
+        worktree: full.exists().then_some(wt_text),
+        is_binary: false,
+    }
+}
+
+pub fn discard_file(root: &Path, entry: &FileEntry) -> Result<(String, UndoEntry), String> {
+    let full = root.join(&entry.path);
+    let before = std::fs::read(&full).ok();
+    run_jj(root, &["restore", &entry.path])?;
+    let after = std::fs::read(&full).ok();
+    let msg = format!("Restored {} with jj", entry.path);
+    Ok((
+        msg.clone(),
+        UndoEntry {
+            description: msg,
+            target: UndoTarget::WorktreeFile {
+                path: entry.path.clone(),
+                before,
+                after,
+            },
+        },
+    ))
+}
+
+/// Parse standard jj diff-style or git-style conflict markers in `worktree`
+/// into `(base, local, remote)` strings. Falls back to `(parent, worktree, worktree)`
+/// if no markers are recognized.
+pub fn parse_conflict_markers(text: &str) -> Option<(String, String, String)> {
+    let mut base = String::new();
+    let mut local = String::new();
+    let mut remote = String::new();
+    let mut found = false;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Common,
+        JjDiff,
+        JjSide(usize),
+        GitLocal,
+        GitBase,
+        GitRemote,
+    }
+
+    let mut mode = Mode::Common;
+    let mut jj_side_idx = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let trimmed = raw_line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("<<<<<<<") {
+            found = true;
+            jj_side_idx = 0;
+            mode = if trimmed.contains("Conflict") {
+                Mode::JjSide(0)
+            } else {
+                Mode::GitLocal
+            };
+            continue;
+        }
+        if trimmed.starts_with(">>>>>>>") && mode != Mode::Common {
+            mode = Mode::Common;
+            continue;
+        }
+        match mode {
+            Mode::Common => {
+                base.push_str(raw_line);
+                local.push_str(raw_line);
+                remote.push_str(raw_line);
+            }
+            Mode::GitLocal => {
+                if trimmed.starts_with("|||||||") {
+                    mode = Mode::GitBase;
+                } else if trimmed.starts_with("=======") {
+                    mode = Mode::GitRemote;
+                } else {
+                    local.push_str(raw_line);
+                }
+            }
+            Mode::GitBase => {
+                if trimmed.starts_with("=======") {
+                    mode = Mode::GitRemote;
+                } else {
+                    base.push_str(raw_line);
+                }
+            }
+            Mode::GitRemote => {
+                remote.push_str(raw_line);
+            }
+            Mode::JjSide(side) => {
+                if trimmed.starts_with("%%%%%%%") {
+                    mode = Mode::JjDiff;
+                } else if trimmed.starts_with("+++++++") {
+                    jj_side_idx += 1;
+                    mode = Mode::JjSide(jj_side_idx);
+                } else if trimmed.starts_with("-------") {
+                    mode = Mode::JjSide(99); // base snapshot
+                } else if side == 99 {
+                    base.push_str(raw_line);
+                } else if side <= 1 {
+                    local.push_str(raw_line);
+                } else {
+                    remote.push_str(raw_line);
+                }
+            }
+            Mode::JjDiff => {
+                if trimmed.starts_with("+++++++") {
+                    jj_side_idx += 1;
+                    mode = Mode::JjSide(jj_side_idx);
+                } else if trimmed.starts_with("-------") {
+                    mode = Mode::JjSide(99);
+                } else if let Some(rest) = raw_line.strip_prefix('-') {
+                    base.push_str(rest);
+                    remote.push_str(rest);
+                } else if let Some(rest) = raw_line.strip_prefix('+') {
+                    local.push_str(rest);
+                } else if let Some(rest) = raw_line.strip_prefix(' ') {
+                    base.push_str(rest);
+                    local.push_str(rest);
+                    remote.push_str(rest);
+                }
+            }
+        }
+    }
+
+    found.then_some((base, local, remote))
+}
+
+pub fn load_conflict(root: &Path, entry: &FileEntry) -> Result<ConflictBlobs, String> {
+    let full = root.join(&entry.path);
+    let (worktree, is_binary) = read_file_lossy(&full);
+    if is_binary {
+        return Ok(ConflictBlobs {
+            path: entry.path.clone(),
+            base: String::new(),
+            local: String::new(),
+            remote: String::new(),
+            worktree,
+            local_label: "LOCAL (@)".to_string(),
+            remote_label: "REMOTE".to_string(),
+            is_binary: true,
+        });
+    }
+    let (base, local, remote) = parse_conflict_markers(&worktree).unwrap_or_else(|| {
+        let (parent, _) = jj_file_show(root, "@-", &entry.path);
+        (parent, worktree.clone(), worktree.clone())
+    });
+    Ok(ConflictBlobs {
+        path: entry.path.clone(),
+        base,
+        local,
+        remote,
+        worktree,
+        local_label: "LOCAL (side 1)".to_string(),
+        remote_label: "REMOTE (side 2)".to_string(),
+        is_binary: false,
+    })
+}
+
+pub fn save_resolved_conflict(root: &Path, path: &str, content: &str) -> Result<String, String> {
+    let full = root.join(path);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent dir for {}: {e}", full.display()))?;
+    }
+    std::fs::write(&full, content)
+        .map_err(|e| format!("failed to write {}: {e}", full.display()))?;
+    Ok(format!("Saved resolution to {path}"))
 }

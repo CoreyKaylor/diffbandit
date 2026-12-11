@@ -607,3 +607,365 @@ pub fn plan_simple_resolutions<S1: AsRef<str>, S2: AsRef<str>, S3: AsRef<str>, S
         not_simple,
     }
 }
+
+// --- Stateful 3-way MergeDocument reducer -----------------------------------
+
+/// Resolution status of one clustered conflict in a [`MergeDocument`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConflictChoice {
+    Unresolved,
+    Local,
+    Remote,
+    BothLocalFirst,
+    BothRemoteFirst,
+    SimpleResolved,
+    Manual,
+}
+
+impl ConflictChoice {
+    #[inline]
+    pub const fn is_resolved(self) -> bool {
+        !matches!(self, Self::Unresolved)
+    }
+}
+
+/// One clustered conflict tracked in live `result` coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConflictSlot {
+    pub index: usize,
+    pub base_start: usize,
+    pub base_count: usize,
+    pub result_start: usize,
+    pub result_count: usize,
+    pub base_lines: Vec<String>,
+    pub local_lines: Vec<String>,
+    pub remote_lines: Vec<String>,
+    pub choice: ConflictChoice,
+}
+
+/// Summary returned by [`MergeDocument::resolve_all_simple`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimpleResolveSummary {
+    pub resolved: usize,
+    pub skipped_already_resolved: usize,
+    pub remaining: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MergeSnapshot {
+    result_lines: Vec<String>,
+    slots: Vec<MergeConflictSlot>,
+}
+
+/// Stateful 3-way merge session model with undo/redo, conflict resolution
+/// actions, word-level IntelliJ simple-conflict resolution, and live left/right
+/// diff hunks for dual-connector rendering.
+#[derive(Debug, Clone)]
+pub struct MergeDocument {
+    pub base_lines: Vec<String>,
+    pub local_lines: Vec<String>,
+    pub remote_lines: Vec<String>,
+    pub result_lines: Vec<String>,
+    pub format: text::TextFormat,
+    pub diff_opts: DiffOptions,
+    pub regions: MergeRegions,
+    pub slots: Vec<MergeConflictSlot>,
+    undo_stack: Vec<MergeSnapshot>,
+    redo_stack: Vec<MergeSnapshot>,
+}
+
+impl MergeDocument {
+    /// Build a 3-way merge document starting from `base` with all
+    /// non-conflicting local and remote changes already applied cleanly.
+    pub fn new(base_text: &str, local_text: &str, remote_text: &str, diff_opts: DiffOptions) -> Self {
+        let (base_lines, base_fmt) = text::decode(base_text);
+        let (local_lines, local_fmt) = text::decode(local_text);
+        let (remote_lines, remote_fmt) = text::decode(remote_text);
+        let format = if !base_text.is_empty() {
+            base_fmt
+        } else if !local_text.is_empty() {
+            local_fmt
+        } else {
+            remote_fmt
+        };
+
+        let regions = build_regions(&base_lines, &local_lines, &remote_lines, diff_opts);
+        let mut result_lines = base_lines.clone();
+        // `regions.non_conflicting` is already sorted bottom-to-top.
+        for change in &regions.non_conflicting {
+            result_lines = text::replace_range(
+                &result_lines,
+                change.base_start,
+                change.base_count,
+                &change.replacement,
+            );
+        }
+
+        let clusters = cluster_conflicts(&regions.conflicts);
+        let mut slots = Vec::with_capacity(clusters.len());
+        for (index, cluster) in clusters.iter().enumerate() {
+            // Compute cumulative line delta of non-conflicting changes strictly
+            // preceding this cluster in base coordinates.
+            let mut offset: isize = 0;
+            for change in &regions.non_conflicting {
+                let c_end = if change.base_count == 0 {
+                    change.base_start
+                } else {
+                    change.base_start + change.base_count - 1
+                };
+                if c_end < cluster.start
+                    || (change.base_count == 0 && change.base_start < cluster.start)
+                {
+                    offset += change.replacement.len() as isize - change.base_count as isize;
+                }
+            }
+            let result_start = (cluster.start as isize + offset).max(0) as usize;
+            let base_part = text::copy_range(&base_lines, cluster.start, cluster.count);
+            let local_part = side_lines(
+                &base_lines,
+                &local_lines,
+                &regions.local_hunks,
+                cluster.start,
+                cluster.count,
+            )
+            .unwrap_or_else(|| {
+                cluster
+                    .indices
+                    .first()
+                    .map(|&i| regions.conflicts[i].local_replacement.clone())
+                    .unwrap_or_default()
+            });
+            let remote_part = side_lines(
+                &base_lines,
+                &remote_lines,
+                &regions.remote_hunks,
+                cluster.start,
+                cluster.count,
+            )
+            .unwrap_or_else(|| {
+                cluster
+                    .indices
+                    .first()
+                    .map(|&i| regions.conflicts[i].remote_replacement.clone())
+                    .unwrap_or_default()
+            });
+
+            slots.push(MergeConflictSlot {
+                index,
+                base_start: cluster.start,
+                base_count: cluster.count,
+                result_start,
+                result_count: cluster.count,
+                base_lines: base_part,
+                local_lines: local_part,
+                remote_lines: remote_part,
+                choice: ConflictChoice::Unresolved,
+            });
+        }
+
+        Self {
+            base_lines,
+            local_lines,
+            remote_lines,
+            result_lines,
+            format,
+            diff_opts,
+            regions,
+            slots,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn unresolved_count(&self) -> usize {
+        self.slots.iter().filter(|s| !s.choice.is_resolved()).count()
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        self.unresolved_count() == 0
+    }
+
+    pub fn result_text(&self) -> String {
+        text::encode(&self.result_lines, self.format)
+    }
+
+    /// Live hunks between the left (`local`) pane and the center (`result`) pane.
+    pub fn left_diff_hunks(&self) -> Vec<Hunk> {
+        compute_hunks_from_lines(&self.local_lines, &self.result_lines, self.diff_opts, None)
+    }
+
+    /// Live hunks between the center (`result`) pane and the right (`remote`) pane.
+    pub fn right_diff_hunks(&self) -> Vec<Hunk> {
+        compute_hunks_from_lines(&self.result_lines, &self.remote_lines, self.diff_opts, None)
+    }
+
+    fn push_undo(&mut self) {
+        self.undo_stack.push(MergeSnapshot {
+            result_lines: self.result_lines.clone(),
+            slots: self.slots.clone(),
+        });
+        if self.undo_stack.len() > 64 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn apply_slot_inner(
+        &mut self,
+        slot_idx: usize,
+        replacement: &[String],
+        choice: ConflictChoice,
+    ) -> bool {
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        let old_start = slot.result_start;
+        let old_count = slot.result_count;
+        let new_count = replacement.len();
+        let delta = new_count as isize - old_count as isize;
+
+        self.result_lines =
+            text::replace_range(&self.result_lines, old_start, old_count, replacement);
+
+        let new_start = match (old_count == 0, new_count == 0) {
+            (true, false) => old_start + 1,
+            (false, true) => old_start.saturating_sub(1),
+            _ => old_start,
+        };
+
+        if let Some(slot) = self.slots.get_mut(slot_idx) {
+            slot.result_start = new_start;
+            slot.result_count = new_count;
+            slot.choice = choice;
+        }
+        for s in self.slots.iter_mut().skip(slot_idx + 1) {
+            s.result_start = (s.result_start as isize + delta).max(0) as usize;
+        }
+        true
+    }
+
+    pub fn accept_local(&mut self, slot_idx: usize) -> bool {
+        let Some(rep) = self.slots.get(slot_idx).map(|s| s.local_lines.clone()) else {
+            return false;
+        };
+        self.push_undo();
+        self.apply_slot_inner(slot_idx, &rep, ConflictChoice::Local)
+    }
+
+    pub fn accept_remote(&mut self, slot_idx: usize) -> bool {
+        let Some(rep) = self.slots.get(slot_idx).map(|s| s.remote_lines.clone()) else {
+            return false;
+        };
+        self.push_undo();
+        self.apply_slot_inner(slot_idx, &rep, ConflictChoice::Remote)
+    }
+
+    pub fn accept_both(&mut self, slot_idx: usize, local_first: bool) -> bool {
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        let mut rep = Vec::with_capacity(slot.local_lines.len() + slot.remote_lines.len());
+        if local_first {
+            rep.extend(slot.local_lines.iter().cloned());
+            rep.extend(slot.remote_lines.iter().cloned());
+        } else {
+            rep.extend(slot.remote_lines.iter().cloned());
+            rep.extend(slot.local_lines.iter().cloned());
+        }
+        let choice = if local_first {
+            ConflictChoice::BothLocalFirst
+        } else {
+            ConflictChoice::BothRemoteFirst
+        };
+        self.push_undo();
+        self.apply_slot_inner(slot_idx, &rep, choice)
+    }
+
+    pub fn reset_conflict(&mut self, slot_idx: usize) -> bool {
+        let Some(rep) = self.slots.get(slot_idx).map(|s| s.base_lines.clone()) else {
+            return false;
+        };
+        self.push_undo();
+        self.apply_slot_inner(slot_idx, &rep, ConflictChoice::Unresolved)
+    }
+
+    /// Attempt IntelliJ word-level simple resolution on a single conflict slot.
+    pub fn resolve_simple(&mut self, slot_idx: usize, opts: SimpleResolveOptions) -> bool {
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        let Some(rep) = resolve_lines(&slot.base_lines, &slot.local_lines, &slot.remote_lines, opts)
+        else {
+            return false;
+        };
+        self.push_undo();
+        self.apply_slot_inner(slot_idx, &rep, ConflictChoice::SimpleResolved)
+    }
+
+    /// Attempt IntelliJ word-level simple resolution on every currently
+    /// unresolved conflict slot as a single undoable step.
+    pub fn resolve_all_simple(&mut self, opts: SimpleResolveOptions) -> SimpleResolveSummary {
+        let mut planned: Vec<(usize, Vec<String>)> = Vec::new();
+        let mut skipped = 0;
+        let mut remaining = 0;
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.choice.is_resolved() {
+                skipped += 1;
+                continue;
+            }
+            if let Some(rep) =
+                resolve_lines(&slot.base_lines, &slot.local_lines, &slot.remote_lines, opts)
+            {
+                planned.push((idx, rep));
+            } else {
+                remaining += 1;
+            }
+        }
+
+        let resolved = planned.len();
+        if resolved > 0 {
+            self.push_undo();
+            // Apply in index order (`apply_slot_inner` adjusts all later slots).
+            for (idx, rep) in planned {
+                self.apply_slot_inner(idx, &rep, ConflictChoice::SimpleResolved);
+            }
+        }
+
+        SimpleResolveSummary {
+            resolved,
+            skipped_already_resolved: skipped,
+            remaining,
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(MergeSnapshot {
+            result_lines: std::mem::replace(&mut self.result_lines, prev.result_lines),
+            slots: std::mem::replace(&mut self.slots, prev.slots),
+        });
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(MergeSnapshot {
+            result_lines: std::mem::replace(&mut self.result_lines, next.result_lines),
+            slots: std::mem::replace(&mut self.slots, next.slots),
+        });
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+}
