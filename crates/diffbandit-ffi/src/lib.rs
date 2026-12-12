@@ -11,14 +11,17 @@ use diffbandit_diff::merge::{resolve_text, SimpleResolveOptions};
 use diffbandit_diff::smart_align;
 use diffbandit_diff::{
     changed_spans, compute_hunks, compute_hunks_from_lines, DiffOptions, EolFlags, Hunk, HunkKind,
+    HunkSide,
 };
 use diffbandit_gfx::kitty;
 use diffbandit_gfx::{
-    render_ribbons, srgb_to_display_p3, CellSize, ImageColorspace, InsertionLineSpec, RenderSpec,
-    Rgb, Ribbon, RibbonColors, RibbonPalette,
+    compute_graph_layout, line_for_pixel_y, pressure_core_width_for_hunks, render_graph_cells,
+    render_graph_rgba, render_minimap, render_ribbons, srgb_to_display_p3, CellSize, GraphCommit,
+    GraphPalette, GraphRenderSpec, ImageColorspace, InsertionLineSpec, MinimapMark, MinimapPalette,
+    MinimapSpec, RenderSpec, Rgb, Ribbon, RibbonColors, RibbonPalette,
 };
 
-pub const DB_ABI_VERSION: u32 = 1;
+pub const DB_ABI_VERSION: u32 = 2;
 
 pub const DB_HUNK_ADD: u32 = 0;
 pub const DB_HUNK_DELETE: u32 = 1;
@@ -889,6 +892,425 @@ pub unsafe extern "C" fn db_bytes_result_free(result: *mut DbBytesResult) {
     }
 }
 
+// ============================================================================
+// Pixel-Resolution Overview Minimap FFI
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbMinimapMark {
+    pub kind: u32,
+    pub start_line: u32,
+    pub line_count: u32,
+    pub active: u8,
+    pub _pad: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbMinimapSpec {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub total_lines: u32,
+    pub cursor_line: u32, // 0 = no cursor indicator
+    pub viewport_top: f64,
+    pub viewport_lines: f64,
+    pub track_bg: DbRgb,
+    pub add: DbRgb,
+    pub delete: DbRgb,
+    pub change: DbRgb,
+    pub active_border: DbRgb,
+    pub viewport_fill: DbRgb,
+    pub viewport_border: DbRgb,
+    pub cursor: DbRgb,
+    pub has_track_bg: u8,
+    pub display_p3: u8,
+    pub _pad: [u8; 2],
+}
+
+/// Rasterize a pixel-resolution overview minimap into RGBA bytes.
+///
+/// # Safety
+/// `spec` must be non-null; if `marks_len > 0`, `marks` must be valid for
+/// reads of `marks_len` entries. Free with [`db_bytes_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_render_minimap_rgba(
+    marks: *const DbMinimapMark,
+    marks_len: usize,
+    spec: *const DbMinimapSpec,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let mark_vec = if marks_len == 0 {
+            Vec::new()
+        } else if marks.is_null() {
+            return ptr::null_mut();
+        } else {
+            slice::from_raw_parts(marks, marks_len)
+                .iter()
+                .map(|m| MinimapMark {
+                    kind: decode_kind(m.kind),
+                    start_line: m.start_line as usize,
+                    line_count: m.line_count as usize,
+                    active: m.active != 0,
+                })
+                .collect()
+        };
+        let s = &*spec;
+        let cs = if s.display_p3 != 0 {
+            ImageColorspace::DisplayP3
+        } else {
+            ImageColorspace::Srgb
+        };
+        let pal = MinimapPalette {
+            track_bg: (s.has_track_bg != 0).then(|| s.track_bg.into()),
+            add: s.add.into(),
+            delete: s.delete.into(),
+            change: s.change.into(),
+            active_border: s.active_border.into(),
+            viewport_fill: s.viewport_fill.into(),
+            viewport_border: s.viewport_border.into(),
+            cursor: s.cursor.into(),
+        }
+        .convert(cs);
+        let mspec = MinimapSpec {
+            cols: s.cols,
+            rows: s.rows,
+            cell: CellSize::new(s.cell_w, s.cell_h),
+            total_lines: (s.total_lines as usize).max(1),
+            viewport_top: s.viewport_top,
+            viewport_lines: s.viewport_lines,
+            cursor_line: (s.cursor_line > 0).then_some(s.cursor_line as usize),
+            palette: pal,
+        };
+        let img = render_minimap(&mark_vec, &mspec);
+        pack_bytes(img.pixels, img.width, img.height)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Convert a pixel y-coordinate inside a minimap back to a 1-based line number.
+#[no_mangle]
+pub extern "C" fn db_minimap_line_for_pixel_y(
+    py: u32,
+    height_px: u32,
+    total_lines: u32,
+) -> u32 {
+    line_for_pixel_y(py, height_px, total_lines as usize) as u32
+}
+
+// ============================================================================
+// Commit & Branch Graph (Kitty Bezier RGBA + Connected Box-Drawing Cells) FFI
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbGraphCommit {
+    pub hash: DbSlice,
+    pub parents: *const DbSlice,
+    pub parents_len: usize,
+    pub is_head: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbGraphRenderSpec {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub start_row: u32,
+    /// 0-based visible row index (`u32::MAX` = none selected).
+    pub selected_row: u32,
+    pub bg: DbRgb,
+    pub selected_bg: DbRgb,
+    pub head_core: DbRgb,
+    pub lane_colors: [DbRgb; 8],
+    pub display_p3: u8,
+    pub _pad: [u8; 3],
+}
+
+#[repr(C)]
+pub struct DbGraphCellsRow {
+    pub text_ptr: *const u8,
+    pub text_len: usize,
+    /// Per-column color index (`0..=7` = lane color, `254` = HEAD gold, `255` = blank).
+    pub cell_colors: *const u8,
+    pub cell_colors_len: usize,
+    pub lane: u32,
+    pub color: u32,
+    pub is_head: u8,
+    pub is_merge: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+pub struct DbGraphCellsResult {
+    pub max_lanes: u32,
+    pub _pad: u32,
+    pub rows: *const DbGraphCellsRow,
+    pub rows_len: usize,
+}
+
+#[repr(C)]
+struct OwnedGraphCellsResult {
+    public: DbGraphCellsResult,
+    _rows: Vec<DbGraphCellsRow>,
+    _texts: Vec<String>,
+    _colors: Vec<Vec<u8>>,
+}
+
+unsafe fn decode_graph_commits(
+    commits: *const DbGraphCommit,
+    len: usize,
+) -> Option<Vec<GraphCommit>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if commits.is_null() {
+        return None;
+    }
+    let slice = slice::from_raw_parts(commits, len);
+    let mut out = Vec::with_capacity(len);
+    for c in slice {
+        let hash = if c.hash.len == 0 {
+            String::new()
+        } else if c.hash.ptr.is_null() {
+            return None;
+        } else {
+            String::from_utf8_lossy(slice::from_raw_parts(c.hash.ptr, c.hash.len)).into_owned()
+        };
+        let mut parents = Vec::with_capacity(c.parents_len);
+        if c.parents_len > 0 {
+            if c.parents.is_null() {
+                return None;
+            }
+            for p in slice::from_raw_parts(c.parents, c.parents_len) {
+                if p.len > 0 && !p.ptr.is_null() {
+                    parents.push(
+                        String::from_utf8_lossy(slice::from_raw_parts(p.ptr, p.len)).into_owned(),
+                    );
+                }
+            }
+        }
+        out.push(GraphCommit {
+            hash,
+            parents,
+            is_head: c.is_head != 0,
+        });
+    }
+    Some(out)
+}
+
+/// Compute topological commit-graph layout and rasterize a visible window of
+/// rows into anti-aliased cubic-bezier RGBA pixels.
+///
+/// # Safety
+/// `spec` must be non-null; if `commits_len > 0`, `commits` and all nested
+/// slices must be valid for reads. Free with [`db_bytes_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_render_graph_rgba(
+    commits: *const DbGraphCommit,
+    commits_len: usize,
+    spec: *const DbGraphRenderSpec,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let Some(gc) = decode_graph_commits(commits, commits_len) else {
+            return ptr::null_mut();
+        };
+        let s = &*spec;
+        let layout = compute_graph_layout(&gc);
+        let start = (s.start_row as usize).min(layout.rows.len());
+        let end = start.saturating_add(s.rows as usize).min(layout.rows.len());
+        let vis = &layout.rows[start..end];
+        let cs = if s.display_p3 != 0 {
+            ImageColorspace::DisplayP3
+        } else {
+            ImageColorspace::Srgb
+        };
+        let mut lane_colors = [Rgb::default(); 8];
+        for (dst, &src) in lane_colors.iter_mut().zip(s.lane_colors.iter()) {
+            *dst = src.into();
+        }
+        let palette = GraphPalette {
+            bg: s.bg.into(),
+            selected_bg: s.selected_bg.into(),
+            head_core: s.head_core.into(),
+            lane_colors,
+        }
+        .convert(cs);
+        let rspec = GraphRenderSpec {
+            cols: s.cols,
+            rows: vis.len() as u32,
+            cell: CellSize::new(s.cell_w, s.cell_h),
+            max_lanes: layout.max_lanes,
+            selected_row: (s.selected_row != u32::MAX).then_some(s.selected_row as usize),
+            palette,
+        };
+        let img = render_graph_rgba(vis, &rspec);
+        pack_bytes(img.pixels, img.width, img.height)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Compute topological commit-graph layout and render connected Unicode
+/// box-drawing rows (`◉─╮`, `◎─┼─╮`, `├─┼─●`, `●─╯`) with per-column color IDs.
+///
+/// If `cols == 0`, automatically uses `(max_lanes.max(1) * 2).clamp(4, 16)`.
+///
+/// # Safety
+/// If `commits_len > 0`, `commits` and all nested slices must be valid for
+/// reads. Free with [`db_graph_cells_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_render_graph_cells(
+    commits: *const DbGraphCommit,
+    commits_len: usize,
+    cols: u32,
+) -> *mut DbGraphCellsResult {
+    catch_unwind(|| {
+        let Some(gc) = decode_graph_commits(commits, commits_len) else {
+            return ptr::null_mut();
+        };
+        let layout = compute_graph_layout(&gc);
+        let width = if cols == 0 {
+            (layout.max_lanes.max(1) * 2).clamp(4, 16)
+        } else {
+            cols as usize
+        };
+
+        let mut texts = Vec::with_capacity(layout.rows.len());
+        let mut color_vecs = Vec::with_capacity(layout.rows.len());
+        for row in &layout.rows {
+            let cells = render_graph_cells(row, width);
+            let mut text = String::with_capacity(width * 3);
+            let mut col_ids = Vec::with_capacity(width);
+            let node_col = row.lane * 2;
+            for (ci, (ch, c_opt)) in cells.into_iter().enumerate() {
+                text.push(ch);
+                let code = if ci == node_col && row.is_head {
+                    254u8
+                } else if let Some(cid) = c_opt {
+                    (cid % 8) as u8
+                } else {
+                    255u8
+                };
+                col_ids.push(code);
+            }
+            texts.push(text);
+            color_vecs.push(col_ids);
+        }
+
+        let mut rows = Vec::with_capacity(layout.rows.len());
+        for ((row, text), cvec) in layout
+            .rows
+            .iter()
+            .zip(texts.iter())
+            .zip(color_vecs.iter())
+        {
+            rows.push(DbGraphCellsRow {
+                text_ptr: text.as_ptr(),
+                text_len: text.len(),
+                cell_colors: cvec.as_ptr(),
+                cell_colors_len: cvec.len(),
+                lane: row.lane as u32,
+                color: (row.color % 8) as u32,
+                is_head: u8::from(row.is_head),
+                is_merge: u8::from(row.is_merge),
+                _pad: [0; 2],
+            });
+        }
+
+        let owned = Box::new(OwnedGraphCellsResult {
+            public: DbGraphCellsResult {
+                max_lanes: layout.max_lanes as u32,
+                _pad: 0,
+                rows: rows.as_ptr(),
+                rows_len: rows.len(),
+            },
+            _rows: rows,
+            _texts: texts,
+            _colors: color_vecs,
+        });
+        Box::into_raw(owned) as *mut DbGraphCellsResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbGraphCellsResult`] returned by [`db_render_graph_cells`].
+///
+/// # Safety
+/// `result` must be null or a pointer previously returned by
+/// [`db_render_graph_cells`] that has not yet been freed.
+#[no_mangle]
+pub unsafe extern "C" fn db_graph_cells_result_free(result: *mut DbGraphCellsResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedGraphCellsResult));
+        });
+    }
+}
+
+// ============================================================================
+// Cell Connector Pressure Width Sizer FFI
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbSimpleHunk {
+    pub index: u32,
+    pub kind: u32,
+    pub left_start: u32,
+    pub left_count: u32,
+    pub right_start: u32,
+    pub right_count: u32,
+}
+
+/// Compute document-stable connector core width from diff hunks and viewport
+/// height (`viewport_rows == 0` disables scroll-stacking pressure).
+///
+/// # Safety
+/// If `hunks_len > 0`, `hunks` must be valid for reads of `hunks_len` entries.
+#[no_mangle]
+pub unsafe extern "C" fn db_pressure_core_width(
+    hunks: *const DbSimpleHunk,
+    hunks_len: usize,
+    min_width: u32,
+    max_width: u32,
+    viewport_rows: u32,
+) -> u32 {
+    catch_unwind(|| {
+        let hunk_vec = if hunks_len == 0 {
+            Vec::new()
+        } else if hunks.is_null() {
+            return min_width.max(3);
+        } else {
+            slice::from_raw_parts(hunks, hunks_len)
+                .iter()
+                .map(|h| Hunk {
+                    index: h.index as usize,
+                    kind: decode_kind(h.kind),
+                    left: HunkSide::new(h.left_start as usize, h.left_count as usize),
+                    right: HunkSide::new(h.right_start as usize, h.right_count as usize),
+                    sub_hunks: None,
+                    inner_spans: None,
+                    eol_change: false,
+                })
+                .collect()
+        };
+        let vp = (viewport_rows > 0).then_some(viewport_rows as usize);
+        pressure_core_width_for_hunks(&hunk_vec, min_width as usize, max_width as usize, vp) as u32
+    })
+    .unwrap_or(min_width.max(3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +1362,162 @@ mod tests {
             let out = std::str::from_utf8(slice::from_raw_parts((*res).ptr, (*res).len)).unwrap();
             assert_eq!(out, "bar(a, b, c)");
             db_resolve_result_free(res);
+        }
+    }
+
+    #[test]
+    fn ffi_minimap_graph_and_pressure_width() {
+        unsafe {
+            // 1. Minimap RGBA + pixel hit-test.
+            let marks = [DbMinimapMark {
+                kind: DB_HUNK_ADD,
+                start_line: 10,
+                line_count: 5,
+                active: 1,
+                _pad: [0; 3],
+            }];
+            let mspec = DbMinimapSpec {
+                cols: 1,
+                rows: 10,
+                cell_w: 10,
+                cell_h: 20,
+                total_lines: 100,
+                cursor_line: 12,
+                viewport_top: 1.0,
+                viewport_lines: 25.0,
+                track_bg: Rgb::from_hex(0x181825).into(),
+                add: Rgb::from_hex(0xa6e3a1).into(),
+                delete: Rgb::from_hex(0xf38ba8).into(),
+                change: Rgb::from_hex(0x89b4fa).into(),
+                active_border: Rgb::from_hex(0xf9e2af).into(),
+                viewport_fill: Rgb::from_hex(0xcdd6f4).into(),
+                viewport_border: Rgb::from_hex(0x7f849c).into(),
+                cursor: Rgb::from_hex(0xf5e0dc).into(),
+                has_track_bg: 0,
+                display_p3: 0,
+                _pad: [0; 2],
+            };
+            let mm = db_render_minimap_rgba(marks.as_ptr(), marks.len(), &mspec);
+            assert!(!mm.is_null());
+            assert_eq!((*mm).width_px, 10);
+            assert_eq!((*mm).height_px, 200);
+            assert_eq!((*mm).len, 10 * 200 * 4);
+            db_bytes_result_free(mm);
+            assert_eq!(db_minimap_line_for_pixel_y(100, 200, 100), 51);
+
+            // 2. Graph cells + Graph RGBA.
+            let h_m = b"M";
+            let h_b = b"B";
+            let h_a = b"A";
+            let h_base = b"Base";
+            let m_parents = [
+                DbSlice {
+                    ptr: h_a.as_ptr(),
+                    len: h_a.len(),
+                },
+                DbSlice {
+                    ptr: h_b.as_ptr(),
+                    len: h_b.len(),
+                },
+            ];
+            let base_parent = [DbSlice {
+                ptr: h_base.as_ptr(),
+                len: h_base.len(),
+            }];
+            let commits = [
+                DbGraphCommit {
+                    hash: DbSlice {
+                        ptr: h_m.as_ptr(),
+                        len: h_m.len(),
+                    },
+                    parents: m_parents.as_ptr(),
+                    parents_len: m_parents.len(),
+                    is_head: 1,
+                    _pad: [0; 7],
+                },
+                DbGraphCommit {
+                    hash: DbSlice {
+                        ptr: h_b.as_ptr(),
+                        len: h_b.len(),
+                    },
+                    parents: base_parent.as_ptr(),
+                    parents_len: 1,
+                    is_head: 0,
+                    _pad: [0; 7],
+                },
+                DbGraphCommit {
+                    hash: DbSlice {
+                        ptr: h_a.as_ptr(),
+                        len: h_a.len(),
+                    },
+                    parents: base_parent.as_ptr(),
+                    parents_len: 1,
+                    is_head: 0,
+                    _pad: [0; 7],
+                },
+                DbGraphCommit {
+                    hash: DbSlice {
+                        ptr: h_base.as_ptr(),
+                        len: h_base.len(),
+                    },
+                    parents: ptr::null(),
+                    parents_len: 0,
+                    is_head: 0,
+                    _pad: [0; 7],
+                },
+            ];
+            let gcells = db_render_graph_cells(commits.as_ptr(), commits.len(), 4);
+            assert!(!gcells.is_null());
+            assert_eq!((*gcells).max_lanes, 2);
+            assert_eq!((*gcells).rows_len, 4);
+            let r0 = &*(*gcells).rows;
+            let s0 = std::str::from_utf8(slice::from_raw_parts(r0.text_ptr, r0.text_len)).unwrap();
+            assert_eq!(s0, "◉─╮ ");
+            let c0 = slice::from_raw_parts(r0.cell_colors, r0.cell_colors_len);
+            assert_eq!(c0[0], 254); // HEAD gold marker
+            db_graph_cells_result_free(gcells);
+
+            let pal = GraphPalette::dark_default();
+            let mut lc = [DbRgb {
+                r: 0,
+                g: 0,
+                b: 0,
+                _pad: 0,
+            }; 8];
+            for (d, s) in lc.iter_mut().zip(pal.lane_colors.iter()) {
+                *d = (*s).into();
+            }
+            let gspec = DbGraphRenderSpec {
+                cols: 4,
+                rows: 4,
+                cell_w: 10,
+                cell_h: 20,
+                start_row: 0,
+                selected_row: 0,
+                bg: pal.bg.into(),
+                selected_bg: pal.selected_bg.into(),
+                head_core: pal.head_core.into(),
+                lane_colors: lc,
+                display_p3: 0,
+                _pad: [0; 3],
+            };
+            let grgba = db_render_graph_rgba(commits.as_ptr(), commits.len(), &gspec);
+            assert!(!grgba.is_null());
+            assert_eq!((*grgba).width_px, 40);
+            assert_eq!((*grgba).height_px, 80);
+            db_bytes_result_free(grgba);
+
+            // 3. Pressure core width.
+            let sh = [DbSimpleHunk {
+                index: 1,
+                kind: DB_HUNK_ADD,
+                left_start: 2,
+                left_count: 0,
+                right_start: 3,
+                right_count: 4,
+            }];
+            let w = db_pressure_core_width(sh.as_ptr(), sh.len(), 3, 24, 20);
+            assert!((5..=24).contains(&w));
         }
     }
 }

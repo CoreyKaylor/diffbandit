@@ -1,4 +1,4 @@
-/* DiffBandit C ABI header (ABI version 1)
+/* DiffBandit C ABI header (ABI version 2)
  * Licensed under the Apache License, Version 2.0.
  */
 #ifndef DIFFBANDIT_H
@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define DB_ABI_VERSION 1u
+#define DB_ABI_VERSION 2u
 
 /* HunkKind numeric codes */
 #define DB_HUNK_ADD    0u
@@ -238,6 +238,123 @@ DbBytesResult *db_render_ribbons_kitty(
 DbBytesResult *db_zlib_compress(const uint8_t *ptr, size_t len);
 
 void db_bytes_result_free(DbBytesResult *result);
+
+/* --- Pixel-Resolution Overview Minimap --- */
+
+typedef struct {
+    uint32_t kind;
+    uint32_t start_line;
+    uint32_t line_count;
+    uint8_t active;
+    uint8_t _pad[3];
+} DbMinimapMark;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cell_w;
+    uint32_t cell_h;
+    uint32_t total_lines;
+    uint32_t cursor_line; /* 0 = no cursor indicator */
+    double viewport_top;
+    double viewport_lines;
+    DbRgb track_bg;
+    DbRgb add;
+    DbRgb delete_;
+    DbRgb change;
+    DbRgb active_border;
+    DbRgb viewport_fill;
+    DbRgb viewport_border;
+    DbRgb cursor;
+    uint8_t has_track_bg;
+    uint8_t display_p3;
+    uint8_t _pad[2];
+} DbMinimapSpec;
+
+DbBytesResult *db_render_minimap_rgba(
+    const DbMinimapMark *marks,
+    size_t marks_len,
+    const DbMinimapSpec *spec
+);
+
+uint32_t db_minimap_line_for_pixel_y(uint32_t py, uint32_t height_px, uint32_t total_lines);
+
+/* --- Commit & Branch Graph (Bezier RGBA + Box-Drawing Cells) --- */
+
+typedef struct {
+    DbSlice hash;
+    const DbSlice *parents;
+    size_t parents_len;
+    uint8_t is_head;
+    uint8_t _pad[7];
+} DbGraphCommit;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cell_w;
+    uint32_t cell_h;
+    uint32_t start_row;
+    uint32_t selected_row; /* UINT32_MAX = none */
+    DbRgb bg;
+    DbRgb selected_bg;
+    DbRgb head_core;
+    DbRgb lane_colors[8];
+    uint8_t display_p3;
+    uint8_t _pad[3];
+} DbGraphRenderSpec;
+
+typedef struct {
+    const uint8_t *text_ptr;
+    size_t text_len;
+    const uint8_t *cell_colors; /* 0..7 = lane color, 254 = HEAD, 255 = blank */
+    size_t cell_colors_len;
+    uint32_t lane;
+    uint32_t color;
+    uint8_t is_head;
+    uint8_t is_merge;
+    uint8_t _pad[2];
+} DbGraphCellsRow;
+
+typedef struct {
+    uint32_t max_lanes;
+    uint32_t _pad;
+    const DbGraphCellsRow *rows;
+    size_t rows_len;
+} DbGraphCellsResult;
+
+DbBytesResult *db_render_graph_rgba(
+    const DbGraphCommit *commits,
+    size_t commits_len,
+    const DbGraphRenderSpec *spec
+);
+
+DbGraphCellsResult *db_render_graph_cells(
+    const DbGraphCommit *commits,
+    size_t commits_len,
+    uint32_t cols
+);
+
+void db_graph_cells_result_free(DbGraphCellsResult *result);
+
+/* --- Cell Connector Pressure Width --- */
+
+typedef struct {
+    uint32_t index;
+    uint32_t kind;
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+} DbSimpleHunk;
+
+uint32_t db_pressure_core_width(
+    const DbSimpleHunk *hunks,
+    size_t hunks_len,
+    uint32_t min_width,
+    uint32_t max_width,
+    uint32_t viewport_rows
+);
 
 #ifdef __cplusplus
 }
