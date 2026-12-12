@@ -11,6 +11,7 @@ mod merge_view;
 mod ops_view;
 mod panel_tree;
 mod rebase_view;
+mod reflog_view;
 mod screen;
 mod scroll;
 mod search;

@@ -2326,3 +2326,126 @@ pub fn execute_interactive_rebase(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     res
 }
+
+// ---------------------------------------------------------------------------
+// Git Reflog / Time Machine (`git reflog`, delta vs HEAD, rescue branch)
+
+/// Create a non-destructive branch pointing at `rev` without moving `HEAD`.
+pub fn create_branch_at(root: &Path, name: &str, rev: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("branch name cannot be empty".to_string());
+    }
+    run_git(root, &["branch", trimmed, rev])?;
+    let short = short_commit(root, rev).unwrap_or_else(|| rev.to_string());
+    Ok(format!("Created rescue branch {trimmed} at {short}"))
+}
+
+pub fn list_reflog(root: &Path, limit: usize) -> Result<Vec<crate::ReflogEntry>, String> {
+    let lim = format!("-n{limit}");
+    let out = run_git_str(
+        root,
+        &[
+            "reflog",
+            "show",
+            &lim,
+            "--format=%gd%x1f%H%x1f%h%x1f%gs%x1f%ct%x1f%an%x1f%ai%x1f%s%x1e",
+        ],
+    )?;
+    let mut entries = Vec::new();
+    for (idx, rec) in out.split('\x1e').enumerate() {
+        let rec = rec.trim_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = rec.split('\x1f').collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        let action_text = parts[3].trim().to_string();
+        let age = parts[4]
+            .trim()
+            .parse::<i64>()
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        entries.push(crate::ReflogEntry {
+            selector: parts[0].trim().to_string(),
+            hash: parts[1].trim().to_string(),
+            short_hash: parts[2].trim().to_string(),
+            action_kind: crate::ReflogActionKind::classify(&action_text),
+            action_text,
+            age,
+            author: parts[5].trim().to_string(),
+            date: parts[6].trim().to_string(),
+            subject: parts[7].trim().to_string(),
+            is_current: idx == 0,
+        });
+    }
+    Ok(entries)
+}
+
+fn diff_range_file_stats(root: &Path, left: &str, right: &str) -> Vec<CommitFileStat> {
+    let status_bytes = run_git(
+        root,
+        &["diff", "--name-status", "-z", "-M", left, right],
+    )
+    .unwrap_or_default();
+    let numstat_str = run_git_str(root, &["diff", "--numstat", "-M", left, right]).unwrap_or_default();
+    let status_entries = parse_name_status_z(&status_bytes);
+    let mut num_by_path: std::collections::HashMap<String, (usize, usize, bool)> =
+        std::collections::HashMap::new();
+    for line in numstat_str.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 3 {
+            let is_bin = cols[0] == "-" || cols[1] == "-";
+            let add = cols[0].parse::<usize>().unwrap_or(0);
+            let del = cols[1].parse::<usize>().unwrap_or(0);
+            num_by_path.insert(cols[2].to_string(), (add, del, is_bin));
+        }
+    }
+    status_entries
+        .into_iter()
+        .map(|e| {
+            let (added, removed, is_binary) =
+                num_by_path.get(&e.path).copied().unwrap_or((0, 0, false));
+            CommitFileStat {
+                status: e.status.code(),
+                path: e.path,
+                old_path: e.old_path,
+                added,
+                removed,
+                is_binary,
+            }
+        })
+        .collect()
+}
+
+pub fn reflog_details(
+    root: &Path,
+    entry: &crate::ReflogEntry,
+) -> Result<crate::ReflogDetails, String> {
+    let head_hash = run_git_str(root, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let is_same_as_head = !head_hash.is_empty() && head_hash == entry.hash;
+    let delta_vs_head = if is_same_as_head {
+        Vec::new()
+    } else {
+        diff_range_file_stats(root, "HEAD", &entry.hash)
+    };
+    let commit_files = commit_details(root, &entry.hash)
+        .map(|d| d.files)
+        .unwrap_or_default();
+    Ok(crate::ReflogDetails {
+        selector: entry.selector.clone(),
+        hash: entry.hash.clone(),
+        short_hash: entry.short_hash.clone(),
+        action_text: entry.action_text.clone(),
+        author: entry.author.clone(),
+        date: entry.date.clone(),
+        subject: entry.subject.clone(),
+        is_same_as_head,
+        delta_vs_head,
+        commit_files,
+    })
+}

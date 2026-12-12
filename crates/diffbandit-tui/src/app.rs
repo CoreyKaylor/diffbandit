@@ -32,6 +32,7 @@ use crate::merge_view::{MergePane, MergeView};
 use crate::ops_view::{OpsFocus, OpsView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::rebase_view::{RebaseFocus, RebaseView};
+use crate::reflog_view::{ReflogFocus, ReflogView};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
 use crate::search::{SearchMatch, SearchOrigin, SearchPane, SearchState};
@@ -63,6 +64,7 @@ pub enum SidebarTab {
     Log,
     Branches,
     Stashes,
+    Reflog,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub enum PromptKind {
     JjRevset,
     JjRebaseOnto { mode: JjRebaseMode, rev: String, short: String },
     JjBookmarkAt { rev: String, short: String },
+    ReflogRescueBranch { rev: String, short: String },
 }
 
 #[derive(Default)]
@@ -301,6 +304,7 @@ pub struct App {
     pub branches_view: BranchesView,
     pub stashes_view: StashesView,
     pub ops_view: OpsView,
+    pub reflog_view: ReflogView,
     pub file_filter: String,
     pub filter_bar: FilterBar,
     pub search: SearchState,
@@ -418,6 +422,7 @@ impl App {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -479,6 +484,8 @@ impl App {
             app.open_log_view();
         } else if cli.open_ops && app.is_jj() {
             app.open_stashes_tab();
+        } else if cli.open_reflog {
+            app.open_time_machine();
         }
         Ok(app)
     }
@@ -601,6 +608,10 @@ impl App {
                 } else {
                     self.stashes_view.reload(repo);
                 }
+            }
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            if let Some(ref repo) = self.repo {
+                self.reflog_view.reload(repo);
             }
         }
     }
@@ -860,6 +871,10 @@ impl App {
             }
             SidebarTab::Stashes => {
                 self.open_stashes_tab();
+                true
+            }
+            SidebarTab::Reflog => {
+                self.open_reflog_tab();
                 true
             }
             SidebarTab::Files => false,
@@ -1151,6 +1166,83 @@ impl App {
         self.invalidate_gfx();
     }
 
+    fn open_time_machine(&mut self) {
+        if self.is_jj() {
+            self.open_stashes_tab();
+        } else {
+            self.open_reflog_tab();
+        }
+    }
+
+    fn open_reflog_tab(&mut self) {
+        if self.repo.is_none() {
+            return;
+        }
+        if self.is_jj() {
+            self.open_stashes_tab();
+            return;
+        }
+        self.clear_2way_kitty();
+        self.clear_merge_view();
+        self.leave_log_view();
+        self.leave_branches_view();
+        self.filter_bar.active = false;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Reflog;
+        self.focus = Focus::Sidebar;
+        if let Some(ref repo) = self.repo {
+            self.reflog_view.reload(repo);
+        }
+        self.invalidate_gfx();
+    }
+
+    fn open_selected_reflog_diff(&mut self, preferred_path: Option<String>) {
+        let Some(entry) = self.reflog_view.selected_entry().cloned() else {
+            return;
+        };
+        let scope = DiffScope::Range {
+            left: "HEAD".to_string(),
+            right: entry.hash.clone(),
+            merge_base: false,
+        };
+        let entries = match self.repo.as_ref().map(|r| r.list_entries(&scope)) {
+            Some(Ok(list)) => list,
+            Some(Err(e)) => {
+                self.status_msg = format!("reflog diff error: {e}");
+                return;
+            }
+            None => return,
+        };
+        if entries.is_empty() {
+            self.status_msg = format!(
+                "{} ({}) has no file differences vs current HEAD",
+                entry.selector, entry.short_hash
+            );
+            return;
+        }
+        self.filter_bar.active = false;
+        self.return_tab = Some(SidebarTab::Reflog);
+        self.scope = scope;
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = Focus::Sidebar;
+        self.diff_cache.clear();
+        self.entries = entries;
+        self.selected_file = preferred_path
+            .as_deref()
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(0);
+        self.rebuild_panel_rows(true);
+        self.load_selected_file(false);
+        if preferred_path.is_some() {
+            self.focus = Focus::Diff;
+        }
+        self.status_msg = format!(
+            "Comparing HEAD..{} ({}) — Esc to return to Reflog",
+            entry.selector, entry.short_hash
+        );
+    }
+
     fn open_selected_stash_in_diff(&mut self, preferred_path: Option<String>) {
         let Some(st) = self.stashes_view.selected_stash().cloned() else {
             return;
@@ -1217,6 +1309,7 @@ impl App {
                     self.stashes_view.filter.clone()
                 }
             }
+            SidebarTab::Reflog => self.reflog_view.filter.clone(),
             SidebarTab::Files => self.file_filter.clone(),
         };
         self.filter_bar.open();
@@ -1239,6 +1332,9 @@ impl App {
                 } else {
                     self.stashes_view.set_filter(&q, self.repo.as_ref());
                 }
+            }
+            SidebarTab::Reflog => {
+                self.reflog_view.set_filter(&q, self.repo.as_ref());
             }
             SidebarTab::Files => {
                 self.file_filter = q;
@@ -1295,6 +1391,12 @@ impl App {
                     )
                 }
             }
+            SidebarTab::Reflog => (
+                "reflog",
+                &self.reflog_view.filter,
+                self.reflog_view.visible_indices.len(),
+                self.reflog_view.entries.len(),
+            ),
             SidebarTab::Files => (
                 "files",
                 &self.file_filter,
@@ -1504,6 +1606,23 @@ impl App {
                             self.refresh_all();
                         }
                         Err(e) => self.status_msg = format!("bookmark error: {e}"),
+                    }
+                }
+                return;
+            }
+            PromptKind::ReflogRescueBranch { rev, .. } => {
+                let name = input.trim();
+                if name.is_empty() {
+                    self.status_msg = "Rescue branch name cannot be empty".to_string();
+                    return;
+                }
+                if let Some(ref repo) = self.repo {
+                    match repo.create_branch_at(name, &rev) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("rescue branch error: {e}"),
                     }
                 }
                 return;
@@ -2683,9 +2802,14 @@ impl App {
             self.handle_branches_view_key(key);
             return;
         }
-        // Full-width Stashes workspace handles its own keys.
+        // Full-width Stashes / jj Ops workspace handles its own keys.
         if self.sidebar_tab == SidebarTab::Stashes {
             self.handle_stashes_view_key(key);
+            return;
+        }
+        // Full-width Git Reflog Time Machine handles its own keys.
+        if self.sidebar_tab == SidebarTab::Reflog {
+            self.handle_reflog_view_key(key);
             return;
         }
 
@@ -2765,6 +2889,7 @@ impl App {
                                 SidebarTab::Log => self.select_commit(0),
                                 SidebarTab::Branches => self.select_branch(0),
                                 SidebarTab::Stashes => self.select_stash(0),
+                                SidebarTab::Reflog => {}
                             }
                         } else if let Some(ref mut mv) = self.merge_view {
                             mv.align_top();
@@ -3097,6 +3222,9 @@ impl App {
             KeyCode::Char('4') | KeyCode::Char('S') => {
                 self.open_stashes_tab();
             }
+            KeyCode::Char('O') if self.repo.is_some() => {
+                self.open_time_machine();
+            }
             KeyCode::Char('Z') if self.repo.is_some() => {
                 self.prompt_modal = PromptModal {
                     open: true,
@@ -3299,6 +3427,7 @@ impl App {
                                 self.select_stash(self.stashes.len() - 1);
                             }
                         }
+                        SidebarTab::Reflog => {}
                     }
                 } else if let Some(ref mut mv) = self.merge_view {
                     mv.align_bottom();
@@ -3320,6 +3449,7 @@ impl App {
                         self.sidebar_tab = SidebarTab::Files;
                     }
                 }
+                SidebarTab::Reflog => {}
                 SidebarTab::Files => {
                     if matches!(
                         self.panel_rows.get(self.selected_row),
@@ -3526,6 +3656,10 @@ impl App {
             KeyCode::Char('4') | KeyCode::Char('S') => {
                 self.leave_log_view();
                 self.open_stashes_tab();
+            }
+            KeyCode::Char('O') if self.repo.is_some() => {
+                self.leave_log_view();
+                self.open_time_machine();
             }
             KeyCode::Char('R') => {
                 self.refresh_all();
@@ -3752,6 +3886,10 @@ impl App {
                 self.leave_branches_view();
                 self.open_stashes_tab();
             }
+            KeyCode::Char('O') if self.repo.is_some() => {
+                self.leave_branches_view();
+                self.open_time_machine();
+            }
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed branches".to_string();
@@ -3903,6 +4041,9 @@ impl App {
             KeyCode::Char('3') | KeyCode::Char('B') => {
                 self.open_branches_tab();
             }
+            KeyCode::Char('O') if self.repo.is_some() => {
+                self.open_time_machine();
+            }
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed stashes".to_string();
@@ -4036,6 +4177,143 @@ impl App {
         }
     }
 
+    fn handle_reflog_view_key(&mut self, key: KeyEvent) {
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gg" => {
+                        self.reflog_view.jump_top(self.repo.as_ref());
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "\x17h" => {
+                        self.reflog_view.focus = ReflogFocus::Timeline;
+                        return;
+                    }
+                    "\x17l" => {
+                        self.reflog_view.focus = ReflogFocus::Files;
+                        return;
+                    }
+                    "\x17w" => {
+                        self.reflog_view.focus = match self.reflog_view.focus {
+                            ReflogFocus::Timeline => ReflogFocus::Files,
+                            ReflogFocus::Files => ReflogFocus::Timeline,
+                        };
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        let vis_rows = (self.reflog_view.layout.list_body.h as usize).max(10);
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_filter_bar(),
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.reflog_view.move_selection(1, self.repo.as_ref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.reflog_view.move_selection(-1, self.repo.as_ref());
+            }
+            KeyCode::Char('J') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.reflog_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('K') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.reflog_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.reflog_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.reflog_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::PageDown => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.reflog_view.move_selection(page, self.repo.as_ref());
+            }
+            KeyCode::PageUp => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.reflog_view.move_selection(-page, self.repo.as_ref());
+            }
+            KeyCode::Char('G') => {
+                self.reflog_view.jump_bottom(self.repo.as_ref());
+            }
+            KeyCode::Tab => {
+                self.reflog_view.focus = match self.reflog_view.focus {
+                    ReflogFocus::Timeline => ReflogFocus::Files,
+                    ReflogFocus::Files => ReflogFocus::Timeline,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.reflog_view.focus = ReflogFocus::Timeline;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.reflog_view.focus = ReflogFocus::Files;
+            }
+            KeyCode::Enter => {
+                let path = (self.reflog_view.focus == ReflogFocus::Files)
+                    .then(|| self.reflog_view.selected_delta_file_path())
+                    .flatten();
+                self.open_selected_reflog_diff(path);
+            }
+            KeyCode::Char('b') => {
+                self.open_reflog_rescue_prompt();
+            }
+            KeyCode::Char('y') => {
+                self.open_reflog_cherry_pick_modal();
+            }
+            KeyCode::Char('r') | KeyCode::Char('X') => {
+                self.open_reflog_reset_modal();
+            }
+            KeyCode::Esc if self.reflog_view.is_filtered() => {
+                self.clear_active_filter();
+            }
+            KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.focus = Focus::Sidebar;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') | KeyCode::Char('L') => {
+                self.open_log_view();
+            }
+            KeyCode::Char('3') | KeyCode::Char('B') => {
+                self.open_branches_tab();
+            }
+            KeyCode::Char('4') | KeyCode::Char('S') => {
+                self.open_stashes_tab();
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed Git reflog".to_string();
+            }
+            _ => {}
+        }
+    }
+
     fn select_panel_row(&mut self, row_idx: usize) {
         let Some(row) = self.panel_rows.get(row_idx) else {
             return;
@@ -4094,6 +4372,7 @@ impl App {
                     self.select_stash(next);
                 }
             }
+            SidebarTab::Reflog => {}
         }
     }
 
@@ -4285,6 +4564,7 @@ impl App {
                                     self.select_stash(idx);
                                 }
                             }
+                            SidebarTab::Reflog => {}
                         }
                         return;
                     }
@@ -4454,6 +4734,9 @@ impl App {
             } else {
                 self.stashes_view.render(&mut self.screen, full_body, &self.theme);
             }
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            self.reflog_view.render(&mut self.screen, full_body, &self.theme);
         } else {
             if self.layout.sidebar.w > 0 {
                 self.render_sidebar();
@@ -4545,6 +4828,8 @@ impl App {
             } else {
                 " STASHES ".to_string()
             }
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            " REFLOG TIME MACHINE ".to_string()
         } else if self.merge_view.is_some() {
             if let Some(ref op) = self.in_progress_op {
                 format!(" 3-WAY MERGE ({}) ", op.kind.label())
@@ -4611,6 +4896,16 @@ impl App {
                     self.stashes_view.visible_indices.len()
                 )
             }
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            if self.reflog_view.visible_indices.is_empty() {
+                " 0 entries ".to_string()
+            } else {
+                format!(
+                    " entry {}/{} ",
+                    self.reflog_view.selected + 1,
+                    self.reflog_view.visible_indices.len()
+                )
+            }
         } else if self.entries.is_empty() {
             " 0 files ".to_string()
         } else {
@@ -4647,6 +4942,23 @@ impl App {
                     let del: usize = d.files.iter().map(|f| f.removed).sum();
                     let noun = if d.files.len() == 1 { "file" } else { "files" };
                     format!(" {} {noun} +{add} -{del} ", d.files.len())
+                })
+                .unwrap_or_default()
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            self.reflog_view
+                .selected_details()
+                .map(|d| {
+                    if d.is_same_as_head {
+                        " same as HEAD ".to_string()
+                    } else {
+                        let add: usize = d.delta_vs_head.iter().map(|f| f.added).sum();
+                        let del: usize = d.delta_vs_head.iter().map(|f| f.removed).sum();
+                        let n = d.delta_vs_head.len();
+                        format!(
+                            " {n} {} +{add} -{del} vs HEAD ",
+                            if n == 1 { "file" } else { "files" }
+                        )
+                    }
                 })
                 .unwrap_or_default()
         } else if let Some(ref mv) = self.merge_view {
@@ -4813,6 +5125,10 @@ impl App {
                 } else {
                     self.stashes.len()
                 }
+            ),
+            SidebarTab::Reflog => format!(
+                "1:Files 2:Log {t3} {t4} [Reflog({})]",
+                self.reflog_view.entries.len()
             ),
         };
         self.screen.draw_box(
@@ -5252,6 +5568,7 @@ impl App {
                     );
                 }
             }
+            SidebarTab::Reflog => {}
         }
     }
 
@@ -5907,7 +6224,7 @@ impl App {
             if self.is_jj() {
                 " j/k nav │ : revset │ / filter │ Enter diff │ n new │ e edit │ d desc │ s squash │ r rebase │ b bm │ y dup │ v rev │ D abandon │ u undo │ 1:Files 3:Bm 4:Ops ".to_string()
             } else {
-                " j/k nav │ / filter │ Enter diff │ i rebase │ y pick │ v revert │ X reset │ a all/HEAD │ 1:Files 3:Br 4:St │ q quit ".to_string()
+                " j/k nav │ / filter │ Enter diff │ i rebase │ y pick │ v revert │ X reset │ O reflog │ a all/HEAD │ 1:Files 3:Br 4:St │ q quit ".to_string()
             }
         } else if self.sidebar_tab == SidebarTab::Branches {
             if self.is_jj() {
@@ -5919,8 +6236,10 @@ impl App {
             if self.is_jj() {
                 " j/k nav │ / filter │ Enter/r restore op │ u jj undo │ Tab details │ R refresh │ 1:Files 2:Log 3:Bm │ q quit ".to_string()
             } else {
-                " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new stash │ Tab files │ 1:Files 2:Log 3:Br │ q quit ".to_string()
+                " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new │ O reflog │ 1:Files 2:Log 3:Br │ q quit ".to_string()
             }
+        } else if self.sidebar_tab == SidebarTab::Reflog {
+            " j/k nav │ / filter │ Enter diff vs HEAD │ b rescue branch │ y cherry-pick │ r reset │ Tab files │ 1:Files 2:Log 3:Br 4:St │ q quit ".to_string()
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if let Some(prev) = self.return_tab {
@@ -5928,6 +6247,7 @@ impl App {
                 SidebarTab::Log => "Esc back to Commit Graph",
                 SidebarTab::Branches => "Esc back to Branches",
                 SidebarTab::Stashes => "Esc back to Stashes",
+                SidebarTab::Reflog => "Esc back to Reflog",
                 SidebarTab::Files => "Esc back",
             };
             format!(" {back_lbl} │ j/k nav │ ]c/[c hunk │ ]f/[f file │ / search │ 1:Files 2:Log 3:Br 4:St │ q quit ")
@@ -6035,6 +6355,9 @@ impl App {
             }
             Some(PromptKind::JjBookmarkAt { short, .. }) => {
                 format!("Set / Create Bookmark at {short} (Enter save, Esc cancel)")
+            }
+            Some(PromptKind::ReflogRescueBranch { short, .. }) => {
+                format!("Rescue Branch Name at {short} (non-destructive, Enter create, Esc cancel)")
             }
             None => "Input".to_string(),
         };
@@ -6591,7 +6914,7 @@ impl App {
                 if let Some(ref repo) = self.repo {
                     match repo.reset_branch(&hash, ResetMode::Hard) {
                         Ok(msg) => {
-                            self.status_msg = msg;
+                            self.status_msg = format!("{msg} (press O for Reflog Time Machine)");
                             self.refresh_all();
                         }
                         Err(e) => self.status_msg = format!("error: {e}"),
@@ -6726,6 +7049,123 @@ impl App {
                 }
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Git Reflog Time Machine modals (`b` rescue branch, `y` pick, `r` reset)
+
+    fn open_reflog_rescue_prompt(&mut self) {
+        let Some(entry) = self.reflog_view.selected_entry().cloned() else {
+            return;
+        };
+        self.prompt_modal = PromptModal {
+            open: true,
+            kind: Some(PromptKind::ReflogRescueBranch {
+                rev: entry.hash,
+                short: entry.short_hash.clone(),
+            }),
+            input: format!("rescue/{}", entry.short_hash),
+        };
+    }
+
+    fn open_reflog_cherry_pick_modal(&mut self) {
+        let Some(entry) = self.reflog_view.selected_entry().cloned() else {
+            return;
+        };
+        let branch = self
+            .repo
+            .as_ref()
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.open_choice_modal(
+            format!("Cherry-Pick {} ({})", entry.selector, entry.short_hash),
+            entry.subject,
+            vec![
+                ChoiceItem {
+                    label: format!("Cherry-pick & commit onto {branch}"),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::CherryPick {
+                        hash: entry.hash.clone(),
+                        no_commit: false,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cherry-pick without committing (-n, stage into working tree)"
+                        .to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::CherryPick {
+                        hash: entry.hash,
+                        no_commit: true,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_reflog_reset_modal(&mut self) {
+        let Some(entry) = self.reflog_view.selected_entry().cloned() else {
+            return;
+        };
+        let branch = self
+            .repo
+            .as_ref()
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.open_choice_modal(
+            format!("Time-Travel {branch} to {} ({})", entry.selector, entry.short_hash),
+            format!("{} — {}", entry.action_text, entry.subject),
+            vec![
+                ChoiceItem {
+                    label: "Soft (--soft)   — move branch here; keep all changes STAGED"
+                        .to_string(),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::Reset {
+                        hash: entry.hash.clone(),
+                        short: entry.short_hash.clone(),
+                        mode: ResetMode::Soft,
+                    },
+                },
+                ChoiceItem {
+                    label:
+                        "Mixed (--mixed) — move branch here; keep changes UNSTAGED in worktree"
+                            .to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Reset {
+                        hash: entry.hash.clone(),
+                        short: entry.short_hash.clone(),
+                        mode: ResetMode::Mixed,
+                    },
+                },
+                ChoiceItem {
+                    label:
+                        "Hard (--hard)   — restore exact snapshot (DISCARD uncommitted changes)"
+                            .to_string(),
+                    danger: true,
+                    positive: false,
+                    action: ChoiceAction::Reset {
+                        hash: entry.hash,
+                        short: entry.short_hash,
+                        mode: ResetMode::Hard,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -7973,6 +8413,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8264,6 +8705,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8715,6 +9157,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8928,6 +9371,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9132,6 +9576,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9325,6 +9770,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9586,6 +10032,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9767,6 +10214,7 @@ mod tests {
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9846,6 +10294,159 @@ mod tests {
         let modal_frame = app.render(140, 32);
         assert!(modal_frame.contains("Restore Repo to Operation"));
         app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_reflog_time_machine_diff_rescue_and_restore_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_reflog_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("base.rs"), "fn base() {}\n").unwrap();
+        git(&["add", "base.rs"]);
+        git(&["commit", "-q", "-m", "chore: base"]);
+        std::fs::write(dir.join("rescued.rs"), "pub fn treasure() -> i32 { 42 }\n").unwrap();
+        git(&["add", "rescued.rs"]);
+        git(&["commit", "-q", "-m", "feat: treasure"]);
+        git(&["reset", "--hard", "HEAD~1"]);
+        assert!(!dir.join("rescued.rs").exists());
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            in_progress_op: None,
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: false,
+            wedge_style: WedgeStyle::default(),
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(150, 32),
+        };
+        app.refresh_all();
+
+        // Press `O` -> opens Reflog Time Machine!
+        app.handle_key(KeyEvent::from(KeyCode::Char('O')));
+        assert_eq!(app.sidebar_tab, SidebarTab::Reflog);
+        let frame0 = app.render(150, 32);
+        assert!(frame0.contains("REFLOG TIME MACHINE"));
+        assert!(frame0.contains("[RESET   ]"));
+        assert!(frame0.contains("Identical to current HEAD"));
+
+        // Move to `HEAD@{1}` (`feat: treasure`) -> inspector shows `Delta vs current HEAD` with `rescued.rs`!
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        let frame1 = app.render(150, 32);
+        assert!(frame1.contains("Delta vs current HEAD"));
+        assert!(frame1.contains("rescued.rs"));
+
+        // Press `Enter` -> opens side-by-side diff of `HEAD..HEAD@{1}`, then `Esc` pops back to Reflog!
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert!(app.right_lines.join("\n").contains("treasure"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.sidebar_tab, SidebarTab::Reflog);
+
+        // Press `b` -> rescue branch prompt pre-filled with `rescue/<sha>`, Enter creates it!
+        app.handle_key(KeyEvent::from(KeyCode::Char('b')));
+        assert!(app.prompt_modal.open);
+        assert!(app.prompt_modal.input.starts_with("rescue/"));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.status_msg.contains("Created rescue branch rescue/"));
+
+        // Press `r` -> Time-Travel Reset picker -> `1` (Soft) restores `feat: treasure`!
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        assert!(app.choice_modal.open);
+        let rframe = app.render(150, 32);
+        assert!(rframe.contains("Time-Travel main to HEAD@{1}"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert!(app.status_msg.contains("Reset (soft)"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

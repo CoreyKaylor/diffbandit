@@ -68,10 +68,19 @@ impl DiffScope {
                 right,
                 merge_base,
             } => {
+                fn short_ref(r: &str) -> &str {
+                    if r.len() >= 12 && r.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        &r[..8]
+                    } else {
+                        r
+                    }
+                }
+                let l = short_ref(left);
+                let r = short_ref(right);
                 if *merge_base {
-                    format!("{left}...{right}")
+                    format!("{l}...{r}")
                 } else {
-                    format!("{left}..{right}")
+                    format!("{l}..{r}")
                 }
             }
             Self::Commit(rev) => {
@@ -336,6 +345,94 @@ pub enum JjRebaseMode {
     Revision,
     Branch,
     Source,
+}
+
+/// High-level category for a Git reflog action (`%gs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReflogActionKind {
+    Rebase,
+    Reset,
+    Amend,
+    Commit,
+    Checkout,
+    Merge,
+    CherryPick,
+    Revert,
+    Pull,
+    Other,
+}
+
+impl ReflogActionKind {
+    pub fn pill(self) -> &'static str {
+        match self {
+            Self::Rebase => "[REBASE  ]",
+            Self::Reset => "[RESET   ]",
+            Self::Amend => "[AMEND   ]",
+            Self::Commit => "[COMMIT  ]",
+            Self::Checkout => "[CHECKOUT]",
+            Self::Merge => "[MERGE   ]",
+            Self::CherryPick => "[PICK    ]",
+            Self::Revert => "[REVERT  ]",
+            Self::Pull => "[PULL    ]",
+            Self::Other => "[EVENT   ]",
+        }
+    }
+
+    pub fn classify(action_text: &str) -> Self {
+        let lower = action_text.trim().to_ascii_lowercase();
+        if lower.starts_with("rebase") {
+            Self::Rebase
+        } else if lower.starts_with("reset") {
+            Self::Reset
+        } else if lower.starts_with("commit (amend)") {
+            Self::Amend
+        } else if lower.starts_with("commit") {
+            Self::Commit
+        } else if lower.starts_with("checkout") || lower.starts_with("switch") {
+            Self::Checkout
+        } else if lower.starts_with("merge") {
+            Self::Merge
+        } else if lower.starts_with("cherry-pick") {
+            Self::CherryPick
+        } else if lower.starts_with("revert") {
+            Self::Revert
+        } else if lower.starts_with("pull") {
+            Self::Pull
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// One entry in the Git reflog timeline (`git reflog`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogEntry {
+    pub selector: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub action_kind: ReflogActionKind,
+    pub action_text: String,
+    pub age: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+    pub is_current: bool,
+}
+
+/// Detailed inspector payload for one Git reflog snapshot, including the live
+/// delta against current `HEAD` so users see what recovery will change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReflogDetails {
+    pub selector: String,
+    pub hash: String,
+    pub short_hash: String,
+    pub action_text: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+    pub is_same_as_head: bool,
+    pub delta_vs_head: Vec<CommitFileStat>,
+    pub commit_files: Vec<CommitFileStat>,
 }
 
 /// Kind of in-progress Git sequencer or merge operation.
@@ -1314,6 +1411,28 @@ impl Repo {
         }
     }
 
+    pub fn list_reflog(&self, limit: usize) -> Result<Vec<ReflogEntry>, String> {
+        match self.kind {
+            VcsKind::Git => git::list_reflog(&self.root, limit),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub fn reflog_details(&self, entry: &ReflogEntry) -> Result<ReflogDetails, String> {
+        match self.kind {
+            VcsKind::Git => git::reflog_details(&self.root, entry),
+            _ => Err("reflog is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn create_branch_at(&self, name: &str, rev: &str) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::create_branch_at(&self.root, name, rev),
+            VcsKind::Jj => jj::set_bookmark(&self.root, name, rev),
+            VcsKind::Files => Err("create branch is only available in a repository".to_string()),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // First-class Jujutsu (jj) operations
 
@@ -2065,5 +2184,54 @@ mod tests {
         repo.jj_undo().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_reflog_time_machine_delta_and_rescue_branch() {
+        let tr = make_temp_git_repo();
+        std::fs::write(tr.dir.join("lost.txt"), "precious work\n").unwrap();
+        git_cmd(&tr.dir, &["add", "lost.txt"]);
+        git_cmd(&tr.dir, &["commit", "-q", "-m", "feat: precious work"]);
+        let lost_sha = String::from_utf8(
+            Command::new("git")
+                .current_dir(&tr.dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Simulate an accidental hard reset that drops `feat: precious work`!
+        tr.repo.reset_branch("HEAD~1", ResetMode::Hard).unwrap();
+        assert!(!tr.dir.join("lost.txt").exists());
+
+        let entries = tr.repo.list_reflog(20).unwrap();
+        assert!(entries.len() >= 3);
+        assert!(entries[0].is_current);
+        assert_eq!(entries[0].action_kind, ReflogActionKind::Reset);
+        let lost_entry = entries
+            .iter()
+            .find(|e| e.hash == lost_sha)
+            .expect("lost commit must appear in reflog");
+        assert_eq!(lost_entry.action_kind, ReflogActionKind::Commit);
+
+        // Live delta vs current HEAD shows `lost.txt` would be recovered!
+        let det = tr.repo.reflog_details(lost_entry).unwrap();
+        assert!(!det.is_same_as_head);
+        assert!(det.delta_vs_head.iter().any(|f| f.path == "lost.txt"));
+
+        // Non-destructive rescue branch creates `rescue/lost` without moving HEAD!
+        let msg = tr.repo.create_branch_at("rescue/lost", &lost_entry.hash).unwrap();
+        assert!(msg.contains("rescue/lost"));
+        let branches = tr.repo.list_branches().unwrap();
+        assert!(branches.iter().any(|b| b.name == "rescue/lost"));
+        assert!(!tr.dir.join("lost.txt").exists(), "rescue branch must not move HEAD");
+
+        // Time-travel restore via Hard reset brings `lost.txt` right back!
+        tr.repo.reset_branch(&lost_entry.hash, ResetMode::Hard).unwrap();
+        assert!(tr.dir.join("lost.txt").exists());
     }
 }
