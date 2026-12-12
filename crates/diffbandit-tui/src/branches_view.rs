@@ -977,8 +977,10 @@ impl BranchesView {
         if graph_budget > 0 && y < max_y {
             let g_hdr = if det.name == det.base_ref {
                 format!("▾ Recent Commits on {}", det.name)
-            } else {
+            } else if use_kitty {
                 format!("▾ Bezier Fork Graph ({} vs {})", det.name, det.base_ref)
+            } else {
+                format!("▾ Fork Graph ({} vs {})", det.name, det.base_ref)
             };
             screen.put_str(
                 x0,
@@ -1061,19 +1063,28 @@ impl BranchesView {
                     );
                 }
             } else {
+                let mb_hash = det.merge_base_hash.as_deref();
                 for (r, grow) in vis_graph.iter().enumerate() {
                     let ry = g_rect.y + r as u16;
+                    let node_col = grow.lane * 2;
+                    let is_fork = vis_commits
+                        .get(r)
+                        .is_some_and(|c| mb_hash == Some(c.hash.as_str()) && det.name != det.base_ref);
                     let cells = render_graph_cells(grow, g_rect.w as usize);
                     for (ci, (ch, col_opt)) in cells.into_iter().enumerate() {
-                        let fg = col_opt
-                            .map(|cid| graph_pal.lane_color(cid))
-                            .unwrap_or(theme.fg_dim);
-                        screen.set_cell(
-                            g_rect.x + ci as u16,
-                            ry,
-                            ch.to_string(),
-                            Style::default().fg(fg).bg(theme.bg_alt),
-                        );
+                        let is_node = ci == node_col;
+                        let fg = if is_node && (grow.is_head || is_fork) {
+                            theme.warn
+                        } else {
+                            col_opt
+                                .map(|cid| graph_pal.lane_color(cid))
+                                .unwrap_or(theme.fg_dim)
+                        };
+                        let mut st = Style::default().fg(fg).bg(theme.bg_alt);
+                        if is_node && (grow.is_head || is_fork) {
+                            st = st.bold();
+                        }
+                        screen.set_cell(g_rect.x + ci as u16, ry, ch.to_string(), st);
                     }
                 }
             }

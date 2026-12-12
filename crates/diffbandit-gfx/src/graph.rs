@@ -616,44 +616,96 @@ pub fn graph_geometry_key(
     key
 }
 
-/// Crisp Unicode cell fallback for one commit-graph row (`cols` columns).
+/// Crisp Unicode box-drawing cell fallback for one commit-graph row (`cols` columns).
+///
+/// Uses a 4-way connectivity bitmask (`UP | DOWN | LEFT | RIGHT`) per cell so
+/// converging/diverging branches connect seamlessly to the commit node with
+/// continuous horizontal bars (`●─╮`, `●─┼─╯`, `◉─┤`) rather than disconnected
+/// corner glyphs.
 pub fn render_graph_cells(row: &GraphRow, cols: usize) -> Vec<(char, Option<usize>)> {
-    let mut cells = vec![(' ', None); cols];
-    let lane_col = |lane: usize| lane * 2;
+    const UP: u8 = 1;
+    const DOWN: u8 = 2;
+    const LEFT: u8 = 4;
+    const RIGHT: u8 = 8;
 
+    let mut masks = vec![0u8; cols];
+    let mut colors: Vec<Option<usize>> = vec![None; cols];
+    let lane_col = |lane: usize| lane * 2;
+    let nc = lane_col(row.lane);
+
+    // Pass-through vertical rails first so their color owns vertical/crossing cells.
     for &(l, c) in &row.pass_through {
         let col = lane_col(l);
         if col < cols {
-            cells[col] = ('│', Some(c));
+            masks[col] |= UP | DOWN;
+            colors[col] = Some(c);
         }
     }
-    for &(l, c) in &row.top_to_node {
-        let col = lane_col(l);
-        if col < cols {
-            let ch = if cells[col].0 == '│' {
-                if l > row.lane { '┤' } else { '├' }
-            } else if l > row.lane {
-                '╯'
-            } else {
-                '╰'
-            };
-            cells[col] = (ch, Some(c));
+
+    let mut connect_branch = |l: usize, c: usize, vert_bit: u8| {
+        let lc = lane_col(l);
+        if lc == nc {
+            return;
         }
+        let toward_node = if lc > nc { LEFT } else { RIGHT };
+        if lc < cols {
+            masks[lc] |= vert_bit | toward_node;
+            if colors[lc].is_none() {
+                colors[lc] = Some(c);
+            }
+        }
+        let lo = nc.min(lc) + 1;
+        let hi = nc.max(lc);
+        for col in lo..hi {
+            if col < cols {
+                masks[col] |= LEFT | RIGHT;
+                if colors[col].is_none() {
+                    colors[col] = Some(c);
+                }
+            }
+        }
+    };
+
+    for &(l, c) in &row.top_to_node {
+        connect_branch(l, c, UP);
     }
     for &(l, c) in &row.node_to_bot {
-        let col = lane_col(l);
-        if col < cols {
-            let ch = if cells[col].0 == '│' {
-                if l > row.lane { '┤' } else { '├' }
-            } else if l > row.lane {
-                '╮'
-            } else {
-                '╭'
-            };
-            cells[col] = (ch, Some(c));
-        }
+        connect_branch(l, c, DOWN);
     }
-    let nc = lane_col(row.lane);
+
+    const VERT: u8 = UP | DOWN;
+    const HORIZ: u8 = LEFT | RIGHT;
+    const UP_LEFT: u8 = UP | LEFT;
+    const UP_RIGHT: u8 = UP | RIGHT;
+    const DOWN_LEFT: u8 = DOWN | LEFT;
+    const DOWN_RIGHT: u8 = DOWN | RIGHT;
+    const TEE_LEFT: u8 = UP | DOWN | LEFT;
+    const TEE_RIGHT: u8 = UP | DOWN | RIGHT;
+    const TEE_UP: u8 = UP | LEFT | RIGHT;
+    const TEE_DOWN: u8 = DOWN | LEFT | RIGHT;
+    const CROSS: u8 = UP | DOWN | LEFT | RIGHT;
+
+    let mut cells: Vec<(char, Option<usize>)> = (0..cols)
+        .map(|col| {
+            let ch = match masks[col] {
+                0 => ' ',
+                VERT | UP | DOWN => '│',
+                HORIZ | LEFT | RIGHT => '─',
+                UP_LEFT => '╯',
+                UP_RIGHT => '╰',
+                DOWN_LEFT => '╮',
+                DOWN_RIGHT => '╭',
+                TEE_LEFT => '┤',
+                TEE_RIGHT => '├',
+                TEE_UP => '┴',
+                TEE_DOWN => '┬',
+                CROSS => '┼',
+                _ => '─',
+            };
+            (ch, colors[col])
+        })
+        .collect();
+
     if nc < cols {
         let glyph = if row.is_head {
             '◉'
@@ -734,8 +786,43 @@ mod tests {
         let has_opaque = img.pixels.chunks_exact(4).any(|p| p[3] == 255);
         assert!(has_aa && has_opaque);
 
-        // Cell fallback emits HEAD node `◉` on row 0.
-        let cells = render_graph_cells(&layout.rows[0], 6);
-        assert_eq!(cells[0].0, '◉');
+        // Cell fallback emits connected box-drawing curves:
+        //   row 0 (HEAD merge): `◉─╮`
+        //   row 1 (lane 1):     `│ ●`
+        //   row 3 (Base):       `●─╯`
+        let row0: String = render_graph_cells(&layout.rows[0], 4)
+            .into_iter()
+            .map(|(ch, _)| ch)
+            .collect();
+        assert_eq!(row0, "◉─╮ ");
+        let row1: String = render_graph_cells(&layout.rows[1], 4)
+            .into_iter()
+            .map(|(ch, _)| ch)
+            .collect();
+        assert_eq!(row1, "│ ● ");
+        let row3: String = render_graph_cells(&layout.rows[3], 4)
+            .into_iter()
+            .map(|(ch, _)| ch)
+            .collect();
+        assert_eq!(row3, "●─╯ ");
+
+        // Crossing a pass-through lane uses `┼` cleanly.
+        let cross_row = GraphRow {
+            lane: 0,
+            color: 0,
+            is_head: false,
+            is_merge: true,
+            top_to_node_self: true,
+            node_to_bot_self: true,
+            pass_through: vec![(1, 1)],
+            top_to_node: vec![],
+            node_to_bot: vec![(2, 2)],
+            width_lanes: 3,
+        };
+        let cross_str: String = render_graph_cells(&cross_row, 6)
+            .into_iter()
+            .map(|(ch, _)| ch)
+            .collect();
+        assert_eq!(cross_str, "◎─┼─╮ ");
     }
 }

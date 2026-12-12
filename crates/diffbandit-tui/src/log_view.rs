@@ -580,22 +580,28 @@ impl LogView {
             } else {
                 for (r, grow) in vis_graph.iter().enumerate() {
                     let y = g_rect.y + r as u16;
-                    let row_bg = if sel_offset == Some(r) {
+                    let is_sel = sel_offset == Some(r);
+                    let row_bg = if is_sel {
                         theme.bg_selected
                     } else {
                         theme.bg
                     };
+                    let node_col = grow.lane * 2;
                     let cells = render_graph_cells(grow, g_rect.w as usize);
                     for (c_idx, (ch, col_opt)) in cells.into_iter().enumerate() {
-                        let fg = col_opt
-                            .map(|cid| graph_pal.lane_color(cid))
-                            .unwrap_or(theme.fg_dim);
-                        screen.set_cell(
-                            g_rect.x + c_idx as u16,
-                            y,
-                            ch.to_string(),
-                            Style::default().fg(fg).bg(row_bg),
-                        );
+                        let is_node = c_idx == node_col;
+                        let fg = if is_node && grow.is_head {
+                            theme.warn
+                        } else {
+                            col_opt
+                                .map(|cid| graph_pal.lane_color(cid))
+                                .unwrap_or(theme.fg_dim)
+                        };
+                        let mut st = Style::default().fg(fg).bg(row_bg);
+                        if is_node && (grow.is_head || is_sel) {
+                            st = st.bold();
+                        }
+                        screen.set_cell(g_rect.x + c_idx as u16, y, ch.to_string(), st);
                     }
                 }
             }

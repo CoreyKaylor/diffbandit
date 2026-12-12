@@ -2,8 +2,16 @@
 
 use std::path::PathBuf;
 
-use diffbandit_gfx::{CellSize, ColorspacePreference};
+use diffbandit_gfx::{CellSize, ColorspacePreference, WedgeStyle};
 use diffbandit_vcs::DiffScope;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RendererMode {
+    #[default]
+    Auto,
+    Kitty,
+    Cells,
+}
 
 #[derive(Debug, Clone)]
 pub struct MergeFilesArg {
@@ -19,7 +27,8 @@ pub struct CliArgs {
     pub merge_files: Option<MergeFilesArg>,
     pub merge_repo_path: Option<String>,
     pub open_log: bool,
-    pub force_cells: bool,
+    pub renderer: RendererMode,
+    pub wedge_style: WedgeStyle,
     pub colorspace: ColorspacePreference,
     pub cell_px: Option<CellSize>,
     pub show_help: bool,
@@ -28,12 +37,30 @@ pub struct CliArgs {
 
 impl Default for CliArgs {
     fn default() -> Self {
+        let renderer = match std::env::var("DIFFBANDIT_CONNECTOR_RENDERER")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("kitty") => RendererMode::Kitty,
+            Some("cells") => RendererMode::Cells,
+            _ => RendererMode::Auto,
+        };
+        let wedge_style = match std::env::var("DIFFBANDIT_CELL_WEDGES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "true") => WedgeStyle::CellFill,
+            _ => WedgeStyle::Unicode,
+        };
         Self {
             scope: DiffScope::WorkingTree,
             merge_files: None,
             merge_repo_path: None,
             open_log: false,
-            force_cells: false,
+            renderer,
+            wedge_style,
             colorspace: ColorspacePreference::Auto,
             cell_px: None,
             show_help: false,
@@ -58,7 +85,10 @@ USAGE:
   diffbandit merge <B> <L> <R> [OUT]   3-way merge files (git mergetool / jj merge-editor)
 
 OPTIONS:
-  --cells            Disable Kitty graphics and use Unicode cell connectors
+  --renderer MODE    Connector renderer: auto (default), kitty, or cells
+  --cells            Force Unicode cell connectors, rails, wedges & half-block minimaps
+  --kitty            Force Kitty Graphics protocol bezier ribbons & pixel minimaps
+  --cell-wedges      Use Powerline cell-fill diagonal wedges in cell mode
   --p3 | --srgb      Force Kitty image colorspace (default: auto)
   --cell-px WxH      Override measured terminal cell pixel size (e.g. 18x36)
   -h, --help         Show this help message
@@ -112,7 +142,24 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             }
             "--staged" | "--cached" => staged_flag = true,
             "--direct" => direct_flag = true,
-            "--cells" => cli.force_cells = true,
+            "--cells" => cli.renderer = RendererMode::Cells,
+            "--kitty" => cli.renderer = RendererMode::Kitty,
+            "--cell-wedges" => cli.wedge_style = WedgeStyle::CellFill,
+            "--renderer" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--renderer requires auto, kitty, or cells".to_string())?;
+                cli.renderer = match val.as_str() {
+                    "auto" => RendererMode::Auto,
+                    "kitty" => RendererMode::Kitty,
+                    "cells" => RendererMode::Cells,
+                    other => {
+                        return Err(format!(
+                            "invalid --renderer value {other:?} (expected auto, kitty, or cells)"
+                        ));
+                    }
+                };
+            }
             "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
             "--cell-px" => {

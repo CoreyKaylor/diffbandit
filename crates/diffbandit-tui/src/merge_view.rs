@@ -9,9 +9,13 @@ use diffbandit_diff::merge::{
 use diffbandit_diff::{DiffOptions, Hunk, HunkKind};
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
-    geometry_key, kitty_core_cols, kitty_divider_px, render_ribbons, ribbons_from_hunks, zlib,
-    CellSize, ImageColorspace, InsertionLineSpec, RenderSpec, Rgb, Viewport, KITTY_DIVIDER_LINES,
+    build_base_paths, geometry_key, kitty_core_cols, kitty_divider_px, pressure_core_width,
+    render_cell_connector_from_paths, render_ribbons, ribbons_from_hunks, zlib, BasePath,
+    CellConnectorSpec, CellSize, ImageColorspace, InsertionLineSpec, RenderSpec, Rgb, Viewport,
+    WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
 };
+
+use crate::cell_render::paint_cell_connector;
 use diffbandit_vcs::ConflictBlobs;
 
 use crate::screen::{Rect, Screen, Style};
@@ -79,6 +83,10 @@ pub struct MergeView {
     needs_initial_align: bool,
     visible_left_ribbons: Vec<diffbandit_gfx::Ribbon>,
     visible_right_ribbons: Vec<diffbandit_gfx::Ribbon>,
+    left_base_paths: Vec<BasePath>,
+    right_base_paths: Vec<BasePath>,
+    left_cell_core_w: usize,
+    right_cell_core_w: usize,
     gfx: MergeGfxCache,
 }
 
@@ -93,6 +101,12 @@ impl MergeView {
         );
         let left_hunks = doc.left_diff_hunks();
         let right_hunks = doc.right_diff_hunks();
+        let left_base_paths = build_base_paths(&left_hunks);
+        let right_base_paths = build_base_paths(&right_hunks);
+        let left_cell_core_w =
+            pressure_core_width(&left_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
+        let right_cell_core_w =
+            pressure_core_width(&right_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
         let local_tokens = syntax::highlight_document(&doc.local_lines, lang);
         let result_tokens = syntax::highlight_document(&doc.result_lines, lang);
         let remote_tokens = syntax::highlight_document(&doc.remote_lines, lang);
@@ -130,6 +144,10 @@ impl MergeView {
             needs_initial_align,
             visible_left_ribbons: Vec::new(),
             visible_right_ribbons: Vec::new(),
+            left_base_paths,
+            right_base_paths,
+            left_cell_core_w,
+            right_cell_core_w,
             gfx: MergeGfxCache::default(),
         }
     }
@@ -156,6 +174,12 @@ impl MergeView {
     fn sync_derived(&mut self) {
         self.left_hunks = self.doc.left_diff_hunks();
         self.right_hunks = self.doc.right_diff_hunks();
+        self.left_base_paths = build_base_paths(&self.left_hunks);
+        self.right_base_paths = build_base_paths(&self.right_hunks);
+        self.left_cell_core_w =
+            pressure_core_width(&self.left_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
+        self.right_cell_core_w =
+            pressure_core_width(&self.right_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
         self.result_tokens = syntax::highlight_document(&self.doc.result_lines, self.lang);
         let lmax = self.doc.local_lines.len().max(1);
         let rmax = self.doc.result_lines.len().max(1);
@@ -962,15 +986,24 @@ impl MergeView {
         }
     }
 
-    pub fn compute_layout(&mut self, area: Rect, cell: CellSize) {
+    pub fn compute_layout(&mut self, area: Rect, cell: CellSize, use_kitty: bool) {
         let header = Rect::new(area.x, area.y, area.w, 1);
         let pane_y = area.y + 1;
         let pane_h = area.h.saturating_sub(1);
 
-        let num_w: u16 = 4;
-        let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, cell).clamp(3, 5) as u16;
-        let gutter_w = core_cols + 2;
-        let fixed = num_w * 4 + gutter_w * 2;
+        let num_w: u16 = 5;
+        let (left_gutter_w, right_gutter_w) = if use_kitty {
+            let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, cell).clamp(3, 5) as u16;
+            let gw = core_cols + 2;
+            (gw, gw)
+        } else {
+            let max_each = area.w.saturating_sub(num_w * 4 + 30) / 2;
+            let cap = max_each.clamp(5, 11);
+            let lg = ((self.left_cell_core_w as u16).clamp(3, 9) + 2).min(cap);
+            let rg = ((self.right_cell_core_w as u16).clamp(3, 9) + 2).min(cap);
+            (lg, rg)
+        };
+        let fixed = num_w * 4 + left_gutter_w + right_gutter_w;
         let avail = area.w.saturating_sub(fixed);
         let pane_w = avail / 3;
         let result_w = avail.saturating_sub(pane_w * 2);
@@ -980,16 +1013,16 @@ impl MergeView {
         x += pane_w;
         let local_nums = Rect::new(x, pane_y, num_w, pane_h);
         x += num_w;
-        let left_gutter = Rect::new(x, pane_y, gutter_w, pane_h);
-        x += gutter_w;
+        let left_gutter = Rect::new(x, pane_y, left_gutter_w, pane_h);
+        x += left_gutter_w;
         let result_left_nums = Rect::new(x, pane_y, num_w, pane_h);
         x += num_w;
         let result_code = Rect::new(x, pane_y, result_w, pane_h);
         x += result_w;
         let result_right_nums = Rect::new(x, pane_y, num_w, pane_h);
         x += num_w;
-        let right_gutter = Rect::new(x, pane_y, gutter_w, pane_h);
-        x += gutter_w;
+        let right_gutter = Rect::new(x, pane_y, right_gutter_w, pane_h);
+        x += right_gutter_w;
         let remote_nums = Rect::new(x, pane_y, num_w, pane_h);
         x += num_w;
         let remote_code = Rect::new(x, pane_y, pane_w, pane_h);
@@ -1018,11 +1051,12 @@ impl MergeView {
         cell: CellSize,
         colorspace: ImageColorspace,
         use_kitty: bool,
+        wedge_style: WedgeStyle,
         in_tmux: bool,
         modal_open: bool,
         search: &SearchState,
     ) {
-        self.compute_layout(area, cell);
+        self.compute_layout(area, cell, use_kitty);
         let hdr = self.layout.header;
         let hdr_st = Style::default().fg(theme.fg_muted).bg(theme.bg_alt).bold();
         screen.fill_rect(hdr, hdr_st);
@@ -1221,8 +1255,25 @@ impl MergeView {
                 false,
             );
         } else {
-            render_cell_connector(screen, self.layout.left_gutter, &left_ribbons, theme);
-            render_cell_connector(screen, self.layout.right_gutter, &right_ribbons, theme);
+            let left_core = (self.layout.left_gutter.w as usize).saturating_sub(2).max(1);
+            let mut left_spec =
+                CellConnectorSpec::new(self.local_topline, self.result_topline, rows, left_core);
+            left_spec.active_chunk = active_left_chunk;
+            left_spec.wedge_style = wedge_style;
+            let left_frame = render_cell_connector_from_paths(&self.left_base_paths, &left_spec);
+            paint_cell_connector(screen, self.layout.left_gutter, &left_frame, theme);
+
+            let right_core = (self.layout.right_gutter.w as usize)
+                .saturating_sub(2)
+                .max(1);
+            let mut right_spec =
+                CellConnectorSpec::new(self.result_topline, self.remote_topline, rows, right_core);
+            right_spec.active_chunk = active_right_chunk;
+            right_spec.mirror_colors = true;
+            right_spec.wedge_style = wedge_style;
+            let right_frame =
+                render_cell_connector_from_paths(&self.right_base_paths, &right_spec);
+            paint_cell_connector(screen, self.layout.right_gutter, &right_frame, theme);
         }
     }
 
@@ -1318,12 +1369,12 @@ impl MergeView {
             if let Some(uc) = ul_color {
                 num_st = num_st.ul(uc);
             }
-            let num_s = format!("{line_num:>3} ");
+            let num_s = format!(" {line_num:>3} ");
             if let Some(nr) = right_num_rect {
                 screen.put_str(nr.x, y, nr.w, &num_s, num_st);
             }
             if let Some(nr) = left_num_rect {
-                let s = format!(" {line_num:>3}");
+                let s = format!(" {line_num:<3} ");
                 screen.put_str(nr.x, y, nr.w, &s, num_st);
             }
 
@@ -1474,22 +1525,55 @@ impl MergeView {
             } else {
                 theme.fg_dim
             };
-            let mut lnum_st = Style::default().fg(num_fg).bg(bg);
+            let kind_bg = |k: Option<HunkKind>| match k {
+                Some(HunkKind::Add) => theme.ribbons.add.fill,
+                Some(HunkKind::Delete) => theme.ribbons.delete.fill,
+                Some(HunkKind::Change) => theme.ribbons.change.fill,
+                None => theme.bg,
+            };
+            let kind_ul = |k: Option<HunkKind>| {
+                k.map(|kind| match kind {
+                    HunkKind::Add => theme
+                        .ribbons
+                        .add
+                        .insertion
+                        .unwrap_or(theme.ribbons.add.fill),
+                    HunkKind::Delete => theme
+                        .ribbons
+                        .delete
+                        .insertion
+                        .unwrap_or(theme.ribbons.delete.fill),
+                    HunkKind::Change => theme.ribbons.change.fill,
+                })
+            };
+            let lnum_base_bg = kind_bg(left_kind);
+            let rnum_base_bg = kind_bg(right_kind);
+            let lnum_bg = if is_cursor {
+                lnum_base_bg.mix(theme.fg, 0.10)
+            } else {
+                lnum_base_bg
+            };
+            let rnum_bg = if is_cursor {
+                rnum_base_bg.mix(theme.fg, 0.10)
+            } else {
+                rnum_base_bg
+            };
+            let mut lnum_st = Style::default().fg(num_fg).bg(lnum_bg);
             if is_cursor {
                 lnum_st = lnum_st.bold();
             }
-            if let Some(uc) = ul_color {
+            if let Some(uc) = kind_ul(left_ins) {
                 lnum_st = lnum_st.ul(uc);
             }
-            screen.put_str(lnum.x, y, lnum.w, &format!(" {line_num:>3}"), lnum_st);
-            let mut rnum_st = Style::default().fg(num_fg).bg(bg);
+            screen.put_str(lnum.x, y, lnum.w, &format!(" {line_num:<3} "), lnum_st);
+            let mut rnum_st = Style::default().fg(num_fg).bg(rnum_bg);
             if is_cursor {
                 rnum_st = rnum_st.bold();
             }
-            if let Some(uc) = ul_color {
+            if let Some(uc) = kind_ul(right_ins) {
                 rnum_st = rnum_st.ul(uc);
             }
-            screen.put_str(rnum.x, y, rnum.w, &format!("{line_num:>3} "), rnum_st);
+            screen.put_str(rnum.x, y, rnum.w, &format!(" {line_num:>3} "), rnum_st);
 
             // Merge intra-line word-diff emphasis spans from both LOCAL->RESULT
             // and RESULT->REMOTE so changed tokens in RESULT pop clearly.
@@ -1710,37 +1794,5 @@ fn mirror_hunk_kind(kind: HunkKind) -> HunkKind {
         HunkKind::Add => HunkKind::Delete,
         HunkKind::Delete => HunkKind::Add,
         HunkKind::Change => HunkKind::Change,
-    }
-}
-
-fn render_cell_connector(
-    screen: &mut Screen,
-    gutter: Rect,
-    ribbons: &[diffbandit_gfx::Ribbon],
-    theme: &Theme,
-) {
-    screen.fill_rect(gutter, Style::default().bg(theme.bg));
-    for r in 0..(gutter.h as usize) {
-        let y = gutter.y + r as u16;
-        let ry = r as f64 + 0.5;
-        let mut found: Option<HunkKind> = None;
-        for rib in ribbons {
-            let top = rib.lt.min(rib.rt);
-            let bot = rib.lb.max(rib.rb);
-            if ry >= top - 0.1 && ry <= bot + 0.1 {
-                found = Some(rib.kind);
-            }
-        }
-        if let Some(kind) = found {
-            let color = match kind {
-                HunkKind::Add => theme.ribbons.add.fill,
-                HunkKind::Delete => theme.ribbons.delete.fill,
-                HunkKind::Change => theme.ribbons.change.fill,
-            };
-            screen.fill_rect(
-                Rect::new(gutter.x, y, gutter.w, 1),
-                Style::default().fg(color).bg(color),
-            );
-        }
     }
 }

@@ -3,6 +3,7 @@
 //!
 //! Zero external crate dependencies (`#![deny(unsafe_code)]`).
 
+pub mod cell_connector;
 pub mod color;
 pub mod curves;
 pub mod graph;
@@ -11,6 +12,12 @@ pub mod minimap;
 pub mod raster;
 pub mod zlib;
 
+pub use cell_connector::{
+    build_base_paths, pressure_core_width, pressure_core_width_for_hunks,
+    render_cell_connector_frame, render_cell_connector_from_paths, BasePath, CellConnectorFrame,
+    CellConnectorSpec, ConnectorCell, Side, WedgeStyle, DEFAULT_MAX_CONNECTOR_CORE_WIDTH,
+    MAX_VISIBLE_CONNECTOR_ROUTES, MIN_CONNECTOR_CORE_WIDTH,
+};
 pub use color::{
     detect_image_colorspace, srgb_to_display_p3, ColorspacePreference, ImageColorspace, Rgb,
     RibbonColors, RibbonPalette, TerminalEnv,

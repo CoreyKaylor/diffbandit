@@ -11,10 +11,11 @@ use diffbandit_diff::staging::HunkStageState;
 use diffbandit_diff::{compute_hunks, text, DiffOptions, Hunk, HunkKind};
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
-    detect_image_colorspace, geometry_key, kitty_core_cols, kitty_divider_px, line_for_pixel_y,
-    marks_from_hunks, render_minimap, render_ribbons, ribbons_from_hunks, zlib, CellSize,
-    ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb, Ribbon,
-    TerminalEnv, Viewport, KITTY_DIVIDER_LINES,
+    build_base_paths, detect_image_colorspace, geometry_key, kitty_core_cols, kitty_divider_px,
+    line_for_pixel_y, marks_from_hunks, pressure_core_width, render_cell_connector_from_paths,
+    render_minimap, render_ribbons, ribbons_from_hunks, zlib, BasePath, CellConnectorSpec,
+    CellSize, ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb,
+    Ribbon, TerminalEnv, Viewport, WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
 };
 use diffbandit_vcs::{
     read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileEntry, FileStatus,
@@ -22,6 +23,7 @@ use diffbandit_vcs::{
 };
 
 use crate::branches_view::{BranchFocus, BranchesView};
+use crate::cell_render::{paint_cell_connector, paint_cell_minimap};
 use crate::cli::CliArgs;
 use crate::fuzzy::FilterBar;
 use crate::log_view::{LogFocus, LogView};
@@ -188,6 +190,8 @@ pub struct App {
     pub left_tokens: Vec<Vec<TokenKind>>,
     pub right_tokens: Vec<Vec<TokenKind>>,
     pub hunks: Vec<Hunk>,
+    base_paths: Vec<BasePath>,
+    cell_core_width: usize,
     pub hunk_stage_states: Vec<HunkStageState>,
     pub current_hunk: usize, // 1-based (0 = none)
     diff_cache: HashMap<String, CachedFileDiff>,
@@ -220,6 +224,7 @@ pub struct App {
     pending_kitty_deletes: String,
 
     pub use_kitty: bool,
+    pub wedge_style: WedgeStyle,
     pub in_tmux: bool,
     pub colorspace: ImageColorspace,
     pub cell: CellSize,
@@ -242,7 +247,13 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cli: CliArgs, cell: CellSize, in_tmux: bool, outer_term: Option<&str>) -> Result<Self, String> {
+    pub fn new(
+        cli: CliArgs,
+        cell: CellSize,
+        use_kitty: bool,
+        in_tmux: bool,
+        outer_term: Option<&str>,
+    ) -> Result<Self, String> {
         let env = TerminalEnv::from_process(outer_term);
         let colorspace = detect_image_colorspace(cli.colorspace, env);
 
@@ -289,6 +300,8 @@ impl App {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -321,7 +334,8 @@ impl App {
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
-            use_kitty: !cli.force_cells,
+            use_kitty,
+            wedge_style: cli.wedge_style,
             in_tmux,
             colorspace,
             cell: cli.cell_px.unwrap_or(cell),
@@ -763,6 +777,8 @@ impl App {
             self.left_tokens.clear();
             self.right_tokens.clear();
             self.hunks.clear();
+            self.base_paths.clear();
+            self.cell_core_width = MIN_CONNECTOR_CORE_WIDTH;
             self.hunk_stage_states.clear();
             self.current_hunk = 0;
             self.invalidate_gfx();
@@ -801,6 +817,8 @@ impl App {
                 self.left_tokens.clear();
                 self.right_tokens.clear();
                 self.hunks.clear();
+                self.base_paths.clear();
+                self.cell_core_width = MIN_CONNECTOR_CORE_WIDTH;
                 self.hunk_stage_states.clear();
                 self.current_hunk = 0;
                 if !self.search.query.is_empty() {
@@ -863,6 +881,9 @@ impl App {
                 self.left_tokens = item.left_tokens;
                 self.right_tokens = item.right_tokens;
                 self.hunks = item.hunks;
+                self.base_paths = build_base_paths(&self.hunks);
+                self.cell_core_width =
+                    pressure_core_width(&self.base_paths, MIN_CONNECTOR_CORE_WIDTH, 16, Some(32));
                 self.hunk_stage_states = item.staged_states;
                 self.loaded = Some(item.loaded);
 
@@ -3865,10 +3886,17 @@ impl App {
         let pane_y = body_y + 1;
         let pane_h = body_h.saturating_sub(1);
 
-        let num_w: u16 = 5;
+        let max_line = self.left_lines.len().max(self.right_lines.len()).max(1);
+        let digits = max_line.to_string().len().max(3);
+        let num_w: u16 = (digits as u16 + 2).min(7);
         let mm_w: u16 = if diff_w >= 40 { 1 } else { 0 };
-        let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, self.cell).max(3) as u16;
-        let gutter_w = (core_cols + 2).min(diff_w.saturating_sub(10).max(3));
+        let gutter_w = if self.use_kitty {
+            let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, self.cell).max(3) as u16;
+            (core_cols + 2).min(diff_w.saturating_sub(10).max(3))
+        } else {
+            let core_cols = (self.cell_core_width as u16).clamp(3, 16);
+            (core_cols + 2).min(diff_w.saturating_sub(24).max(5))
+        };
 
         let fixed = mm_w * 2 + num_w * 2 + gutter_w;
         let avail = diff_w.saturating_sub(fixed);
@@ -3972,6 +4000,7 @@ impl App {
                     self.cell,
                     self.colorspace,
                     self.use_kitty,
+                    self.wedge_style,
                     self.in_tmux,
                     modal_open,
                     &self.search,
@@ -4682,7 +4711,7 @@ impl App {
         {
             self.render_kitty_gfx(kitty_prefix, rows, active_chunk);
         } else {
-            self.render_cell_gutter(rows);
+            self.render_cell_gutter(rows, active_chunk);
             self.render_cell_minimaps(rows, active_chunk);
         }
     }
@@ -4795,10 +4824,11 @@ impl App {
                     .get(h.index.saturating_sub(1))
                     .copied()
             });
+            let digits = (num_rect.w as usize).saturating_sub(2).max(1);
             let num_str = if is_left {
-                format!("{line_num:>4} ")
+                format!(" {line_num:>digits$} ")
             } else {
-                format!(" {line_num:>4}")
+                format!(" {line_num:<digits$} ")
             };
             let mut num_style = Style::default()
                 .fg(if is_cursor_row {
@@ -5100,51 +5130,17 @@ impl App {
         }
     }
 
-    /// Clean Unicode cell connector fallback when `--cells` or `gzk` is active.
-    fn render_cell_gutter(&mut self, rows: usize) {
+    /// Battle-tested Unicode cell connector renderer (`diffbandit.nvim` port)
+    /// with directional wedges (`◥ ◤ ◢ ◣`), native terminal underlines,
+    /// vertical rails (`│`), solid change corridors, and collision avoidance.
+    fn render_cell_gutter(&mut self, rows: usize, active_chunk: Option<usize>) {
         let g = self.layout.gutter;
-        self.screen
-            .fill_rect(g, Style::default().fg(self.theme.border).bg(self.theme.bg));
-        for row in 0..rows {
-            let y = g.y + row as u16;
-            let ry = row as f64 + 0.5;
-            let mut hit: Option<&Ribbon> = None;
-            for r in &self.visible_ribbons {
-                let top = r.lt.min(r.rt);
-                let bot = r.lb.max(r.rb);
-                if ry >= top && ry <= bot {
-                    hit = Some(r);
-                }
-            }
-            if let Some(r) = hit {
-                let col = match r.kind {
-                    HunkKind::Add => self.theme.ribbons.add.fill,
-                    HunkKind::Delete => self.theme.ribbons.delete.fill,
-                    HunkKind::Change => self.theme.ribbons.change.fill,
-                };
-                let fg = match r.kind {
-                    HunkKind::Add => self.theme.ok,
-                    HunkKind::Delete => self.theme.error,
-                    HunkKind::Change => self.theme.accent,
-                };
-                let glyph = if r.active { "━" } else { "─" };
-                for c in 0..g.w {
-                    self.screen.set_cell(
-                        g.x + c,
-                        y,
-                        glyph,
-                        Style::default().fg(fg).bg(col),
-                    );
-                }
-            } else if g.w >= 3 {
-                self.screen.set_cell(
-                    g.x + g.w / 2,
-                    y,
-                    "│",
-                    Style::default().fg(self.theme.border).bg(self.theme.bg),
-                );
-            }
-        }
+        let core_w = (g.w as usize).saturating_sub(2).max(1);
+        let mut spec = CellConnectorSpec::new(self.left_topline, self.right_topline, rows, core_w);
+        spec.active_chunk = active_chunk;
+        spec.wedge_style = self.wedge_style;
+        let frame = render_cell_connector_from_paths(&self.base_paths, &spec);
+        paint_cell_connector(&mut self.screen, g, &frame, &self.theme);
     }
 
     fn render_cell_minimaps(&mut self, rows: usize, active_chunk: Option<usize>) {
@@ -5160,33 +5156,32 @@ impl App {
             } else {
                 self.right_lines.len().max(1)
             };
+            let top = if is_left {
+                self.left_topline
+            } else {
+                self.right_topline
+            };
+            let cursor = if is_left {
+                Some(self.left_cursor)
+            } else {
+                Some(self.right_cursor)
+            };
             let side = if is_left {
                 MinimapSide::Left
             } else {
                 MinimapSide::Right
             };
             let marks = marks_from_hunks(&self.hunks, side, active_chunk);
-            for r in 0..rows {
-                let y = rect.y + r as u16;
-                let line_lo = (r * total) / rows + 1;
-                let line_hi = ((r + 1) * total) / rows + 1;
-                let mark = marks
-                    .iter()
-                    .find(|m| m.start_line <= line_hi && m.start_line + m.line_count >= line_lo);
-                let st = match mark {
-                    Some(m) => {
-                        let fg = match m.kind {
-                            HunkKind::Add => self.theme.ok,
-                            HunkKind::Delete => self.theme.error,
-                            HunkKind::Change => self.theme.accent,
-                        };
-                        Style::default().fg(fg).bg(self.theme.bg_alt)
-                    }
-                    None => Style::default().fg(self.theme.border).bg(self.theme.bg_alt),
-                };
-                self.screen
-                    .set_cell(rect.x, y, if mark.is_some() { "┃" } else { " " }, st);
-            }
+            paint_cell_minimap(
+                &mut self.screen,
+                rect,
+                &marks,
+                total,
+                top,
+                rows,
+                cursor,
+                &self.theme,
+            );
         }
     }
 
@@ -5631,7 +5626,7 @@ mod tests {
             right.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         let frame = app.render(120, 32);
         // Must contain DEC 2026 sync frame, Kitty graphics transmit, and U+10EEEE placeholders.
         assert!(frame.starts_with(kitty::SYNC_START));
@@ -5681,7 +5676,7 @@ mod tests {
             right.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         app.sidebar_open = true;
         app.focus = Focus::Sidebar;
         let _ = app.render(120, 24);
@@ -5749,7 +5744,7 @@ mod tests {
             right.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         let _ = app.render(120, 28);
         assert_eq!(app.hunks.len(), 4);
         assert_eq!(app.current_hunk, 1);
@@ -5792,7 +5787,7 @@ mod tests {
             right.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         app.sidebar_open = true;
         app.focus = Focus::Sidebar;
         app.entries = vec![
@@ -5914,6 +5909,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -5943,6 +5940,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -6066,7 +6064,7 @@ mod tests {
             output.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         assert!(app.merge_view.is_some());
         assert_eq!(app.merge_view.as_ref().unwrap().doc.slots.len(), 2);
         assert_eq!(app.merge_view.as_ref().unwrap().doc.unresolved_count(), 2);
@@ -6197,6 +6195,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -6226,6 +6226,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -6315,7 +6316,7 @@ mod tests {
             output.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         let _ = app.render(140, 30);
 
         // Move cursor with `j` down to line 8 (conflict #2) without pressing `]c`.
@@ -6417,7 +6418,7 @@ mod tests {
             output.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         let _ = app.render(140, 30);
 
         // Move cursor to line 5 (`metrics: false` — anchor of `workers: 4`) and press `>>`.
@@ -6489,7 +6490,7 @@ mod tests {
             right.display().to_string(),
         ])
         .unwrap();
-        let mut app = App::new(cli, CellSize::new(16, 32), false, None).unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), true, false, None).unwrap();
         let frame = app.render(120, 24);
         // Word-diff emphasis background (`emph_change` = #4e74b5 = 78;116;181) must appear!
         assert!(frame.contains("48;2;78;116;181"));
@@ -6550,7 +6551,7 @@ mod tests {
             out.display().to_string(),
         ])
         .unwrap();
-        let mut mapp = App::new(mcli, CellSize::new(16, 32), false, None).unwrap();
+        let mut mapp = App::new(mcli, CellSize::new(16, 32), true, false, None).unwrap();
         let mframe = mapp.render(140, 24);
         // Word-diff emphasis (`emph_change`) appears in 3-way merge panes!
         assert!(mframe.contains("48;2;78;116;181"));
@@ -6640,6 +6641,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -6669,6 +6672,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: false,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -6845,6 +6849,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -6874,6 +6880,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -7041,6 +7048,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -7070,6 +7079,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -7226,6 +7236,8 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -7255,6 +7267,7 @@ mod tests {
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
             use_kitty: true,
+            wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
             colorspace: ImageColorspace::Srgb,
             cell: CellSize::new(16, 32),
@@ -7337,6 +7350,75 @@ mod tests {
         assert!(app.right_lines.join("\n").contains("stashed-1"));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.sidebar_tab, SidebarTab::Stashes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cell_mode_renders_wedges_rails_halfblock_minimaps_and_3way_merge() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit-tui-cells-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let left_p = dir.join("left.rs");
+        let right_p = dir.join("right.rs");
+        std::fs::write(
+            &left_p,
+            "fn a() {}\nfn b() {}\nfn del_1() {}\nfn del_2() {}\nfn c() {}\nfn old_line() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn g() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &right_p,
+            "fn a() {}\nfn b() {}\nfn add_1() {}\nfn add_2() {}\nfn c() {}\nfn new_line_1() {}\nfn new_line_2() {}\nfn d() {}\nfn e() {}\nfn f() {}\nfn g() {}\n",
+        )
+        .unwrap();
+
+        let cli = CliArgs {
+            scope: DiffScope::Files {
+                left: left_p.clone(),
+                right: right_p.clone(),
+            },
+            renderer: crate::cli::RendererMode::Cells,
+            ..Default::default()
+        };
+        let mut app = App::new(cli, CellSize::new(16, 32), false, false, None).unwrap();
+        let frame = app.render(120, 24);
+        assert!(!frame.contains(kitty::PLACEHOLDER));
+        // Must contain directional transition wedges (◥ / ◤) and half-block minimap (`▀`).
+        assert!(frame.contains('◥') || frame.contains('◤'), "expected directional wedges in cell mode");
+        assert!(frame.contains('▀'), "expected 2x half-block minimap cells");
+
+        // 3-way merge in cell mode renders dual connectors with wedges and zero Kitty placeholders.
+        let base_p = dir.join("base.rs");
+        let loc_p = dir.join("loc.rs");
+        let rem_p = dir.join("rem.rs");
+        let out_p = dir.join("out.rs");
+        std::fs::write(&base_p, "line 1\nline 2\nline 3\nline 4\n").unwrap();
+        std::fs::write(&loc_p, "line 1\nlocal_added\nline 2\nline 3\nline 4\n").unwrap();
+        std::fs::write(&rem_p, "line 1\nline 2\nremote_added\nline 3\nline 4\n").unwrap();
+        std::fs::write(&out_p, "line 1\nline 2\nline 3\nline 4\n").unwrap();
+        let mcli = CliArgs {
+            scope: DiffScope::Files {
+                left: loc_p.clone(),
+                right: rem_p.clone(),
+            },
+            merge_files: Some(crate::cli::MergeFilesArg {
+                base: base_p,
+                local: loc_p,
+                remote: rem_p,
+                output: out_p,
+            }),
+            renderer: crate::cli::RendererMode::Cells,
+            ..Default::default()
+        };
+        let mut mapp = App::new(mcli, CellSize::new(16, 32), false, false, None).unwrap();
+        let mframe = mapp.render(140, 24);
+        assert!(!mframe.contains(kitty::PLACEHOLDER));
+        assert!(
+            mframe.contains('◥') || mframe.contains('◤'),
+            "expected directional wedges in 3-way merge cell mode"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

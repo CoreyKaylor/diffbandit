@@ -2,7 +2,9 @@
 
 mod app;
 mod branches_view;
+mod cell_render;
 mod cli;
+mod detect;
 mod fuzzy;
 mod log_view;
 mod merge_view;
@@ -15,7 +17,6 @@ mod syntax;
 mod theme;
 
 use std::io::{self, Write};
-use std::process::Command;
 use std::time::Duration;
 
 use crossterm::event::{
@@ -29,32 +30,6 @@ use crossterm::terminal::{
 use diffbandit_gfx::CellSize;
 
 use crate::app::{run_external, App};
-
-fn detect_tmux() -> (bool, Option<String>, Option<CellSize>) {
-    if std::env::var_os("TMUX").is_none() {
-        return (false, None, None);
-    }
-    let out = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "#{client_termtype}\t#{client_cell_width}\t#{client_cell_height}",
-        ])
-        .output();
-    let Ok(out) = out else {
-        return (true, None, None);
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut parts = text.trim().split('\t');
-    let term = parts.next().map(String::from);
-    let cw = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let ch = parts.next().and_then(|s| s.parse::<u32>().ok());
-    let cell = match (cw, ch) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Some(CellSize::new(w, h)),
-        _ => None,
-    };
-    (true, term, cell)
-}
 
 fn measure_cell_px(tmux_cell: Option<CellSize>) -> CellSize {
     if let Some(c) = tmux_cell {
@@ -118,10 +93,16 @@ fn main() {
         return;
     }
 
-    let (in_tmux, outer_term, tmux_cell) = detect_tmux();
-    let cell = measure_cell_px(tmux_cell);
+    let caps = detect::detect_terminal_caps(parsed.renderer);
+    let cell = measure_cell_px(caps.tmux_cell);
 
-    let mut app = match App::new(parsed, cell, in_tmux, outer_term.as_deref()) {
+    let mut app = match App::new(
+        parsed,
+        cell,
+        caps.use_kitty,
+        caps.in_tmux,
+        caps.outer_term.as_deref(),
+    ) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("diffbandit: {err}");
@@ -187,7 +168,8 @@ fn run_loop(app: &mut App) -> io::Result<()> {
                     dirty = true;
                 }
                 Event::Resize(_, _) => {
-                    app.cell = measure_cell_px(detect_tmux().2);
+                    let tmux_cell = detect::query_tmux().and_then(|i| i.cell);
+                    app.cell = measure_cell_px(tmux_cell);
                     app.invalidate_gfx();
                     dirty = true;
                 }
