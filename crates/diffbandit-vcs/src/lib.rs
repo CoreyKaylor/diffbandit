@@ -304,6 +304,220 @@ pub struct StashDetails {
     pub files: Vec<CommitFileStat>,
 }
 
+/// Kind of in-progress Git sequencer or merge operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    Rebase,
+    CherryPick,
+    Revert,
+    Merge,
+}
+
+impl OperationKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "REBASE",
+            Self::CherryPick => "CHERRY-PICK",
+            Self::Revert => "REVERT",
+            Self::Merge => "MERGE",
+        }
+    }
+
+    pub fn subcmd(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+/// Active Git sequencer / merge operation for guided conflict recovery banners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InProgressOperation {
+    pub kind: OperationKind,
+    pub branch: Option<String>,
+    pub onto: Option<String>,
+    pub step: Option<usize>,
+    pub total: Option<usize>,
+    pub stopped_sha: Option<String>,
+    pub stopped_subject: Option<String>,
+    pub conflicts: usize,
+    pub can_skip: bool,
+}
+
+/// Result of a history operation that may either finish cleanly or pause on conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationOutcome {
+    pub message: String,
+    pub conflicted: bool,
+}
+
+/// Mode for safe branch reset (`git reset --soft|--mixed|--hard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Mixed => "mixed",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+/// Action assigned to one commit in the Visual Interactive Rebase Planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Reword => "reword",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
+        }
+    }
+
+    pub fn pill(self) -> &'static str {
+        match self {
+            Self::Pick => "[pick  ]",
+            Self::Reword => "[reword]",
+            Self::Squash => "[squash]",
+            Self::Fixup => "[fixup ]",
+            Self::Drop => "[drop  ]",
+        }
+    }
+}
+
+/// One commit row inside an interactive rebase plan (oldest -> newest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePlanItem {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub age: String,
+    pub subject: String,
+    pub message: String,
+    pub is_merge: bool,
+    pub action: RebaseAction,
+    pub new_message: Option<String>,
+}
+
+/// Resulting commit entry shown in the live Before -> After preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePreviewEntry {
+    pub short_hash: String,
+    pub subject: String,
+    pub reworded: bool,
+    pub edited: bool,
+    pub squashed: usize,
+    pub fixups: usize,
+}
+
+/// Summary counts for a rebase plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebasePreviewCounts {
+    pub total: usize,
+    pub kept: usize,
+    pub reworded: usize,
+    pub squashed: usize,
+    pub fixups: usize,
+    pub dropped: usize,
+}
+
+/// Compute the live Before -> After commit history preview for an interactive rebase plan.
+pub fn compute_rebase_preview(
+    plan: &[RebasePlanItem],
+) -> (Vec<RebasePreviewEntry>, RebasePreviewCounts) {
+    let mut entries: Vec<RebasePreviewEntry> = Vec::new();
+    let mut counts = RebasePreviewCounts {
+        total: plan.len(),
+        ..Default::default()
+    };
+
+    for item in plan {
+        match item.action {
+            RebaseAction::Drop => {
+                counts.dropped += 1;
+            }
+            RebaseAction::Squash | RebaseAction::Fixup => {
+                if let Some(cur) = entries.last_mut() {
+                    if item.action == RebaseAction::Squash {
+                        counts.squashed += 1;
+                        cur.squashed += 1;
+                        if let Some(ref msg) = item.new_message {
+                            let trimmed = msg.trim();
+                            if !trimmed.is_empty() {
+                                cur.subject = trimmed.lines().next().unwrap_or("").to_string();
+                                cur.edited = true;
+                            }
+                        }
+                    } else {
+                        counts.fixups += 1;
+                        cur.fixups += 1;
+                    }
+                }
+            }
+            RebaseAction::Pick | RebaseAction::Reword => {
+                let edited = item
+                    .new_message
+                    .as_deref()
+                    .map(|m| !m.trim().is_empty())
+                    .unwrap_or(false);
+                let subject = if edited {
+                    item.new_message
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    item.subject.clone()
+                };
+                if item.action == RebaseAction::Reword {
+                    counts.reworded += 1;
+                }
+                counts.kept += 1;
+                entries.push(RebasePreviewEntry {
+                    short_hash: item.short_hash.clone(),
+                    subject,
+                    reworded: item.action == RebaseAction::Reword,
+                    edited,
+                    squashed: 0,
+                    fixups: 0,
+                });
+            }
+        }
+    }
+
+    (entries, counts)
+}
+
 /// Repository handle encapsulating detected VCS kind and root directory.
 #[derive(Debug, Clone)]
 pub struct Repo {
@@ -936,6 +1150,102 @@ impl Repo {
             VcsKind::Files => Err("cannot commit outside a repository".to_string()),
         }
     }
+
+    pub fn in_progress_operation(&self) -> Option<InProgressOperation> {
+        match self.kind {
+            VcsKind::Git => git::in_progress_operation(&self.root),
+            VcsKind::Jj | VcsKind::Files => None,
+        }
+    }
+
+    pub fn operation_continue(&self) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::operation_continue(&self.root),
+            _ => Err("sequencer continue is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn operation_skip(&self) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::operation_skip(&self.root),
+            _ => Err("sequencer skip is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn operation_abort(&self) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::operation_abort(&self.root),
+            _ => Err("sequencer abort is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn is_ancestor(&self, rev: &str, descendant: &str) -> bool {
+        match self.kind {
+            VcsKind::Git => git::is_ancestor(&self.root, rev, descendant),
+            _ => false,
+        }
+    }
+
+    pub fn is_worktree_dirty(&self) -> bool {
+        match self.kind {
+            VcsKind::Git => git::is_worktree_dirty(&self.root),
+            _ => false,
+        }
+    }
+
+    pub fn short_commit(&self, rev: &str) -> Option<String> {
+        match self.kind {
+            VcsKind::Git => git::short_commit(&self.root, rev),
+            _ => None,
+        }
+    }
+
+    pub fn cherry_pick(&self, rev: &str, no_commit: bool) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::cherry_pick(&self.root, rev, no_commit),
+            _ => Err("cherry-pick is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn revert_commit(&self, rev: &str, no_commit: bool) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::revert_commit(&self.root, rev, no_commit),
+            _ => Err("revert is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn reset_branch(&self, rev: &str, mode: ResetMode) -> Result<String, String> {
+        match self.kind {
+            VcsKind::Git => git::reset_branch(&self.root, rev, mode),
+            _ => Err("branch reset is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn rebase_commits(&self, base_rev: &str) -> Result<Vec<RebasePlanItem>, String> {
+        match self.kind {
+            VcsKind::Git => git::rebase_commits(&self.root, base_rev),
+            _ => Err("interactive rebase is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn rebase_onto(&self, onto_ref: &str, autostash: bool) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::rebase_onto(&self.root, onto_ref, autostash),
+            _ => Err("rebase is only available in Git repositories".to_string()),
+        }
+    }
+
+    pub fn execute_interactive_rebase(
+        &self,
+        base_rev: &str,
+        plan: &[RebasePlanItem],
+        autostash: bool,
+    ) -> Result<OperationOutcome, String> {
+        match self.kind {
+            VcsKind::Git => git::execute_interactive_rebase(&self.root, base_rev, plan, autostash),
+            _ => Err("interactive rebase is only available in Git repositories".to_string()),
+        }
+    }
 }
 
 pub fn is_binary_bytes(bytes: &[u8]) -> bool {
@@ -1295,5 +1605,125 @@ mod tests {
         assert_eq!(det.changed_files.len(), 1);
         assert_eq!(det.changed_files[0].path, "graph.rs");
         assert_eq!(det.changed_files[0].added, 2);
+    }
+
+    #[test]
+    fn git_interactive_rebase_cherry_pick_revert_reset_and_conflict_recovery() {
+        let tr = make_temp_git_repo();
+        let rev_head = |dir: &Path| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let base_sha = rev_head(&tr.dir);
+
+        for (file, content, msg) in [
+            ("c1.txt", "one\n", "feat: commit one"),
+            ("c2.txt", "two\n", "feat: commit two"),
+            ("c3.txt", "three\n", "wip: fixup three"),
+            ("c4.txt", "four\n", "temp: drop four"),
+            ("c5.txt", "five\n", "feat: commit five"),
+        ] {
+            std::fs::write(tr.dir.join(file), content).unwrap();
+            git_cmd(&tr.dir, &["add", file]);
+            git_cmd(&tr.dir, &["commit", "-q", "-m", msg]);
+        }
+
+        let mut plan = tr.repo.rebase_commits(&base_sha).unwrap();
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].subject, "feat: commit one");
+        assert_eq!(plan[4].subject, "feat: commit five");
+
+        // Reword #1, squash #2 with custom message, fixup #3, drop #4, pick #5.
+        plan[0].action = RebaseAction::Reword;
+        plan[0].new_message = Some("feat: polished one".to_string());
+        plan[1].action = RebaseAction::Squash;
+        plan[1].new_message = Some("feat: unified 1+2".to_string());
+        plan[2].action = RebaseAction::Fixup;
+        plan[3].action = RebaseAction::Drop;
+
+        let (preview, counts) = compute_rebase_preview(&plan);
+        assert_eq!(counts.total, 5);
+        assert_eq!(counts.kept, 2);
+        assert_eq!(counts.squashed, 1);
+        assert_eq!(counts.fixups, 1);
+        assert_eq!(counts.dropped, 1);
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].subject, "feat: unified 1+2");
+        assert_eq!(preview[1].subject, "feat: commit five");
+
+        let outcome = tr
+            .repo
+            .execute_interactive_rebase(&base_sha, &plan, false)
+            .unwrap();
+        assert!(!outcome.conflicted);
+
+        let after = tr.repo.rebase_commits(&base_sha).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].subject, "feat: unified 1+2");
+        assert_eq!(after[1].subject, "feat: commit five");
+        assert!(tr.dir.join("c1.txt").exists());
+        assert!(tr.dir.join("c2.txt").exists());
+        assert!(tr.dir.join("c3.txt").exists());
+        assert!(!tr.dir.join("c4.txt").exists());
+        assert!(tr.dir.join("c5.txt").exists());
+
+        // Cherry-pick, revert, and safe reset.
+        git_cmd(&tr.dir, &["switch", "-q", "-c", "side", &base_sha]);
+        std::fs::write(tr.dir.join("side.txt"), "side\n").unwrap();
+        git_cmd(&tr.dir, &["add", "side.txt"]);
+        git_cmd(&tr.dir, &["commit", "-q", "-m", "feat: side"]);
+        let side_sha = rev_head(&tr.dir);
+
+        std::fs::write(tr.dir.join("app.txt"), "SIDE CONFLICT\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "feat: side conflict"]);
+        let conflict_sha = rev_head(&tr.dir);
+
+        git_cmd(&tr.dir, &["switch", "-q", "main"]);
+        let cp = tr.repo.cherry_pick(&side_sha, false).unwrap();
+        assert!(!cp.conflicted);
+        assert!(tr.dir.join("side.txt").exists());
+
+        let before_revert = rev_head(&tr.dir);
+        let rv = tr.repo.revert_commit(&before_revert, false).unwrap();
+        assert!(!rv.conflicted);
+        assert!(!tr.dir.join("side.txt").exists());
+
+        tr.repo.reset_branch(&before_revert, ResetMode::Soft).unwrap();
+        assert!(tr.repo.is_worktree_dirty());
+        tr.repo.reset_branch(&before_revert, ResetMode::Hard).unwrap();
+        assert!(!tr.repo.is_worktree_dirty());
+
+        // Trigger a cherry-pick conflict, detect in_progress_operation, resolve, and Continue.
+        std::fs::write(tr.dir.join("app.txt"), "MAIN CONFLICT\n").unwrap();
+        git_cmd(&tr.dir, &["commit", "-q", "-am", "feat: main conflict"]);
+        let cp_conf = tr.repo.cherry_pick(&conflict_sha, false).unwrap();
+        assert!(cp_conf.conflicted);
+        let op = tr.repo.in_progress_operation().unwrap();
+        assert_eq!(op.kind, OperationKind::CherryPick);
+        assert_eq!(op.conflicts, 1);
+
+        std::fs::write(tr.dir.join("app.txt"), "RESOLVED\n").unwrap();
+        git_cmd(&tr.dir, &["add", "app.txt"]);
+        let op_ready = tr.repo.in_progress_operation().unwrap();
+        assert_eq!(op_ready.conflicts, 0);
+        let cont = tr.repo.operation_continue().unwrap();
+        assert!(!cont.conflicted);
+        assert!(tr.repo.in_progress_operation().is_none());
+
+        // Trigger rebase conflict and verify Abort restores cleanly.
+        git_cmd(&tr.dir, &["switch", "-q", "side"]);
+        let rb = tr.repo.rebase_onto("main", false).unwrap();
+        assert!(rb.conflicted);
+        assert_eq!(
+            tr.repo.in_progress_operation().unwrap().kind,
+            OperationKind::Rebase
+        );
+        tr.repo.operation_abort().unwrap();
+        assert!(tr.repo.in_progress_operation().is_none());
     }
 }

@@ -9,6 +9,7 @@ mod fuzzy;
 mod log_view;
 mod merge_view;
 mod panel_tree;
+mod rebase_view;
 mod screen;
 mod scroll;
 mod search;

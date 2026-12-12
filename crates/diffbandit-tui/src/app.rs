@@ -18,8 +18,9 @@ use diffbandit_gfx::{
     Ribbon, TerminalEnv, Viewport, WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
 };
 use diffbandit_vcs::{
-    read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope, FileEntry, FileStatus,
-    LoadedDiff, Repo, RepoSummary, StageState, StashInfo, UndoStack, VcsKind,
+    compute_rebase_preview, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope,
+    FileEntry, FileStatus, InProgressOperation, LoadedDiff, OperationOutcome, RebaseAction, Repo,
+    RepoSummary, ResetMode, StageState, StashInfo, UndoStack, VcsKind,
 };
 
 use crate::branches_view::{BranchFocus, BranchesView};
@@ -29,6 +30,7 @@ use crate::fuzzy::FilterBar;
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
+use crate::rebase_view::{RebaseFocus, RebaseView};
 use crate::screen::{Rect, Screen, Style};
 use crate::scroll;
 use crate::search::{SearchMatch, SearchOrigin, SearchPane, SearchState};
@@ -148,6 +150,36 @@ pub struct FileActionsModal {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone)]
+pub enum ChoiceAction {
+    CherryPick { hash: String, no_commit: bool },
+    Revert { hash: String, no_commit: bool },
+    Reset { hash: String, short: String, mode: ResetMode },
+    ConfirmHardReset { hash: String },
+    RebaseInteractive { base_rev: String, base_label: String },
+    RebaseStandard { onto: String, autostash: bool },
+    ExecuteInteractiveRebase,
+    ConfirmAbortOperation,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChoiceItem {
+    pub label: String,
+    pub danger: bool,
+    pub positive: bool,
+    pub action: ChoiceAction,
+}
+
+#[derive(Default)]
+pub struct ChoiceModal {
+    pub open: bool,
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<ChoiceItem>,
+    pub selected: usize,
+}
+
 #[derive(Clone)]
 struct CachedFileDiff {
     loaded: LoadedDiff,
@@ -162,6 +194,7 @@ struct CachedFileDiff {
 pub struct App {
     pub repo: Option<Repo>,
     pub repo_summary: RepoSummary,
+    pub in_progress_op: Option<InProgressOperation>,
     pub scope: DiffScope,
     pub base_scope: DiffScope,
     pub entries: Vec<FileEntry>,
@@ -212,9 +245,12 @@ pub struct App {
     pub show_help: bool,
     pub commit_modal: CommitModal,
     pub file_actions_modal: FileActionsModal,
+    pub choice_modal: ChoiceModal,
     pub prompt_modal: PromptModal,
     pending_confirm: Option<PendingConfirm>,
     pub merge_view: Option<MergeView>,
+    pub rebase_view: Option<RebaseView>,
+    pub rebase_return_tab: Option<SidebarTab>,
     pub log_view: LogView,
     pub branches_view: BranchesView,
     pub stashes_view: StashesView,
@@ -276,6 +312,7 @@ impl App {
         let mut app = Self {
             repo,
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             base_scope: scope.clone(),
             scope,
             entries: Vec::new(),
@@ -324,9 +361,12 @@ impl App {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -437,6 +477,7 @@ impl App {
         if let Some(ref mut repo) = self.repo {
             repo.refresh_branch();
             self.repo_summary = repo.summary();
+            self.in_progress_op = repo.in_progress_operation();
             match repo.list_commits(200) {
                 Ok(c) => self.commits = c,
                 Err(_) => self.commits.clear(),
@@ -1822,6 +1863,7 @@ impl App {
         if let Some(ref mut repo) = self.repo {
             repo.refresh_branch();
             self.repo_summary = repo.summary();
+            self.in_progress_op = repo.in_progress_operation();
             if let Ok(list) = repo.list_entries(&self.scope) {
                 self.entries = list;
             }
@@ -2407,6 +2449,37 @@ impl App {
             return;
         }
 
+        // Generic IDE Choice Modal (cherry-pick, revert, safe reset, rebase confirm, abort confirm).
+        if self.choice_modal.open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.choice_modal.open = false;
+                    self.invalidate_gfx();
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !self.choice_modal.items.is_empty() {
+                        self.choice_modal.selected = (self.choice_modal.selected + 1)
+                            .min(self.choice_modal.items.len() - 1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.choice_modal.selected = self.choice_modal.selected.saturating_sub(1);
+                }
+                KeyCode::Enter => {
+                    self.execute_selected_choice();
+                }
+                KeyCode::Char(d @ '1'..='9') => {
+                    let idx = (d as usize) - ('1' as usize);
+                    if idx < self.choice_modal.items.len() {
+                        self.choice_modal.selected = idx;
+                        self.execute_selected_choice();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         // File actions modal captures input while open.
         if self.file_actions_modal.open {
             match key.code {
@@ -2444,6 +2517,11 @@ impl App {
                 self.show_help = false;
                 self.invalidate_gfx();
             }
+            return;
+        }
+
+        if self.rebase_view.is_some() {
+            self.handle_rebase_view_key(key);
             return;
         }
 
@@ -2597,6 +2675,18 @@ impl App {
                         if let Some(ref mut mv) = self.merge_view {
                             self.status_msg = mv.resolve_all_simple();
                         }
+                        return;
+                    }
+                    "gc" => {
+                        self.run_operation_continue();
+                        return;
+                    }
+                    "gs" => {
+                        self.run_operation_skip();
+                        return;
+                    }
+                    "ga" => {
+                        self.prompt_operation_abort();
                         return;
                     }
                     "gz" => {
@@ -3211,6 +3301,18 @@ impl App {
                     self.status_msg = self.log_view.toggle_all_branches(repo);
                 }
             }
+            KeyCode::Char('i') => {
+                self.open_rebase_from_selected_log_commit();
+            }
+            KeyCode::Char('y') => {
+                self.open_cherry_pick_modal();
+            }
+            KeyCode::Char('v') => {
+                self.open_revert_modal();
+            }
+            KeyCode::Char('X') => {
+                self.open_reset_modal();
+            }
             KeyCode::Enter => {
                 self.open_selected_log_commit_in_diff();
             }
@@ -3384,6 +3486,9 @@ impl App {
             }
             KeyCode::Char('m') => {
                 self.merge_selected_branch();
+            }
+            KeyCode::Char('r') => {
+                self.open_rebase_onto_branch_modal();
             }
             KeyCode::Char('d') => {
                 self.delete_selected_branch(false);
@@ -3646,6 +3751,7 @@ impl App {
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
         if self.commit_modal.open
             || self.file_actions_modal.open
+            || self.choice_modal.open
             || self.prompt_modal.open
             || self.show_help
         {
@@ -3653,6 +3759,19 @@ impl App {
         }
         let col = ev.column;
         let row = ev.row;
+
+        if let Some(ref mut rv) = self.rebase_view {
+            if rv.editor_open {
+                return;
+            }
+            match ev.kind {
+                MouseEventKind::ScrollDown => rv.move_selection(3, self.repo.as_ref()),
+                MouseEventKind::ScrollUp => rv.move_selection(-3, self.repo.as_ref()),
+                MouseEventKind::Down(MouseButton::Left) => rv.click_at(col, row, self.repo.as_ref()),
+                _ => {}
+            }
+            return;
+        }
 
         if self.sidebar_tab == SidebarTab::Log {
             match ev.kind {
@@ -3948,8 +4067,12 @@ impl App {
         let modal_open = self.show_help
             || self.commit_modal.open
             || self.file_actions_modal.open
+            || self.choice_modal.open
             || self.prompt_modal.open;
-        if self.sidebar_tab == SidebarTab::Log {
+        if let Some(ref mut rv) = self.rebase_view {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            rv.render(&mut self.screen, full_body, &self.theme);
+        } else if self.sidebar_tab == SidebarTab::Log {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             self.log_view.render(
                 &mut self.screen,
@@ -4015,6 +4138,8 @@ impl App {
             self.render_commit_modal();
         } else if self.prompt_modal.open {
             self.render_prompt_modal();
+        } else if self.choice_modal.open {
+            self.render_choice_modal();
         } else if self.file_actions_modal.open {
             self.render_file_actions_modal();
         } else if self.show_help {
@@ -4046,14 +4171,35 @@ impl App {
             }
             None => " standalone ".to_string(),
         };
-        let scope_lbl = if self.sidebar_tab == SidebarTab::Log {
+        let scope_lbl = if self.rebase_view.is_some() {
+            " REBASE PLANNER ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Log {
             " COMMIT GRAPH ".to_string()
         } else if self.sidebar_tab == SidebarTab::Branches {
             " BRANCHES ".to_string()
         } else if self.sidebar_tab == SidebarTab::Stashes {
             " STASHES ".to_string()
         } else if self.merge_view.is_some() {
-            " 3-WAY MERGE ".to_string()
+            if let Some(ref op) = self.in_progress_op {
+                format!(" 3-WAY MERGE ({}) ", op.kind.label())
+            } else {
+                " 3-WAY MERGE ".to_string()
+            }
+        } else if let Some(ref op) = self.in_progress_op {
+            let step = match (op.step, op.total) {
+                (Some(s), Some(t)) => format!(" {s}/{t}"),
+                _ => String::new(),
+            };
+            if op.conflicts > 0 {
+                format!(
+                    " ⚡ {}{step} · {} conflict{} ",
+                    op.kind.label(),
+                    op.conflicts,
+                    if op.conflicts == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(" ✓ {}{step} ready (gc) ", op.kind.label())
+            }
         } else {
             format!(" {} ", self.scope.label())
         };
@@ -4479,6 +4625,95 @@ impl App {
                                     Style::default().fg(self.theme.fg_dim).bg(row_bg),
                                 );
                             }
+                        }
+                    }
+                }
+                // Guided Conflict Recovery Card pinned cleanly at bottom of Files sidebar.
+                if let Some(ref op) = self.in_progress_op {
+                    if body.h >= 6 {
+                        let card_y = body.y + body.h.saturating_sub(3);
+                        let card_rect = Rect::new(body.x, card_y, body.w, 3);
+                        let card_bg = self.theme.bg_bar;
+                        self.screen.fill_rect(card_rect, Style::default().bg(card_bg));
+                        let step = match (op.step, op.total) {
+                            (Some(s), Some(t)) => format!(" {s}/{t}"),
+                            _ => String::new(),
+                        };
+                        let avail_w = body.w.saturating_sub(2) as usize;
+                        let sha_inline = op
+                            .stopped_sha
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default();
+                        let (line1, sha_shown_on_line1, fg1) = if op.conflicts > 0 {
+                            let noun = if op.conflicts == 1 {
+                                "conflict"
+                            } else {
+                                "conflicts"
+                            };
+                            let full = format!(
+                                "⚡ {}{step}{sha_inline} · {} {noun}",
+                                op.kind.label(),
+                                op.conflicts
+                            );
+                            if full.chars().count() <= avail_w {
+                                (full, !sha_inline.is_empty(), self.theme.error)
+                            } else {
+                                (
+                                    format!(
+                                        "⚡ {}{step} · {} {noun}",
+                                        op.kind.label(),
+                                        op.conflicts
+                                    ),
+                                    false,
+                                    self.theme.error,
+                                )
+                            }
+                        } else {
+                            (
+                                format!("✓ {}{step} ready to continue", op.kind.label()),
+                                false,
+                                self.theme.ok,
+                            )
+                        };
+                        self.screen.put_str(
+                            body.x + 1,
+                            card_y,
+                            body.w.saturating_sub(2),
+                            &line1,
+                            Style::default().fg(fg1).bg(card_bg).bold(),
+                        );
+                        let actions = if op.can_skip {
+                            "gc Continue │ gs Skip │ ga Abort"
+                        } else {
+                            "gc Continue │ ga Abort"
+                        };
+                        self.screen.put_str(
+                            body.x + 1,
+                            card_y + 1,
+                            body.w.saturating_sub(2),
+                            actions,
+                            Style::default().fg(self.theme.warn).bg(card_bg),
+                        );
+                        let detail = match (
+                            (!sha_shown_on_line1)
+                                .then_some(op.stopped_sha.as_deref())
+                                .flatten(),
+                            op.stopped_subject.as_deref(),
+                        ) {
+                            (Some(s), Some(subj)) => Some(format!("{s} {subj}")),
+                            (Some(s), None) => Some(s.to_string()),
+                            (None, Some(subj)) => Some(subj.to_string()),
+                            (None, None) => None,
+                        };
+                        if let Some(ref text) = detail {
+                            self.screen.put_str(
+                                body.x + 1,
+                                card_y + 2,
+                                body.w.saturating_sub(2),
+                                text,
+                                Style::default().fg(self.theme.fg_dim).bg(card_bg),
+                            );
                         }
                     }
                 }
@@ -5271,10 +5506,20 @@ impl App {
                 ),
                 None => format!(" /{} [no matches] │ Esc clear ", self.search.query),
             }
+        } else if self.rebase_view.is_some() {
+            " p pick │ r reword │ s squash │ f fixup │ d drop │ e edit msg │ J/K move │ A autostash │ Enter diff │ x execute │ Esc cancel ".to_string()
+        } else if let Some(ref op) = self.in_progress_op {
+            let skip_hint = if op.can_skip { " │ gs skip" } else { "" };
+            format!(
+                " ⚡ {} in progress ({} conflict{}) │ gc continue{skip_hint} │ ga abort │ ]c/[c conflicts │ w save ",
+                op.kind.label(),
+                op.conflicts,
+                if op.conflicts == 1 { "" } else { "s" }
+            )
         } else if self.sidebar_tab == SidebarTab::Log {
-            " j/k nav │ / filter │ Tab details │ Enter open diff │ a all/HEAD │ gzk kitty │ f/p/P sync │ 1:Files 3:Br 4:St │ q quit ".to_string()
+            " j/k nav │ / filter │ Enter diff │ i rebase │ y pick │ v revert │ X reset │ a all/HEAD │ 1:Files 3:Br 4:St │ q quit ".to_string()
         } else if self.sidebar_tab == SidebarTab::Branches {
-            " j/k nav │ / filter │ Enter view diff │ Space checkout │ n new │ m merge │ d/D del │ Tab files │ 1:Files 2:Log 4:St │ q quit ".to_string()
+            " j/k nav │ / filter │ Enter diff │ Space checkout │ r rebase │ m merge │ n new │ d/D del │ 1:Files 2:Log 4:St │ q quit ".to_string()
         } else if self.sidebar_tab == SidebarTab::Stashes {
             " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new stash │ Tab files │ 1:Files 2:Log 3:Br │ q quit ".to_string()
         } else if self.merge_view.is_some() {
@@ -5455,6 +5700,756 @@ impl App {
                 &item.label,
                 Style::default().fg(fg).bg(bg),
             );
+        }
+    }
+
+    fn render_choice_modal(&mut self) {
+        let count = self.choice_modal.items.len();
+        let has_sub = !self.choice_modal.subtitle.is_empty();
+        let w = (self.screen.width * 3 / 4)
+            .clamp(54, 86)
+            .min(self.screen.width.saturating_sub(2));
+        let h = ((count as u16) + if has_sub { 6 } else { 5 })
+            .clamp(7, self.screen.height.saturating_sub(2));
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        self.screen
+            .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
+
+        let title = format!("{} (Enter / 1-9 / Esc)", self.choice_modal.title);
+        self.screen.draw_box(
+            rect,
+            &title,
+            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
+            Style::default()
+                .fg(self.theme.warn)
+                .bg(self.theme.bg_alt)
+                .bold(),
+        );
+
+        let mut start_y = rect.y + 2;
+        if has_sub {
+            self.screen.put_str(
+                rect.x + 2,
+                rect.y + 1,
+                rect.w.saturating_sub(4),
+                &self.choice_modal.subtitle,
+                Style::default()
+                    .fg(self.theme.fg_muted)
+                    .bg(self.theme.bg_alt),
+            );
+            start_y = rect.y + 3;
+        }
+
+        for (i, item) in self.choice_modal.items.iter().enumerate() {
+            let ry = start_y + i as u16;
+            if ry >= rect.y + rect.h - 1 {
+                break;
+            }
+            let selected = i == self.choice_modal.selected;
+            let bg = if selected {
+                self.theme.bg_selected
+            } else {
+                self.theme.bg_alt
+            };
+            self.screen.fill_rect(
+                Rect::new(rect.x + 1, ry, rect.w.saturating_sub(2), 1),
+                Style::default().bg(bg),
+            );
+            let prefix = format!(" {}. ", i + 1);
+            let pw = self.screen.put_str(
+                rect.x + 2,
+                ry,
+                6,
+                &prefix,
+                Style::default().fg(self.theme.accent).bg(bg).bold(),
+            );
+            let fg = if item.danger {
+                self.theme.error
+            } else if item.positive {
+                self.theme.ok
+            } else {
+                self.theme.fg
+            };
+            self.screen.put_str(
+                rect.x + 2 + pw,
+                ry,
+                rect.w.saturating_sub(4 + pw),
+                &item.label,
+                Style::default().fg(fg).bg(bg),
+            );
+        }
+    }
+
+    fn open_choice_modal(&mut self, title: String, subtitle: String, items: Vec<ChoiceItem>) {
+        let cleanup = self.kitty_cleanup_seq();
+        self.pending_kitty_deletes.push_str(&cleanup);
+        self.invalidate_gfx();
+        self.choice_modal = ChoiceModal {
+            open: true,
+            title,
+            subtitle,
+            items,
+            selected: 0,
+        };
+    }
+
+    fn enter_conflict_recovery(&mut self, msg: String) {
+        let cleanup = self.kitty_cleanup_seq();
+        self.pending_kitty_deletes.push_str(&cleanup);
+        self.rebase_view = None;
+        self.rebase_return_tab = None;
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = Focus::Sidebar;
+        self.scope = self.base_scope.clone();
+        self.return_tab = None;
+        self.refresh_all();
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|e| e.status == FileStatus::Conflicted)
+        {
+            self.selected_file = idx;
+            self.rebuild_panel_rows(true);
+            self.load_selected_file(false);
+        }
+        self.status_msg = msg;
+        self.invalidate_gfx();
+    }
+
+    fn finish_history_outcome(&mut self, outcome: Result<OperationOutcome, String>) {
+        match outcome {
+            Ok(out) if out.conflicted => {
+                self.enter_conflict_recovery(out.message);
+            }
+            Ok(out) => {
+                self.status_msg = out.message;
+                self.refresh_all();
+            }
+            Err(e) => {
+                self.status_msg = format!("error: {e}");
+            }
+        }
+    }
+
+    fn run_operation_continue(&mut self) {
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        let res = repo.operation_continue();
+        self.finish_history_outcome(res);
+    }
+
+    fn run_operation_skip(&mut self) {
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        let res = repo.operation_skip();
+        self.finish_history_outcome(res);
+    }
+
+    fn prompt_operation_abort(&mut self) {
+        let Some(ref op) = self.in_progress_op else {
+            self.status_msg = "No Git operation in progress".to_string();
+            return;
+        };
+        let label = op.kind.label().to_string();
+        self.open_choice_modal(
+            format!("Abort {label}?"),
+            format!("Restore repository to its state before {label} started."),
+            vec![
+                ChoiceItem {
+                    label: format!("Abort {label} and restore previous state"),
+                    danger: true,
+                    positive: false,
+                    action: ChoiceAction::ConfirmAbortOperation,
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_rebase_planner(&mut self, base_rev: String, base_label: String) {
+        let Some(ref repo) = self.repo else {
+            self.status_msg = "Interactive rebase requires a Git repository".to_string();
+            return;
+        };
+        match RebaseView::open(repo, base_rev, base_label) {
+            Ok(view) => {
+                let cleanup = self.kitty_cleanup_seq();
+        self.pending_kitty_deletes.push_str(&cleanup);
+                self.rebase_return_tab = Some(self.sidebar_tab);
+                self.rebase_view = Some(view);
+                self.status_msg.clear();
+                self.invalidate_gfx();
+            }
+            Err(e) => {
+                self.status_msg = format!("error: {e}");
+            }
+        }
+    }
+
+    fn open_rebase_from_selected_log_commit(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        if !repo.is_ancestor(&commit.hash, "HEAD") {
+            self.status_msg = format!(
+                "{} is not an ancestor of HEAD — switch to its branch or pick a commit on HEAD",
+                commit.short_hash
+            );
+            return;
+        }
+        let (base_rev, base_label) = if commit.parents.is_empty() {
+            ("--root".to_string(), "root".to_string())
+        } else {
+            (
+                format!("{}^", commit.hash),
+                format!("{}^", commit.short_hash),
+            )
+        };
+        self.open_rebase_planner(base_rev, base_label);
+    }
+
+    fn open_cherry_pick_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        let branch = self
+            .repo
+            .as_ref()
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.open_choice_modal(
+            format!("Cherry-Pick {}", commit.short_hash),
+            commit.subject.clone(),
+            vec![
+                ChoiceItem {
+                    label: format!("Cherry-pick & commit onto {branch}"),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::CherryPick {
+                        hash: commit.hash.clone(),
+                        no_commit: false,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cherry-pick without committing (-n, stage into working tree)"
+                        .to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::CherryPick {
+                        hash: commit.hash,
+                        no_commit: true,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_revert_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        self.open_choice_modal(
+            format!("Revert {}", commit.short_hash),
+            commit.subject.clone(),
+            vec![
+                ChoiceItem {
+                    label: "Revert & create undo commit".to_string(),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::Revert {
+                        hash: commit.hash.clone(),
+                        no_commit: false,
+                    },
+                },
+                ChoiceItem {
+                    label: "Revert without committing (-n, apply to working tree)".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Revert {
+                        hash: commit.hash,
+                        no_commit: true,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_reset_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        let branch = self
+            .repo
+            .as_ref()
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        self.open_choice_modal(
+            format!("Reset {branch} to {}", commit.short_hash),
+            commit.subject.clone(),
+            vec![
+                ChoiceItem {
+                    label: "Soft (--soft)   — move branch here; keep all changes STAGED"
+                        .to_string(),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::Reset {
+                        hash: commit.hash.clone(),
+                        short: commit.short_hash.clone(),
+                        mode: ResetMode::Soft,
+                    },
+                },
+                ChoiceItem {
+                    label:
+                        "Mixed (--mixed) — move branch here; keep changes UNSTAGED in worktree"
+                            .to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Reset {
+                        hash: commit.hash.clone(),
+                        short: commit.short_hash.clone(),
+                        mode: ResetMode::Mixed,
+                    },
+                },
+                ChoiceItem {
+                    label:
+                        "Hard (--hard)   — move branch here; DISCARD commits & worktree changes"
+                            .to_string(),
+                    danger: true,
+                    positive: false,
+                    action: ChoiceAction::Reset {
+                        hash: commit.hash,
+                        short: commit.short_hash,
+                        mode: ResetMode::Hard,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_rebase_onto_branch_modal(&mut self) {
+        let Some(branch) = self.branches_view.selected_branch().cloned() else {
+            return;
+        };
+        if branch.is_current {
+            self.status_msg = format!("Cannot rebase {} onto itself", branch.name);
+            return;
+        }
+        let cur = self
+            .repo
+            .as_ref()
+            .map(|r| r.branch.clone())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let dirty = self
+            .repo
+            .as_ref()
+            .map(|r| r.is_worktree_dirty())
+            .unwrap_or(false);
+        let stash_note = if dirty { " (with --autostash)" } else { "" };
+        self.open_choice_modal(
+            format!("Rebase {cur} onto {}", branch.name),
+            "Choose Interactive Rebase Planner to review/squash/reword commits before running."
+                .to_string(),
+            vec![
+                ChoiceItem {
+                    label: format!(
+                        "Interactive Rebase Planner onto {} (preview & edit commits)",
+                        branch.name
+                    ),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::RebaseInteractive {
+                        base_rev: branch.name.clone(),
+                        base_label: branch.name.clone(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Standard Rebase {cur} onto {}{stash_note}", branch.name),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::RebaseStandard {
+                        onto: branch.name,
+                        autostash: dirty,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn execute_selected_choice(&mut self) {
+        let Some(item) = self.choice_modal.items.get(self.choice_modal.selected).cloned() else {
+            self.choice_modal.open = false;
+            return;
+        };
+        self.choice_modal.open = false;
+        self.invalidate_gfx();
+
+        match item.action {
+            ChoiceAction::Cancel => {}
+            ChoiceAction::CherryPick { hash, no_commit } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.cherry_pick(&hash, no_commit);
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::Revert { hash, no_commit } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.revert_commit(&hash, no_commit);
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::Reset { hash, short, mode } => {
+                if mode == ResetMode::Hard {
+                    let branch = self
+                        .repo
+                        .as_ref()
+                        .map(|r| r.branch.clone())
+                        .unwrap_or_else(|| "HEAD".to_string());
+                    self.open_choice_modal(
+                        format!("Confirm HARD Reset of {branch} to {short}"),
+                        "WARNING: Uncommitted working-tree changes will be permanently discarded."
+                            .to_string(),
+                        vec![
+                            ChoiceItem {
+                                label: format!("Yes, reset --hard {branch} to {short}"),
+                                danger: true,
+                                positive: false,
+                                action: ChoiceAction::ConfirmHardReset { hash },
+                            },
+                            ChoiceItem {
+                                label: "Cancel".to_string(),
+                                danger: false,
+                                positive: false,
+                                action: ChoiceAction::Cancel,
+                            },
+                        ],
+                    );
+                } else if let Some(ref repo) = self.repo {
+                    match repo.reset_branch(&hash, mode) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::ConfirmHardReset { hash } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.reset_branch(&hash, ResetMode::Hard) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::RebaseInteractive {
+                base_rev,
+                base_label,
+            } => {
+                self.open_rebase_planner(base_rev, base_label);
+            }
+            ChoiceAction::RebaseStandard { onto, autostash } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.rebase_onto(&onto, autostash);
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::ExecuteInteractiveRebase => {
+                self.run_rebase_plan_now();
+            }
+            ChoiceAction::ConfirmAbortOperation => {
+                if let Some(ref repo) = self.repo {
+                    match repo.operation_abort() {
+                        Ok(msg) => {
+                            self.clear_merge_view();
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_rebase_plan_now(&mut self) {
+        let Some((base_rev, plan, autostash, counts)) = self.rebase_view.as_ref().map(|rv| {
+            let (_, counts) = compute_rebase_preview(&rv.plan);
+            (rv.base_rev.clone(), rv.plan.clone(), rv.autostash, counts)
+        }) else {
+            return;
+        };
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        match repo.execute_interactive_rebase(&base_rev, &plan, autostash) {
+            Ok(out) if out.conflicted => {
+                self.enter_conflict_recovery(out.message);
+            }
+            Ok(_) => {
+                let back = self.rebase_return_tab.take();
+                self.rebase_view = None;
+                if let Some(tab) = back {
+                    self.sidebar_tab = tab;
+                }
+                self.status_msg = format!(
+                    "Interactive rebase complete ({} -> {} commits)",
+                    counts.total, counts.kept
+                );
+                self.refresh_all();
+            }
+            Err(e) => {
+                self.status_msg = format!("rebase failed: {e}");
+            }
+        }
+    }
+
+    fn handle_rebase_view_key(&mut self, key: KeyEvent) {
+        // Inline commit message editor captures all input while open.
+        if let Some(ref mut rv) = self.rebase_view {
+            if rv.editor_open {
+                match key.code {
+                    KeyCode::Esc => {
+                        rv.editor_open = false;
+                    }
+                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        match rv.save_message_editor() {
+                            Ok(m) => self.status_msg = m,
+                            Err(e) => self.status_msg = format!("error: {e}"),
+                        }
+                    }
+                    KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        rv.editor_text.push('\n');
+                    }
+                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        rv.editor_text.push('\n');
+                    }
+                    KeyCode::Enter => match rv.save_message_editor() {
+                        Ok(m) => self.status_msg = m,
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    },
+                    KeyCode::Backspace => {
+                        rv.editor_text.pop();
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        rv.editor_text.push(ch);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                let back = self.rebase_return_tab.take();
+                self.rebase_view = None;
+                if let Some(tab) = back {
+                    self.sidebar_tab = tab;
+                }
+                self.status_msg = "Cancelled interactive rebase".to_string();
+                self.invalidate_gfx();
+            }
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Tab => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.focus = match rv.focus {
+                        RebaseFocus::Plan => RebaseFocus::Inspector,
+                        RebaseFocus::Inspector => RebaseFocus::Plan,
+                    };
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.move_selection(1, self.repo.as_ref());
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.move_selection(-1, self.repo.as_ref());
+                }
+            }
+            KeyCode::Char('g') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.jump_top(self.repo.as_ref());
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.jump_bottom(self.repo.as_ref());
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    match rv.set_selected_action(RebaseAction::Pick) {
+                        Ok(Some(msg)) => self.status_msg = msg,
+                        Ok(None) => self.status_msg.clear(),
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('r') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.open_message_editor(true);
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.open_message_editor(false);
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    match rv.set_selected_action(RebaseAction::Squash) {
+                        Ok(Some(msg)) => self.status_msg = msg,
+                        Ok(None) => self.status_msg.clear(),
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('f') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    match rv.set_selected_action(RebaseAction::Fixup) {
+                        Ok(Some(msg)) => self.status_msg = msg,
+                        Ok(None) => self.status_msg.clear(),
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    match rv.set_selected_action(RebaseAction::Drop) {
+                        Ok(Some(msg)) => self.status_msg = msg,
+                        Ok(None) => self.status_msg.clear(),
+                        Err(e) => self.status_msg = format!("error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('J') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    if let Some(msg) = rv.move_selected_item(1) {
+                        self.status_msg = msg;
+                    }
+                }
+            }
+            KeyCode::Char('K') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    if let Some(msg) = rv.move_selected_item(-1) {
+                        self.status_msg = msg;
+                    }
+                }
+            }
+            KeyCode::Char('A') => {
+                if let Some(ref mut rv) = self.rebase_view {
+                    rv.autostash = !rv.autostash;
+                    self.status_msg = if rv.autostash {
+                        "Rebase --autostash enabled".to_string()
+                    } else {
+                        "Rebase --autostash disabled".to_string()
+                    };
+                }
+            }
+            KeyCode::Enter => {
+                let hash = self
+                    .rebase_view
+                    .as_ref()
+                    .and_then(|rv| rv.selected_item().map(|i| i.hash.clone()));
+                if let Some(h) = hash {
+                    let back = self.rebase_return_tab.take();
+                    self.rebase_view = None;
+                    self.return_tab = back.or(Some(SidebarTab::Log));
+                    self.sidebar_tab = SidebarTab::Files;
+                    self.sidebar_open = true;
+                    self.focus = Focus::Sidebar;
+                    self.scope = DiffScope::Commit(h);
+                    self.refresh_all();
+                }
+            }
+            KeyCode::Char('x') => {
+                let Some((base_label, dirty, autostash, counts)) =
+                    self.rebase_view.as_ref().map(|rv| {
+                        let (_, counts) = compute_rebase_preview(&rv.plan);
+                        (rv.base_label.clone(), rv.dirty, rv.autostash, counts)
+                    })
+                else {
+                    return;
+                };
+                if dirty && !autostash {
+                    self.status_msg =
+                        "error: dirty worktree — press A to enable --autostash first".to_string();
+                    return;
+                }
+                let summary = RebaseView::format_summary(counts);
+                let stash_note = if dirty && autostash {
+                    " · --autostash ON"
+                } else {
+                    ""
+                };
+                self.open_choice_modal(
+                    format!("Execute Interactive Rebase onto {base_label}?"),
+                    format!(
+                        "{} → {} commits ({summary}){stash_note}",
+                        counts.total, counts.kept
+                    ),
+                    vec![
+                        ChoiceItem {
+                            label: format!(
+                                "Execute rebase ({} → {} commits)",
+                                counts.total, counts.kept
+                            ),
+                            danger: counts.kept == 0,
+                            positive: counts.kept > 0,
+                            action: ChoiceAction::ExecuteInteractiveRebase,
+                        },
+                        ChoiceItem {
+                            label: "Cancel and keep editing plan".to_string(),
+                            danger: false,
+                            positive: false,
+                            action: ChoiceAction::Cancel,
+                        },
+                    ],
+                );
+            }
+            _ => {}
         }
     }
 
@@ -5885,6 +6880,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -5929,9 +6925,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -6171,6 +7170,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -6215,9 +7215,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -6617,6 +7620,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -6661,9 +7665,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -6825,6 +7832,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -6869,9 +7877,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -7024,6 +8035,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -7068,9 +8080,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -7212,6 +8227,7 @@ mod tests {
         let mut app = App {
             repo: Some(repo),
             repo_summary: RepoSummary::default(),
+            in_progress_op: None,
             scope: DiffScope::WorkingTree,
             base_scope: DiffScope::WorkingTree,
             entries: Vec::new(),
@@ -7256,9 +8272,12 @@ mod tests {
             show_help: false,
             commit_modal: CommitModal::default(),
             file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
             prompt_modal: PromptModal::default(),
             pending_confirm: None,
             merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
@@ -7419,6 +8438,180 @@ mod tests {
             mframe.contains('◥') || mframe.contains('◤'),
             "expected directional wedges in 3-way merge cell mode"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn visual_rebase_planner_choice_modals_and_conflict_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_rebase_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&["add", "base.txt"]);
+        git(&["commit", "-q", "-m", "chore: base"]);
+
+        for (file, msg) in [
+            ("a.txt", "feat: alpha"),
+            ("b.txt", "feat: beta"),
+            ("c.txt", "wip: fixup gamma"),
+            ("d.txt", "temp: drop delta"),
+        ] {
+            std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", msg]);
+        }
+
+        let repo = Repo::discover(&dir).unwrap();
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            in_progress_op: None,
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: false,
+            wedge_style: WedgeStyle::default(),
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 30),
+        };
+        app.refresh_all();
+        app.open_log_view();
+        // Move down 3 rows to "feat: alpha" (row 3: delta=0, gamma=1, beta=2, alpha=3).
+        for _ in 0..3 {
+            app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        }
+        // Press `X` to verify Safe Reset modal opens and Esc closes it.
+        app.handle_key(KeyEvent::from(KeyCode::Char('X')));
+        assert!(app.choice_modal.open);
+        let reset_frame = app.render(140, 30);
+        assert!(reset_frame.contains("Soft (--soft)"));
+        assert!(reset_frame.contains("Hard (--hard)"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.choice_modal.open);
+
+        // Press `i` to open Visual Interactive Rebase Planner from `feat: alpha`..HEAD (4 commits).
+        app.handle_key(KeyEvent::from(KeyCode::Char('i')));
+        assert!(app.rebase_view.is_some());
+        assert_eq!(app.rebase_view.as_ref().unwrap().plan.len(), 4);
+
+        // Guardrail: `s` on commit #1 is rejected.
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(app.status_msg.contains("First active commit"));
+
+        // Mark #2 squash, #3 fixup, #4 drop.
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('f')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('d')));
+
+        let frame = app.render(140, 30);
+        assert!(frame.contains("REBASE PLANNER"));
+        assert!(frame.contains("[squash]"));
+        assert!(frame.contains("[fixup ]"));
+        assert!(frame.contains("[drop  ]"));
+        assert!(frame.contains("╰─▲"));
+        assert!(frame.contains("Resulting History (4 → 1 commits)"));
+
+        // Press `x` -> confirmation modal -> Enter executes rebase!
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(app.choice_modal.open);
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.rebase_view.is_none());
+        assert!(app.status_msg.contains("4 -> 1 commits"));
+        assert!(dir.join("a.txt").exists());
+        assert!(dir.join("b.txt").exists());
+        assert!(dir.join("c.txt").exists());
+        assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

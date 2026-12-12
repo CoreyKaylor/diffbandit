@@ -1722,3 +1722,595 @@ pub fn push(root: &Path) -> Result<String, String> {
         Err("cannot push from detached HEAD".to_string())
     }
 }
+
+fn read_first_line(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let line = raw.lines().next()?.trim().to_string();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line)
+    }
+}
+
+fn commit_subject(root: &Path, rev: &str) -> Option<String> {
+    run_git_str(root, &["show", "--no-patch", "--format=%s", rev])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn short_commit(root: &Path, rev: &str) -> Option<String> {
+    run_git_str(root, &["rev-parse", "--short", rev])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn unmerged_count(root: &Path) -> usize {
+    let Ok(bytes) = run_git(root, &["status", "--porcelain=v1", "-z"]) else {
+        return 0;
+    };
+    parse_porcelain_v1_z(&bytes, false)
+        .into_iter()
+        .filter(|e| e.status == FileStatus::Conflicted)
+        .count()
+}
+
+pub fn is_worktree_dirty(root: &Path) -> bool {
+    run_git(root, &["status", "--porcelain=v1", "-z"])
+        .map(|b| !b.is_empty())
+        .unwrap_or(false)
+}
+
+pub fn is_ancestor(root: &Path, rev: &str, descendant: &str) -> bool {
+    if rev.trim().is_empty() {
+        return false;
+    }
+    Command::new("git")
+        .current_dir(root)
+        .args(["merge-base", "--is-ancestor", rev, descendant])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn in_progress_operation(root: &Path) -> Option<crate::InProgressOperation> {
+    if !has_in_progress_operation(root) {
+        return None;
+    }
+    let gd = git_dir_path(root);
+    let conflicts = unmerged_count(root);
+
+    let rebase_merge = gd.join("rebase-merge/head-name").exists();
+    let rebase_apply = gd.join("rebase-apply/head-name").exists();
+    let rebase_head = read_first_line(&gd.join("REBASE_HEAD"));
+    if rebase_merge || rebase_apply || rebase_head.is_some() {
+        let dir = if rebase_merge {
+            gd.join("rebase-merge")
+        } else {
+            gd.join("rebase-apply")
+        };
+        let step = read_first_line(&dir.join(if rebase_merge { "msgnum" } else { "next" }))
+            .and_then(|s| s.parse::<usize>().ok());
+        let total = read_first_line(&dir.join(if rebase_merge { "end" } else { "last" }))
+            .and_then(|s| s.parse::<usize>().ok());
+        let branch = read_first_line(&dir.join("head-name"))
+            .map(|s| s.strip_prefix("refs/heads/").unwrap_or(&s).to_string());
+        let onto = read_first_line(&dir.join("onto"))
+            .and_then(|s| short_commit(root, &s).or(Some(s)));
+        let stopped_raw = read_first_line(&dir.join("stopped-sha")).or(rebase_head);
+        let stopped_sha = stopped_raw
+            .as_deref()
+            .and_then(|s| short_commit(root, s).or_else(|| Some(s.to_string())));
+        let stopped_subject = stopped_raw.as_deref().and_then(|s| commit_subject(root, s));
+        return Some(crate::InProgressOperation {
+            kind: crate::OperationKind::Rebase,
+            branch,
+            onto,
+            step,
+            total,
+            stopped_sha,
+            stopped_subject,
+            conflicts,
+            can_skip: true,
+        });
+    }
+
+    if let Some(ch) = read_first_line(&gd.join("CHERRY_PICK_HEAD")) {
+        return Some(crate::InProgressOperation {
+            kind: crate::OperationKind::CherryPick,
+            branch: None,
+            onto: None,
+            step: None,
+            total: None,
+            stopped_sha: short_commit(root, &ch).or_else(|| Some(ch.clone())),
+            stopped_subject: commit_subject(root, &ch),
+            conflicts,
+            can_skip: true,
+        });
+    }
+
+    if let Some(rv) = read_first_line(&gd.join("REVERT_HEAD")) {
+        return Some(crate::InProgressOperation {
+            kind: crate::OperationKind::Revert,
+            branch: None,
+            onto: None,
+            step: None,
+            total: None,
+            stopped_sha: short_commit(root, &rv).or_else(|| Some(rv.clone())),
+            stopped_subject: commit_subject(root, &rv),
+            conflicts,
+            can_skip: true,
+        });
+    }
+
+    if let Some(mh) = read_first_line(&gd.join("MERGE_HEAD")) {
+        return Some(crate::InProgressOperation {
+            kind: crate::OperationKind::Merge,
+            branch: None,
+            onto: None,
+            step: None,
+            total: None,
+            stopped_sha: short_commit(root, &mh).or_else(|| Some(mh.clone())),
+            stopped_subject: commit_subject(root, &mh),
+            conflicts,
+            can_skip: false,
+        });
+    }
+
+    None
+}
+
+fn run_git_outcome(
+    root: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    success_msg: String,
+    conflict_msg: String,
+) -> Result<crate::OperationOutcome, String> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).args(args);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to execute git {}: {e}", args.first().copied().unwrap_or("")))?;
+    if out.status.success() {
+        return Ok(crate::OperationOutcome {
+            message: success_msg,
+            conflicted: false,
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let conflicted = (has_in_progress_operation(root) && unmerged_count(root) > 0)
+        || stdout.contains("CONFLICT")
+        || stderr.contains("CONFLICT")
+        || stderr.contains("could not apply")
+        || stderr.contains("Resolve all conflicts manually");
+    if conflicted {
+        return Ok(crate::OperationOutcome {
+            message: conflict_msg,
+            conflicted: true,
+        });
+    }
+    let err_msg = stderr.trim();
+    Err(if err_msg.is_empty() {
+        stdout.trim().to_string()
+    } else {
+        err_msg.to_string()
+    })
+}
+
+pub fn operation_continue(root: &Path) -> Result<crate::OperationOutcome, String> {
+    let Some(op) = in_progress_operation(root) else {
+        return Err("no Git operation in progress".to_string());
+    };
+    if op.conflicts > 0 {
+        return Err(format!(
+            "{} unresolved conflict{} remaining — resolve and stage first",
+            op.conflicts,
+            if op.conflicts == 1 { "" } else { "s" }
+        ));
+    }
+    let label = op.kind.label();
+    run_git_outcome(
+        root,
+        &[op.kind.subcmd(), "--continue"],
+        &[("GIT_EDITOR", "true")],
+        format!("{label} continued cleanly"),
+        format!("{label} paused on next conflict — resolve in 3-way merge, then Continue"),
+    )
+}
+
+pub fn operation_skip(root: &Path) -> Result<crate::OperationOutcome, String> {
+    let Some(op) = in_progress_operation(root) else {
+        return Err("no Git operation in progress".to_string());
+    };
+    if !op.can_skip {
+        return Err(format!(
+            "{} does not support --skip (resolve conflicts or Abort)",
+            op.kind.label()
+        ));
+    }
+    let label = op.kind.label();
+    run_git_outcome(
+        root,
+        &[op.kind.subcmd(), "--skip"],
+        &[("GIT_EDITOR", "true")],
+        format!("Skipped current commit in {label}"),
+        format!("{label} skipped commit and paused on next conflict"),
+    )
+}
+
+pub fn operation_abort(root: &Path) -> Result<String, String> {
+    let Some(op) = in_progress_operation(root) else {
+        return Err("no Git operation in progress".to_string());
+    };
+    run_git(root, &[op.kind.subcmd(), "--abort"])?;
+    Ok(format!("Aborted {} (restored previous state)", op.kind.label()))
+}
+
+pub fn cherry_pick(
+    root: &Path,
+    rev: &str,
+    no_commit: bool,
+) -> Result<crate::OperationOutcome, String> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return Err("commit revision is required".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot cherry-pick while another Git operation is in progress".to_string());
+    }
+    let short = short_commit(root, rev).unwrap_or_else(|| rev.to_string());
+    let mut args = vec!["cherry-pick"];
+    if no_commit {
+        args.push("--no-commit");
+    }
+    args.push(rev);
+    let ok_msg = if no_commit {
+        format!("Cherry-picked {short} into working tree (not committed)")
+    } else {
+        format!("Cherry-picked {short}")
+    };
+    let conflict_msg = format!(
+        "Cherry-pick of {short} hit conflicts — resolve in 3-way merge, then Continue"
+    );
+    run_git_outcome(root, &args, &[("GIT_EDITOR", "true")], ok_msg, conflict_msg)
+}
+
+pub fn revert_commit(
+    root: &Path,
+    rev: &str,
+    no_commit: bool,
+) -> Result<crate::OperationOutcome, String> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return Err("commit revision is required".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot revert while another Git operation is in progress".to_string());
+    }
+    let short = short_commit(root, rev).unwrap_or_else(|| rev.to_string());
+    let parents = run_git_str(root, &["show", "--no-patch", "--format=%P", rev])
+        .ok()
+        .map(|s| s.split_whitespace().count())
+        .unwrap_or(1);
+    let mut args = vec!["revert"];
+    if no_commit {
+        args.push("--no-commit");
+    } else {
+        args.push("--no-edit");
+    }
+    if parents > 1 {
+        args.push("-m");
+        args.push("1");
+    }
+    args.push(rev);
+    let ok_msg = if no_commit {
+        format!("Reverted {short} into working tree (not committed)")
+    } else {
+        format!("Reverted {short}")
+    };
+    let conflict_msg = format!(
+        "Revert of {short} hit conflicts — resolve in 3-way merge, then Continue"
+    );
+    run_git_outcome(root, &args, &[("GIT_EDITOR", "true")], ok_msg, conflict_msg)
+}
+
+pub fn reset_branch(root: &Path, rev: &str, mode: crate::ResetMode) -> Result<String, String> {
+    let rev = rev.trim();
+    if rev.is_empty() {
+        return Err("target commit is required".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot reset while a Git operation is in progress".to_string());
+    }
+    let short = short_commit(root, rev).unwrap_or_else(|| rev.to_string());
+    run_git(root, &["reset", mode.flag(), rev])?;
+    Ok(format!("Reset ({}) to {short}", mode.name()))
+}
+
+pub fn rebase_commits(root: &Path, base_rev: &str) -> Result<Vec<crate::RebasePlanItem>, String> {
+    let range = if base_rev == "--root" {
+        "HEAD".to_string()
+    } else {
+        format!("{base_rev}..HEAD")
+    };
+    let out = run_git_str(
+        root,
+        &[
+            "log",
+            "--reverse",
+            "--topo-order",
+            "--format=%H%x1f%h%x1f%P%x1f%an%x1f%at%x1f%s%x1f%B%x1e",
+            &range,
+        ],
+    )?;
+    let mut items = Vec::new();
+    for rec in out.split('\x1e') {
+        let rec = rec.trim_matches(|c| c == '\n' || c == '\r');
+        if rec.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = rec.splitn(7, '\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let parents = parts[2].split_whitespace().count();
+        let age = parts[4]
+            .trim()
+            .parse::<i64>()
+            .map(compact_age_from_unix)
+            .unwrap_or_default();
+        items.push(crate::RebasePlanItem {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            author: parts[3].to_string(),
+            age,
+            subject: parts[5].to_string(),
+            message: parts[6].trim_end().to_string(),
+            is_merge: parents > 1,
+            action: crate::RebaseAction::Pick,
+            new_message: None,
+        });
+    }
+    Ok(items)
+}
+
+pub fn rebase_onto(
+    root: &Path,
+    onto_ref: &str,
+    autostash: bool,
+) -> Result<crate::OperationOutcome, String> {
+    let onto_ref = onto_ref.trim();
+    if onto_ref.is_empty() {
+        return Err("target branch/ref is required".to_string());
+    }
+    if has_in_progress_operation(root) {
+        return Err("cannot rebase while another Git operation is in progress".to_string());
+    }
+    let mut args = vec!["rebase"];
+    if autostash {
+        args.push("--autostash");
+    }
+    args.push(onto_ref);
+    run_git_outcome(
+        root,
+        &args,
+        &[("GIT_EDITOR", "true")],
+        format!("Rebased onto {onto_ref}"),
+        format!("Rebase onto {onto_ref} hit conflicts — resolve in 3-way merge, then Continue"),
+    )
+}
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
+    std::fs::write(path, content)
+        .map_err(|e| format!("failed to write script {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| format!("failed to chmod {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Execute an interactive rebase plan non-interactively (zero blocking terminal editor).
+pub fn execute_interactive_rebase(
+    root: &Path,
+    base_rev: &str,
+    plan: &[crate::RebasePlanItem],
+    autostash: bool,
+) -> Result<crate::OperationOutcome, String> {
+    if has_in_progress_operation(root) {
+        return Err("cannot rebase while another Git operation is in progress".to_string());
+    }
+    if plan.is_empty() {
+        return Err("rebase plan is empty".to_string());
+    }
+
+    // Guardrail: first non-dropped commit cannot be squash or fixup.
+    let mut active_seen = 0usize;
+    for item in plan {
+        if item.action != crate::RebaseAction::Drop {
+            active_seen += 1;
+            if active_seen == 1
+                && matches!(
+                    item.action,
+                    crate::RebaseAction::Squash | crate::RebaseAction::Fixup
+                )
+            {
+                return Err(
+                    "the first non-dropped commit cannot be squashed or fixup'd".to_string()
+                );
+            }
+        }
+    }
+
+    let mut todo_lines: Vec<String> = Vec::with_capacity(plan.len());
+    let mut editor_queue: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < plan.len() {
+        let item = &plan[i];
+        if item.action == crate::RebaseAction::Drop {
+            todo_lines.push(format!("drop {} {}", item.hash, item.subject));
+            i += 1;
+            continue;
+        }
+        todo_lines.push(format!(
+            "{} {} {}",
+            item.action.keyword(),
+            item.hash,
+            item.subject
+        ));
+        let base_msg = item
+            .new_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                if item.message.is_empty() {
+                    item.subject.clone()
+                } else {
+                    item.message.clone()
+                }
+            });
+        if item.action == crate::RebaseAction::Reword {
+            editor_queue.push(base_msg.clone());
+        }
+
+        let mut group_has_squash = false;
+        let mut group_msgs = vec![base_msg];
+        let mut custom_squash_msg: Option<String> = None;
+        let mut j = i + 1;
+        while j < plan.len() {
+            let nxt = &plan[j];
+            match nxt.action {
+                crate::RebaseAction::Drop => {
+                    todo_lines.push(format!("drop {} {}", nxt.hash, nxt.subject));
+                    j += 1;
+                }
+                crate::RebaseAction::Squash | crate::RebaseAction::Fixup => {
+                    todo_lines.push(format!(
+                        "{} {} {}",
+                        nxt.action.keyword(),
+                        nxt.hash,
+                        nxt.subject
+                    ));
+                    if nxt.action == crate::RebaseAction::Squash {
+                        group_has_squash = true;
+                        if let Some(custom) = nxt
+                            .new_message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            custom_squash_msg = Some(custom.to_string());
+                        } else {
+                            group_msgs.push(if nxt.message.is_empty() {
+                                nxt.subject.clone()
+                            } else {
+                                nxt.message.clone()
+                            });
+                        }
+                    }
+                    j += 1;
+                }
+                crate::RebaseAction::Pick | crate::RebaseAction::Reword => break,
+            }
+        }
+        if group_has_squash {
+            editor_queue.push(custom_squash_msg.unwrap_or_else(|| group_msgs.join("\n\n")));
+        }
+        i = j;
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "diffbandit_rebase_{}_{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+
+    let todo_path = tmp_dir.join("todo");
+    let seq_script = tmp_dir.join("seq_editor.sh");
+    let ed_script = tmp_dir.join("msg_editor.sh");
+    let counter_path = tmp_dir.join("counter");
+
+    let prep_result = (|| -> Result<(), String> {
+        let mut todo_body = todo_lines.join("\n");
+        todo_body.push('\n');
+        std::fs::write(&todo_path, todo_body)
+            .map_err(|e| format!("failed to write rebase todo: {e}"))?;
+
+        let seq_body = format!(
+            "#!/bin/sh\ncp {} \"$1\"\n",
+            sh_single_quote(&todo_path.to_string_lossy())
+        );
+        write_executable_script(&seq_script, &seq_body)?;
+
+        for (idx, msg) in editor_queue.iter().enumerate() {
+            let mut body = msg.clone();
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            std::fs::write(tmp_dir.join(format!("msg_{}", idx + 1)), body)
+                .map_err(|e| format!("failed to write commit message: {e}"))?;
+        }
+        std::fs::write(&counter_path, "0\n")
+            .map_err(|e| format!("failed to write counter: {e}"))?;
+
+        let ed_body = format!(
+            "#!/bin/sh\nDIR={}\nN=$(cat \"$DIR/counter\")\nN=$((N + 1))\nprintf \"%s\\n\" \"$N\" > \"$DIR/counter\"\nif [ -f \"$DIR/msg_$N\" ]; then\n  cp \"$DIR/msg_$N\" \"$1\"\nfi\nexit 0\n",
+            sh_single_quote(&tmp_dir.to_string_lossy())
+        );
+        write_executable_script(&ed_script, &ed_body)?;
+        Ok(())
+    })();
+
+    if let Err(e) = prep_result {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+
+    let mut args = vec!["rebase", "-i"];
+    if autostash {
+        args.push("--autostash");
+    }
+    if base_rev == "--root" {
+        args.push("--root");
+    } else {
+        args.push(base_rev);
+    }
+
+    let seq_str = seq_script.to_string_lossy().into_owned();
+    let ed_str = ed_script.to_string_lossy().into_owned();
+    let res = run_git_outcome(
+        root,
+        &args,
+        &[
+            ("GIT_SEQUENCE_EDITOR", &seq_str),
+            ("GIT_EDITOR", &ed_str),
+        ],
+        "Interactive rebase complete".to_string(),
+        "Interactive rebase hit conflicts — resolve in 3-way merge, then Continue".to_string(),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    res
+}
