@@ -19,8 +19,8 @@ use diffbandit_gfx::{
 };
 use diffbandit_vcs::{
     compute_rebase_preview, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope,
-    FileEntry, FileStatus, InProgressOperation, LoadedDiff, OperationOutcome, RebaseAction, Repo,
-    RepoSummary, ResetMode, StageState, StashInfo, UndoStack, VcsKind,
+    FileEntry, FileStatus, InProgressOperation, JjRebaseMode, LoadedDiff, OperationOutcome,
+    RebaseAction, Repo, RepoSummary, ResetMode, StageState, StashInfo, UndoStack, VcsKind,
 };
 
 use crate::branches_view::{BranchFocus, BranchesView};
@@ -29,6 +29,7 @@ use crate::cli::CliArgs;
 use crate::fuzzy::FilterBar;
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
+use crate::ops_view::{OpsFocus, OpsView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
 use crate::rebase_view::{RebaseFocus, RebaseView};
 use crate::screen::{Rect, Screen, Style};
@@ -64,10 +65,14 @@ pub enum SidebarTab {
     Stashes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptKind {
     NewBranch,
     NewStash { include_untracked: bool },
+    JjDescribe { rev: String, short: String },
+    JjRevset,
+    JjRebaseOnto { mode: JjRebaseMode, rev: String, short: String },
+    JjBookmarkAt { rev: String, short: String },
 }
 
 #[derive(Default)]
@@ -160,6 +165,47 @@ pub enum ChoiceAction {
     RebaseStandard { onto: String, autostash: bool },
     ExecuteInteractiveRebase,
     ConfirmAbortOperation,
+    JjNew {
+        revs: Vec<String>,
+        insert_before: Option<String>,
+        insert_after: Option<String>,
+    },
+    JjSquash {
+        from_rev: String,
+        into_rev: Option<String>,
+    },
+    JjAbandon {
+        rev: String,
+    },
+    JjDuplicate {
+        rev: String,
+        onto: Option<String>,
+    },
+    JjRevert {
+        rev: String,
+        onto: String,
+    },
+    JjRebase {
+        mode: JjRebaseMode,
+        rev: String,
+        onto: String,
+    },
+    JjRebasePromptOnto {
+        mode: JjRebaseMode,
+        rev: String,
+        short: String,
+    },
+    JjBookmarkSet {
+        name: String,
+        rev: String,
+    },
+    JjPushBookmark {
+        name: String,
+    },
+    JjPushAll,
+    JjOpRestore {
+        op_id: String,
+    },
     Cancel,
 }
 
@@ -254,6 +300,7 @@ pub struct App {
     pub log_view: LogView,
     pub branches_view: BranchesView,
     pub stashes_view: StashesView,
+    pub ops_view: OpsView,
     pub file_filter: String,
     pub filter_bar: FilterBar,
     pub search: SearchState,
@@ -370,6 +417,7 @@ impl App {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -429,8 +477,14 @@ impl App {
         }
         if cli.open_log {
             app.open_log_view();
+        } else if cli.open_ops && app.is_jj() {
+            app.open_stashes_tab();
         }
         Ok(app)
+    }
+
+    pub fn is_jj(&self) -> bool {
+        self.repo.as_ref().is_some_and(Repo::is_jj)
     }
 
     pub fn invalidate_gfx(&mut self) {
@@ -542,7 +596,11 @@ impl App {
             }
         } else if self.sidebar_tab == SidebarTab::Stashes {
             if let Some(ref repo) = self.repo {
-                self.stashes_view.reload(repo);
+                if repo.is_jj() {
+                    self.ops_view.reload(repo);
+                } else {
+                    self.stashes_view.reload(repo);
+                }
             }
         }
     }
@@ -1083,8 +1141,12 @@ impl App {
         self.sidebar_tab = SidebarTab::Stashes;
         self.focus = Focus::Sidebar;
         if let Some(ref repo) = self.repo {
-            self.stashes_view.reload(repo);
-            self.stashes = self.stashes_view.stashes.clone();
+            if repo.is_jj() {
+                self.ops_view.reload(repo);
+            } else {
+                self.stashes_view.reload(repo);
+                self.stashes = self.stashes_view.stashes.clone();
+            }
         }
         self.invalidate_gfx();
     }
@@ -1148,7 +1210,13 @@ impl App {
         self.filter_bar.query = match self.sidebar_tab {
             SidebarTab::Log => self.log_view.filter.clone(),
             SidebarTab::Branches => self.branches_view.filter.clone(),
-            SidebarTab::Stashes => self.stashes_view.filter.clone(),
+            SidebarTab::Stashes => {
+                if self.is_jj() {
+                    self.ops_view.filter.clone()
+                } else {
+                    self.stashes_view.filter.clone()
+                }
+            }
             SidebarTab::Files => self.file_filter.clone(),
         };
         self.filter_bar.open();
@@ -1166,7 +1234,11 @@ impl App {
                 self.branches_view.set_filter(&q, self.repo.as_ref());
             }
             SidebarTab::Stashes => {
-                self.stashes_view.set_filter(&q, self.repo.as_ref());
+                if self.is_jj() {
+                    self.ops_view.set_filter(&q, self.repo.as_ref());
+                } else {
+                    self.stashes_view.set_filter(&q, self.repo.as_ref());
+                }
             }
             SidebarTab::Files => {
                 self.file_filter = q;
@@ -1195,23 +1267,34 @@ impl App {
     fn active_filter_info(&self) -> (&'static str, &str, usize, usize) {
         match self.sidebar_tab {
             SidebarTab::Log => (
-                "commits",
+                if self.is_jj() { "changes" } else { "commits" },
                 &self.log_view.filter,
                 self.log_view.visible_indices.len(),
                 self.log_view.commits.len(),
             ),
             SidebarTab::Branches => (
-                "branches",
+                if self.is_jj() { "bookmarks" } else { "branches" },
                 &self.branches_view.filter,
                 self.branches_view.matched_branch_count(),
                 self.branches_view.branches.len(),
             ),
-            SidebarTab::Stashes => (
-                "stashes",
-                &self.stashes_view.filter,
-                self.stashes_view.visible_indices.len(),
-                self.stashes_view.stashes.len(),
-            ),
+            SidebarTab::Stashes => {
+                if self.is_jj() {
+                    (
+                        "operations",
+                        &self.ops_view.filter,
+                        self.ops_view.visible_indices.len(),
+                        self.ops_view.ops.len(),
+                    )
+                } else {
+                    (
+                        "stashes",
+                        &self.stashes_view.filter,
+                        self.stashes_view.visible_indices.len(),
+                        self.stashes_view.stashes.len(),
+                    )
+                }
+            }
             SidebarTab::Files => (
                 "files",
                 &self.file_filter,
@@ -1364,26 +1447,81 @@ impl App {
     }
 
     fn submit_prompt_modal(&mut self) {
-        let Some(kind) = self.prompt_modal.kind else {
+        let Some(kind) = self.prompt_modal.kind.take() else {
             self.prompt_modal.open = false;
             return;
         };
         let input = self.prompt_modal.input.clone();
         self.prompt_modal.open = false;
         self.prompt_modal.input.clear();
-        self.prompt_modal.kind = None;
         self.invalidate_gfx();
+
+        match kind {
+            PromptKind::JjRevset => {
+                if let Some(ref repo) = self.repo {
+                    let expr = (!input.trim().is_empty()).then_some(input);
+                    match self.log_view.set_revset(expr, repo) {
+                        Ok(msg) => self.status_msg = msg,
+                        Err(e) => self.status_msg = format!("revset error: {e}"),
+                    }
+                }
+                return;
+            }
+            PromptKind::JjDescribe { rev, .. } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_describe(&rev, &input) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("describe error: {e}"),
+                    }
+                }
+                return;
+            }
+            PromptKind::JjRebaseOnto { mode, rev, .. } => {
+                let dest = input.trim();
+                if dest.is_empty() {
+                    self.status_msg = "Rebase cancelled (empty destination)".to_string();
+                    return;
+                }
+                if let Some(ref repo) = self.repo {
+                    let res = repo.jj_rebase(mode, &rev, dest);
+                    self.finish_history_outcome(res);
+                }
+                return;
+            }
+            PromptKind::JjBookmarkAt { rev, .. } => {
+                let name = input.trim();
+                if name.is_empty() {
+                    self.status_msg = "Bookmark name cannot be empty".to_string();
+                    return;
+                }
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_bookmark_set(name, &rev) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("bookmark error: {e}"),
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
 
         let Some(ref repo) = self.repo else { return };
         let res = match kind {
             PromptKind::NewBranch => repo.create_branch(&input),
             PromptKind::NewStash { include_untracked } => repo.stash_push(&input, include_untracked),
+            _ => return,
         };
         match res {
             Ok(msg) => {
                 self.status_msg = msg;
                 self.scope = self.base_scope.clone();
-                if matches!(kind, PromptKind::NewBranch) {
+                if matches!(kind, PromptKind::NewBranch) && !self.is_jj() {
                     self.leave_branches_view();
                     self.sidebar_tab = SidebarTab::Files;
                 }
@@ -1798,7 +1936,7 @@ impl App {
         };
 
         if self.focus == Focus::Sidebar || self.hunks.is_empty() {
-            if repo.kind == VcsKind::Git {
+            if matches!(repo.kind, VcsKind::Git | VcsKind::Jj) {
                 match repo.toggle_stage_file_undoable(&entry) {
                     Ok((msg, undo)) => {
                         self.undo_stack.push(undo);
@@ -1888,19 +2026,29 @@ impl App {
             self.status_msg = "Not in a repository".to_string();
             return;
         };
-        let Some(entry) = self.undo_stack.pop() else {
-            self.status_msg = "Nothing to undo".to_string();
+        if let Some(entry) = self.undo_stack.pop() {
+            match repo.apply_undo(&entry) {
+                Ok(msg) => {
+                    self.status_msg = msg;
+                    self.refresh_preserving_view();
+                }
+                Err(e) => {
+                    self.status_msg = format!("undo error: {e}");
+                }
+            }
             return;
-        };
-        match repo.apply_undo(&entry) {
-            Ok(msg) => {
-                self.status_msg = msg;
-                self.refresh_preserving_view();
-            }
-            Err(e) => {
-                self.status_msg = format!("undo error: {e}");
-            }
         }
+        if repo.is_jj() {
+            match repo.jj_undo() {
+                Ok(msg) => {
+                    self.status_msg = msg;
+                    self.refresh_all();
+                }
+                Err(e) => self.status_msg = format!("jj undo error: {e}"),
+            }
+            return;
+        }
+        self.status_msg = "Nothing to undo".to_string();
     }
 
     fn open_file_actions(&mut self) {
@@ -1980,7 +2128,7 @@ impl App {
         };
         let result = match item.kind {
             FileActionKind::ToggleStage => {
-                if repo.kind == VcsKind::Git {
+                if matches!(repo.kind, VcsKind::Git | VcsKind::Jj) {
                     repo.toggle_stage_file_undoable(&entry).map(|(m, u)| (m, Some(u)))
                 } else {
                     repo.toggle_stage_file(&entry).map(|m| (m, None))
@@ -3302,16 +3450,60 @@ impl App {
                 }
             }
             KeyCode::Char('i') => {
-                self.open_rebase_from_selected_log_commit();
+                if self.is_jj() {
+                    self.open_jj_rebase_modal();
+                } else {
+                    self.open_rebase_from_selected_log_commit();
+                }
+            }
+            KeyCode::Char('r') if self.is_jj() => {
+                self.open_jj_rebase_modal();
+            }
+            KeyCode::Char('n') if self.is_jj() => {
+                self.open_jj_new_modal();
+            }
+            KeyCode::Char('e') if self.is_jj() => {
+                self.jj_edit_selected_log_commit();
+            }
+            KeyCode::Char('d') if self.is_jj() => {
+                self.open_jj_describe_modal();
+            }
+            KeyCode::Char('s') if self.is_jj() => {
+                self.open_jj_squash_modal();
+            }
+            KeyCode::Char('b') if self.is_jj() => {
+                self.open_jj_bookmark_prompt();
+            }
+            KeyCode::Char(':') if self.is_jj() => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::JjRevset),
+                    input: self.log_view.revset.clone().unwrap_or_default(),
+                };
+            }
+            KeyCode::Char('u') if self.is_jj() => {
+                self.run_jj_undo();
             }
             KeyCode::Char('y') => {
-                self.open_cherry_pick_modal();
+                if self.is_jj() {
+                    self.open_jj_duplicate_modal();
+                } else {
+                    self.open_cherry_pick_modal();
+                }
             }
             KeyCode::Char('v') => {
-                self.open_revert_modal();
+                if self.is_jj() {
+                    self.open_jj_revert_modal();
+                } else {
+                    self.open_revert_modal();
+                }
             }
-            KeyCode::Char('X') => {
-                self.open_reset_modal();
+            KeyCode::Char('X') | KeyCode::Char('D') => {
+                if self.is_jj() {
+                    self.open_jj_abandon_modal();
+                } else if key.code == KeyCode::Char('X') {
+                    self.open_reset_modal();
+                }
             }
             KeyCode::Enter => {
                 self.open_selected_log_commit_in_diff();
@@ -3484,19 +3676,43 @@ impl App {
                     input: String::new(),
                 };
             }
+            KeyCode::Char('e') if self.is_jj() => {
+                self.jj_edit_selected_bookmark();
+            }
             KeyCode::Char('m') => {
+                if self.is_jj() {
+                    self.open_jj_bookmark_set_modal();
+                } else {
+                    self.merge_selected_branch();
+                }
+            }
+            KeyCode::Char('M') if self.is_jj() => {
                 self.merge_selected_branch();
             }
+            KeyCode::Char('t') if self.is_jj() => {
+                self.jj_track_selected_bookmark();
+            }
+            KeyCode::Char('u') if self.is_jj() => {
+                self.run_jj_undo();
+            }
             KeyCode::Char('r') => {
-                self.open_rebase_onto_branch_modal();
+                if self.is_jj() {
+                    self.open_jj_rebase_onto_bookmark_modal();
+                } else {
+                    self.open_rebase_onto_branch_modal();
+                }
             }
             KeyCode::Char('d') => {
                 self.delete_selected_branch(false);
             }
             KeyCode::Char('D') => {
-                self.delete_selected_branch(true);
+                if self.is_jj() {
+                    self.jj_forget_selected_bookmark();
+                } else {
+                    self.delete_selected_branch(true);
+                }
             }
-            KeyCode::Char('Z') if self.repo.is_some() => {
+            KeyCode::Char('Z') if self.repo.is_some() && !self.is_jj() => {
                 self.prompt_modal = PromptModal {
                     open: true,
                     kind: Some(PromptKind::NewStash {
@@ -3512,7 +3728,11 @@ impl App {
                 self.run_remote_sync("pull");
             }
             KeyCode::Char('P') if self.repo.is_some() => {
-                self.run_remote_sync("push");
+                if self.is_jj() {
+                    self.open_jj_push_bookmark_modal();
+                } else {
+                    self.run_remote_sync("push");
+                }
             }
             KeyCode::Esc if self.branches_view.is_filtered() => {
                 self.clear_active_filter();
@@ -3541,6 +3761,10 @@ impl App {
     }
 
     fn handle_stashes_view_key(&mut self, key: KeyEvent) {
+        if self.is_jj() {
+            self.handle_ops_view_key(key);
+            return;
+        }
         if !matches!(key.code, KeyCode::Char('d')) {
             self.pending_confirm = None;
         }
@@ -3682,6 +3906,131 @@ impl App {
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed stashes".to_string();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_ops_view_key(&mut self, key: KeyEvent) {
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gg" => {
+                        self.ops_view.jump_top(self.repo.as_ref());
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "\x17h" => {
+                        self.ops_view.focus = OpsFocus::Ops;
+                        return;
+                    }
+                    "\x17l" => {
+                        self.ops_view.focus = OpsFocus::Details;
+                        return;
+                    }
+                    "\x17w" => {
+                        self.ops_view.focus = match self.ops_view.focus {
+                            OpsFocus::Ops => OpsFocus::Details,
+                            OpsFocus::Details => OpsFocus::Ops,
+                        };
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('w') {
+            self.pending_keys.push('\x17');
+            return;
+        }
+
+        let vis_rows = (self.ops_view.layout.list_body.h as usize).max(10);
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('/') => self.open_filter_bar(),
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.ops_view.move_selection(1, self.repo.as_ref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.ops_view.move_selection(-1, self.repo.as_ref());
+            }
+            KeyCode::Char('J') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.ops_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('K') => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.ops_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.ops_view.move_selection(half, self.repo.as_ref());
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let half = (vis_rows / 2).max(1) as isize;
+                self.ops_view.move_selection(-half, self.repo.as_ref());
+            }
+            KeyCode::PageDown => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.ops_view.move_selection(page, self.repo.as_ref());
+            }
+            KeyCode::PageUp => {
+                let page = vis_rows.saturating_sub(2).max(1) as isize;
+                self.ops_view.move_selection(-page, self.repo.as_ref());
+            }
+            KeyCode::Char('G') => {
+                self.ops_view.jump_bottom(self.repo.as_ref());
+            }
+            KeyCode::Tab => {
+                self.ops_view.focus = match self.ops_view.focus {
+                    OpsFocus::Ops => OpsFocus::Details,
+                    OpsFocus::Details => OpsFocus::Ops,
+                };
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.ops_view.focus = OpsFocus::Ops;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.ops_view.focus = OpsFocus::Details;
+            }
+            KeyCode::Enter | KeyCode::Char('r') => {
+                self.open_jj_op_restore_modal();
+            }
+            KeyCode::Char('u') => {
+                self.run_jj_undo();
+            }
+            KeyCode::Esc if self.ops_view.is_filtered() => {
+                self.clear_active_filter();
+            }
+            KeyCode::Esc | KeyCode::Char('1') | KeyCode::Char('C') => {
+                self.sidebar_open = true;
+                self.sidebar_tab = SidebarTab::Files;
+                self.focus = Focus::Sidebar;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') | KeyCode::Char('L') => {
+                self.open_log_view();
+            }
+            KeyCode::Char('3') | KeyCode::Char('B') => {
+                self.open_branches_tab();
+            }
+            KeyCode::Char('R') => {
+                self.refresh_all();
+                self.status_msg = "Refreshed jj operation log".to_string();
             }
             _ => {}
         }
@@ -4100,7 +4449,11 @@ impl App {
             );
         } else if self.sidebar_tab == SidebarTab::Stashes {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
-            self.stashes_view.render(&mut self.screen, full_body, &self.theme);
+            if self.is_jj() {
+                self.ops_view.render(&mut self.screen, full_body, &self.theme);
+            } else {
+                self.stashes_view.render(&mut self.screen, full_body, &self.theme);
+            }
         } else {
             if self.layout.sidebar.w > 0 {
                 self.render_sidebar();
@@ -4171,14 +4524,27 @@ impl App {
             }
             None => " standalone ".to_string(),
         };
+        let is_jj = self.is_jj();
         let scope_lbl = if self.rebase_view.is_some() {
             " REBASE PLANNER ".to_string()
         } else if self.sidebar_tab == SidebarTab::Log {
-            " COMMIT GRAPH ".to_string()
+            if is_jj {
+                " CHANGE GRAPH ".to_string()
+            } else {
+                " COMMIT GRAPH ".to_string()
+            }
         } else if self.sidebar_tab == SidebarTab::Branches {
-            " BRANCHES ".to_string()
+            if is_jj {
+                " BOOKMARKS ".to_string()
+            } else {
+                " BRANCHES ".to_string()
+            }
         } else if self.sidebar_tab == SidebarTab::Stashes {
-            " STASHES ".to_string()
+            if is_jj {
+                " OPERATION LOG ".to_string()
+            } else {
+                " STASHES ".to_string()
+            }
         } else if self.merge_view.is_some() {
             if let Some(ref op) = self.in_progress_op {
                 format!(" 3-WAY MERGE ({}) ", op.kind.label())
@@ -4204,27 +4570,39 @@ impl App {
             format!(" {} ", self.scope.label())
         };
         let file_stat = if self.sidebar_tab == SidebarTab::Log {
+            let noun = if is_jj { "change" } else { "commit" };
             if self.log_view.visible_indices.is_empty() {
-                " 0 commits ".to_string()
+                format!(" 0 {noun}s ")
             } else {
                 format!(
-                    " commit {}/{} ",
+                    " {noun} {}/{} ",
                     self.log_view.selected + 1,
                     self.log_view.visible_indices.len()
                 )
             }
         } else if self.sidebar_tab == SidebarTab::Branches {
+            let noun = if is_jj { "bookmark" } else { "branch" };
             if self.branches_view.branches.is_empty() {
-                " 0 branches ".to_string()
+                format!(" 0 {noun}s ")
             } else {
                 format!(
-                    " branch {}/{} ",
+                    " {noun} {}/{} ",
                     self.branches_view.selected_branch_index().unwrap_or(0) + 1,
                     self.branches_view.branches.len()
                 )
             }
         } else if self.sidebar_tab == SidebarTab::Stashes {
-            if self.stashes_view.visible_indices.is_empty() {
+            if is_jj {
+                if self.ops_view.visible_indices.is_empty() {
+                    " 0 ops ".to_string()
+                } else {
+                    format!(
+                        " op {}/{} ",
+                        self.ops_view.selected + 1,
+                        self.ops_view.visible_indices.len()
+                    )
+                }
+            } else if self.stashes_view.visible_indices.is_empty() {
                 " 0 stashes ".to_string()
             } else {
                 format!(
@@ -4402,6 +4780,11 @@ impl App {
         } else {
             self.theme.border
         };
+        let (t3, t4) = if self.is_jj() {
+            ("3:Bm", "4:Ops")
+        } else {
+            ("3:Br", "4:St")
+        };
         let title = match self.sidebar_tab {
             SidebarTab::Files => {
                 if !self.file_filter.trim().is_empty() {
@@ -4413,19 +4796,23 @@ impl App {
                     )
                 } else {
                     format!(
-                        "[1:Files({})] 2:Log 3:Br 4:St",
+                        "[1:Files({})] 2:Log {t3} {t4}",
                         self.entries.len()
                     )
                 }
             }
-            SidebarTab::Log => format!("1:Files [2:Log({})] 3:Br 4:St", self.commits.len()),
+            SidebarTab::Log => format!("1:Files [2:Log({})] {t3} {t4}", self.commits.len()),
             SidebarTab::Branches => format!(
-                "1:Files 2:Log [3:Br({})] 4:St",
+                "1:Files 2:Log [{t3}({})] {t4}",
                 self.branches.len()
             ),
             SidebarTab::Stashes => format!(
-                "1:Files 2:Log 3:Br [4:St({})]",
-                self.stashes.len()
+                "1:Files 2:Log {t3} [{t4}({})]",
+                if self.is_jj() {
+                    self.ops_view.ops.len()
+                } else {
+                    self.stashes.len()
+                }
             ),
         };
         self.screen.draw_box(
@@ -5517,11 +5904,23 @@ impl App {
                 if op.conflicts == 1 { "" } else { "s" }
             )
         } else if self.sidebar_tab == SidebarTab::Log {
-            " j/k nav │ / filter │ Enter diff │ i rebase │ y pick │ v revert │ X reset │ a all/HEAD │ 1:Files 3:Br 4:St │ q quit ".to_string()
+            if self.is_jj() {
+                " j/k nav │ : revset │ / filter │ Enter diff │ n new │ e edit │ d desc │ s squash │ r rebase │ b bm │ y dup │ v rev │ D abandon │ u undo │ 1:Files 3:Bm 4:Ops ".to_string()
+            } else {
+                " j/k nav │ / filter │ Enter diff │ i rebase │ y pick │ v revert │ X reset │ a all/HEAD │ 1:Files 3:Br 4:St │ q quit ".to_string()
+            }
         } else if self.sidebar_tab == SidebarTab::Branches {
-            " j/k nav │ / filter │ Enter diff │ Space checkout │ r rebase │ m merge │ n new │ d/D del │ 1:Files 2:Log 4:St │ q quit ".to_string()
+            if self.is_jj() {
+                " j/k nav │ / filter │ Enter diff │ Space new │ e edit │ m set │ M merge │ r rebase │ t track │ n create │ d del │ D forget │ P push │ u undo │ 1:Files 2:Log 4:Ops ".to_string()
+            } else {
+                " j/k nav │ / filter │ Enter diff │ Space checkout │ r rebase │ m merge │ n new │ d/D del │ 1:Files 2:Log 4:St │ q quit ".to_string()
+            }
         } else if self.sidebar_tab == SidebarTab::Stashes {
-            " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new stash │ Tab files │ 1:Files 2:Log 3:Br │ q quit ".to_string()
+            if self.is_jj() {
+                " j/k nav │ / filter │ Enter/r restore op │ u jj undo │ Tab details │ R refresh │ 1:Files 2:Log 3:Bm │ q quit ".to_string()
+            } else {
+                " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new stash │ Tab files │ 1:Files 2:Log 3:Br │ q quit ".to_string()
+            }
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if let Some(prev) = self.return_tab {
@@ -5611,19 +6010,37 @@ impl App {
         let rect = Rect::new(x, y, w, h);
         self.screen
             .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
-        let title = match self.prompt_modal.kind {
-            Some(PromptKind::NewBranch) => "New Branch Name (Enter create & switch, Esc cancel)",
+        let title_owned: String = match &self.prompt_modal.kind {
+            Some(PromptKind::NewBranch) if self.is_jj() => {
+                "New Bookmark Name at @ (Enter create, Esc cancel)".to_string()
+            }
+            Some(PromptKind::NewBranch) => {
+                "New Branch Name (Enter create & switch, Esc cancel)".to_string()
+            }
             Some(PromptKind::NewStash {
                 include_untracked: true,
-            }) => "Stash Message [+untracked] (Enter stash, Ctrl-U toggle -u, Esc cancel)",
+            }) => "Stash Message [+untracked] (Enter stash, Ctrl-U toggle -u, Esc cancel)".to_string(),
             Some(PromptKind::NewStash {
                 include_untracked: false,
-            }) => "Stash Message (Enter stash, Ctrl-U include untracked, Esc cancel)",
-            None => "Input",
+            }) => "Stash Message (Enter stash, Ctrl-U include untracked, Esc cancel)".to_string(),
+            Some(PromptKind::JjDescribe { short, .. }) => {
+                format!("Describe Change {short} (Enter save, Esc cancel)")
+            }
+            Some(PromptKind::JjRevset) => {
+                "jj Revset (blank=default, e.g. all() / mutable() / conflicts() / trunk()..@)"
+                    .to_string()
+            }
+            Some(PromptKind::JjRebaseOnto { short, .. }) => {
+                format!("Rebase {short} onto Revset / Bookmark (Enter rebase, Esc cancel)")
+            }
+            Some(PromptKind::JjBookmarkAt { short, .. }) => {
+                format!("Set / Create Bookmark at {short} (Enter save, Esc cancel)")
+            }
+            None => "Input".to_string(),
         };
         self.screen.draw_box(
             rect,
-            title,
+            &title_owned,
             Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
             Style::default()
                 .fg(self.theme.warn)
@@ -6208,7 +6625,628 @@ impl App {
                     }
                 }
             }
+            ChoiceAction::JjNew {
+                revs,
+                insert_before,
+                insert_after,
+            } => {
+                if let Some(ref repo) = self.repo {
+                    let rev_refs: Vec<&str> = revs.iter().map(String::as_str).collect();
+                    match repo.jj_new(&rev_refs, insert_before.as_deref(), insert_after.as_deref())
+                    {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj new error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::JjSquash { from_rev, into_rev } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.jj_squash(&from_rev, into_rev.as_deref());
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::JjAbandon { rev } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_abandon(&rev) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj abandon error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::JjDuplicate { rev, onto } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_duplicate(&rev, onto.as_deref()) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj duplicate error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::JjRevert { rev, onto } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.jj_revert(&rev, &onto);
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::JjRebase { mode, rev, onto } => {
+                if let Some(ref repo) = self.repo {
+                    let res = repo.jj_rebase(mode, &rev, &onto);
+                    self.finish_history_outcome(res);
+                }
+            }
+            ChoiceAction::JjRebasePromptOnto { mode, rev, short } => {
+                self.prompt_modal = PromptModal {
+                    open: true,
+                    kind: Some(PromptKind::JjRebaseOnto { mode, rev, short }),
+                    input: "trunk()".to_string(),
+                };
+            }
+            ChoiceAction::JjBookmarkSet { name, rev } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_bookmark_set(&name, &rev) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj bookmark set error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::JjPushBookmark { name } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_push_bookmark(&name) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj push error: {e}"),
+                    }
+                }
+            }
+            ChoiceAction::JjPushAll => {
+                self.run_remote_sync("push");
+            }
+            ChoiceAction::JjOpRestore { op_id } => {
+                if let Some(ref repo) = self.repo {
+                    match repo.jj_op_restore(&op_id) {
+                        Ok(msg) => {
+                            self.status_msg = msg;
+                            self.refresh_all();
+                        }
+                        Err(e) => self.status_msg = format!("jj op restore error: {e}"),
+                    }
+                }
+            }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // First-class Jujutsu (jj) interactive modals & actions
+
+    fn run_jj_undo(&mut self) {
+        let Some(ref repo) = self.repo else { return };
+        match repo.jj_undo() {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("jj undo error: {e}"),
+        }
+    }
+
+    fn open_jj_new_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        self.open_choice_modal(
+            format!("New Change from {}", commit.short_hash),
+            commit.subject.clone(),
+            vec![
+                ChoiceItem {
+                    label: format!("New change on top of {} (jj new)", commit.short_hash),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjNew {
+                        revs: vec![commit.hash.clone()],
+                        insert_before: None,
+                        insert_after: None,
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Insert new change BEFORE {} (--insert-before)", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjNew {
+                        revs: Vec::new(),
+                        insert_before: Some(commit.hash.clone()),
+                        insert_after: None,
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Insert new change AFTER {} (--insert-after)", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjNew {
+                        revs: Vec::new(),
+                        insert_before: None,
+                        insert_after: Some(commit.hash.clone()),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Create merge change @ + {} (jj new @ <rev>)", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjNew {
+                        revs: vec!["@".to_string(), commit.hash],
+                        insert_before: None,
+                        insert_after: None,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn jj_edit_selected_log_commit(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        if commit.is_immutable {
+            self.status_msg = format!(
+                "error: {} is immutable — press n to start a new change on top of it",
+                commit.short_hash
+            );
+            return;
+        }
+        let Some(ref repo) = self.repo else { return };
+        let res = repo.jj_edit(&commit.hash);
+        self.finish_history_outcome(res);
+    }
+
+    fn open_jj_describe_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        if commit.is_immutable {
+            self.status_msg = format!("error: {} is immutable and cannot be described", commit.short_hash);
+            return;
+        }
+        let current = self
+            .repo
+            .as_ref()
+            .and_then(|r| r.jj_rev_description(&commit.hash).ok())
+            .map(|s| s.lines().next().unwrap_or("").to_string())
+            .unwrap_or_default();
+        self.prompt_modal = PromptModal {
+            open: true,
+            kind: Some(PromptKind::JjDescribe {
+                rev: commit.hash,
+                short: commit.short_hash,
+            }),
+            input: current,
+        };
+    }
+
+    fn open_jj_squash_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        if commit.is_immutable {
+            self.status_msg = format!("error: {} is immutable and cannot be squashed", commit.short_hash);
+            return;
+        }
+        let mut items = vec![ChoiceItem {
+            label: format!("Squash {} into its parent (jj squash -r)", commit.short_hash),
+            danger: false,
+            positive: true,
+            action: ChoiceAction::JjSquash {
+                from_rev: commit.hash.clone(),
+                into_rev: None,
+            },
+        }];
+        if !commit.is_head {
+            items.push(ChoiceItem {
+                label: format!("Squash {} into current working copy @ (--into @)", commit.short_hash),
+                danger: false,
+                positive: false,
+                action: ChoiceAction::JjSquash {
+                    from_rev: commit.hash,
+                    into_rev: Some("@".to_string()),
+                },
+            });
+        }
+        items.push(ChoiceItem {
+            label: "Cancel".to_string(),
+            danger: false,
+            positive: false,
+            action: ChoiceAction::Cancel,
+        });
+        self.open_choice_modal(
+            format!("Squash Change {}", commit.short_hash),
+            commit.subject,
+            items,
+        );
+    }
+
+    fn open_jj_abandon_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        if commit.is_immutable {
+            self.status_msg = format!("error: {} is immutable and cannot be abandoned", commit.short_hash);
+            return;
+        }
+        self.open_choice_modal(
+            format!("Abandon Change {}", commit.short_hash),
+            format!("{} — reversible anytime with u (jj undo) or 4:Ops", commit.subject),
+            vec![
+                ChoiceItem {
+                    label: format!("Abandon {} (reparents descendants onto its parent)", commit.short_hash),
+                    danger: true,
+                    positive: false,
+                    action: ChoiceAction::JjAbandon { rev: commit.hash },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_jj_duplicate_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        self.open_choice_modal(
+            format!("Duplicate Change {}", commit.short_hash),
+            commit.subject,
+            vec![
+                ChoiceItem {
+                    label: format!("Duplicate {} onto current @ (cherry-pick style)", commit.short_hash),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjDuplicate {
+                        rev: commit.hash.clone(),
+                        onto: Some("@".to_string()),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Duplicate {} in place (same parent)", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjDuplicate {
+                        rev: commit.hash,
+                        onto: None,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_jj_revert_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        self.open_choice_modal(
+            format!("Revert Change {}", commit.short_hash),
+            commit.subject,
+            vec![
+                ChoiceItem {
+                    label: format!("Revert {} onto @ (create inverse change)", commit.short_hash),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjRevert {
+                        rev: commit.hash,
+                        onto: "@".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_jj_rebase_modal(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        if commit.is_immutable {
+            self.status_msg = format!("error: {} is immutable and cannot be rebased", commit.short_hash);
+            return;
+        }
+        self.open_choice_modal(
+            format!("Rebase Change {}", commit.short_hash),
+            commit.subject,
+            vec![
+                ChoiceItem {
+                    label: format!("Rebase branch (-b {}) onto trunk()", commit.short_hash),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Branch,
+                        rev: commit.hash.clone(),
+                        onto: "trunk()".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase subtree (-s {} + descendants) onto trunk()", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Source,
+                        rev: commit.hash.clone(),
+                        onto: "trunk()".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase single change (-r {}) onto trunk()", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Revision,
+                        rev: commit.hash.clone(),
+                        onto: "trunk()".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase subtree (-s {}) onto custom destination...", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebasePromptOnto {
+                        mode: JjRebaseMode::Source,
+                        rev: commit.hash.clone(),
+                        short: commit.short_hash.clone(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase single change (-r {}) onto custom destination...", commit.short_hash),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebasePromptOnto {
+                        mode: JjRebaseMode::Revision,
+                        rev: commit.hash,
+                        short: commit.short_hash,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_jj_bookmark_prompt(&mut self) {
+        let Some(commit) = self.log_view.selected_commit().cloned() else {
+            return;
+        };
+        let default_name = commit.refs.first().cloned().unwrap_or_default();
+        self.prompt_modal = PromptModal {
+            open: true,
+            kind: Some(PromptKind::JjBookmarkAt {
+                rev: commit.hash,
+                short: commit.short_hash,
+            }),
+            input: default_name,
+        };
+    }
+
+    fn jj_edit_selected_bookmark(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            return;
+        };
+        let Some(ref repo) = self.repo else { return };
+        let res = repo.jj_edit(&br.name);
+        self.finish_history_outcome(res);
+    }
+
+    fn open_jj_bookmark_set_modal(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            return;
+        };
+        if br.is_remote {
+            self.status_msg = format!("Cannot move remote bookmark {} locally", br.name);
+            return;
+        }
+        self.open_choice_modal(
+            format!("Move Bookmark {}", br.name),
+            format!("Currently at {} — {}", br.short_hash, br.subject),
+            vec![
+                ChoiceItem {
+                    label: format!("Move {} to working copy @ (jj bookmark set -r @)", br.name),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjBookmarkSet {
+                        name: br.name.clone(),
+                        rev: "@".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Move {} to parent @- (jj bookmark set -r @-)", br.name),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjBookmarkSet {
+                        name: br.name,
+                        rev: "@-".to_string(),
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn jj_track_selected_bookmark(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            return;
+        };
+        if !br.is_remote {
+            self.status_msg = format!("{} is already a local bookmark", br.name);
+            return;
+        }
+        let Some(ref repo) = self.repo else { return };
+        match repo.jj_bookmark_track(&br.name) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("track failed: {e}"),
+        }
+    }
+
+    fn jj_forget_selected_bookmark(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            return;
+        };
+        let Some(ref repo) = self.repo else { return };
+        match repo.jj_bookmark_forget(&br.name) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_all();
+            }
+            Err(e) => self.status_msg = format!("forget failed: {e}"),
+        }
+    }
+
+    fn open_jj_rebase_onto_bookmark_modal(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            return;
+        };
+        self.open_choice_modal(
+            format!("Rebase onto Bookmark {}", br.name),
+            "Choose scope for jj rebase — reversible anytime with u (jj undo).".to_string(),
+            vec![
+                ChoiceItem {
+                    label: format!("Rebase current branch (-b @) onto {}", br.name),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Branch,
+                        rev: "@".to_string(),
+                        onto: br.name.clone(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase @ + descendants (-s @) onto {}", br.name),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Source,
+                        rev: "@".to_string(),
+                        onto: br.name.clone(),
+                    },
+                },
+                ChoiceItem {
+                    label: format!("Rebase only @ (-r @) onto {}", br.name),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::JjRebase {
+                        mode: JjRebaseMode::Revision,
+                        rev: "@".to_string(),
+                        onto: br.name,
+                    },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
+    }
+
+    fn open_jj_push_bookmark_modal(&mut self) {
+        let Some(br) = self.current_selected_branch() else {
+            self.run_remote_sync("push");
+            return;
+        };
+        let mut items = Vec::new();
+        if !br.is_remote {
+            items.push(ChoiceItem {
+                label: format!("Push bookmark {} (jj git push -b {})", br.name, br.name),
+                danger: false,
+                positive: true,
+                action: ChoiceAction::JjPushBookmark { name: br.name.clone() },
+            });
+        }
+        items.push(ChoiceItem {
+            label: "Push all tracked bookmarks (jj git push)".to_string(),
+            danger: false,
+            positive: br.is_remote,
+            action: ChoiceAction::JjPushAll,
+        });
+        items.push(ChoiceItem {
+            label: "Cancel".to_string(),
+            danger: false,
+            positive: false,
+            action: ChoiceAction::Cancel,
+        });
+        self.open_choice_modal(
+            "Push Jujutsu Bookmarks".to_string(),
+            format!("Selected bookmark: {}", br.name),
+            items,
+        );
+    }
+
+    fn open_jj_op_restore_modal(&mut self) {
+        let Some(op) = self.ops_view.selected_op().cloned() else {
+            return;
+        };
+        if op.is_current {
+            self.status_msg = format!("Operation {} is already the current state", op.short_id);
+            return;
+        }
+        self.open_choice_modal(
+            format!("Restore Repo to Operation {}", op.short_id),
+            format!("{} ({}) — reversible anytime with u (jj undo)", op.description, op.age),
+            vec![
+                ChoiceItem {
+                    label: format!("Restore repository state to {}", op.short_id),
+                    danger: false,
+                    positive: true,
+                    action: ChoiceAction::JjOpRestore { op_id: op.id },
+                },
+                ChoiceItem {
+                    label: "Cancel".to_string(),
+                    danger: false,
+                    positive: false,
+                    action: ChoiceAction::Cancel,
+                },
+            ],
+        );
     }
 
     fn run_rebase_plan_now(&mut self) {
@@ -6934,6 +7972,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -7224,6 +8263,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -7674,6 +8714,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -7886,6 +8927,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8089,6 +9131,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8281,6 +9324,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8541,6 +9585,7 @@ mod tests {
             log_view: LogView::new(),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8612,6 +9657,195 @@ mod tests {
         assert!(dir.join("b.txt").exists());
         assert!(dir.join("c.txt").exists());
         assert!(!dir.join("d.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jj_workbench_log_revsets_bookmarks_ops_and_conflict_handoff() {
+        if !diffbandit_vcs::jj::is_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_jj_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jj = |args: &[&str]| {
+            let out = Command::new("jj")
+                .current_dir(&dir)
+                .args(["--no-pager", "--color=never"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "jj {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        jj(&["git", "init", "--colocate"]);
+        jj(&["config", "set", "--repo", "user.name", "JJ Tester"]);
+        jj(&["config", "set", "--repo", "user.email", "jj@example.com"]);
+
+        std::fs::write(dir.join("lib.rs"), "pub const V: &str = \"0.1.0\";\n").unwrap();
+        jj(&["describe", "-m", "chore: initial"]);
+        jj(&["bookmark", "create", "main", "-r", "@"]);
+
+        jj(&["new", "-m", "feat: side-a"]);
+        std::fs::write(dir.join("lib.rs"), "pub const V: &str = \"0.2.0-a\";\n").unwrap();
+        jj(&["bookmark", "create", "side-a", "-r", "@"]);
+
+        jj(&["new", "main", "-m", "feat: side-b"]);
+        std::fs::write(dir.join("lib.rs"), "pub const V: &str = \"0.2.0-b\";\n").unwrap();
+        jj(&["bookmark", "create", "side-b", "-r", "@"]);
+
+        // Create a conflicted merge change (not current @ yet).
+        jj(&["new", "side-a", "side-b", "-m", "merge: a + b"]);
+        jj(&["new", "side-b", "-m", "feat: clean tip"]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        assert!(repo.is_jj());
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            in_progress_op: None,
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::Tree,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: false,
+            wedge_style: WedgeStyle::default(),
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::new(16, 32),
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(140, 32),
+        };
+        app.refresh_all();
+
+        // Sidebar tabs show `3:Bm` and `4:Ops` in jj repos.
+        let files_frame = app.render(140, 32);
+        assert!(files_frame.contains("3:Bm"));
+        assert!(files_frame.contains("4:Ops"));
+
+        // 1. Open Change Graph (`2`), verify `[conflict]` pill & revset query `:`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        let log_frame = app.render(140, 32);
+        assert!(log_frame.contains("CHANGE GRAPH"));
+        assert!(log_frame.contains("[conflict]"));
+
+        // Filter via `:` custom revset `conflicts()`.
+        app.handle_key(KeyEvent::from(KeyCode::Char(':')));
+        assert!(app.prompt_modal.open);
+        for ch in "conflicts()".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.log_view.commits.len(), 1);
+        assert!(app.log_view.commits[0].is_conflict);
+
+        // Press `e` on the conflicted change -> auto-opens 3-way merge on `lib.rs`!
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        let mv = app.merge_view.as_ref().expect("3-way merge should auto-open");
+        let combined = format!(
+            "{}\n{}",
+            mv.doc.local_lines.join("\n"),
+            mv.doc.remote_lines.join("\n")
+        );
+        assert!(combined.contains("0.2.0-a"));
+        assert!(combined.contains("0.2.0-b"));
+        let merge_frame = app.render(180, 32);
+        assert!(merge_frame.contains("3-WAY MERGE"));
+
+        // Press `3` -> Bookmarks workspace.
+        app.handle_key(KeyEvent::from(KeyCode::Char('3')));
+        let bm_frame = app.render(140, 32);
+        assert!(bm_frame.contains("BOOKMARKS"));
+        assert!(bm_frame.contains("Local Bookmarks"));
+        assert!(bm_frame.contains("side-a"));
+
+        // Press `4` -> Operation Log (`4:Ops`) time machine!
+        app.handle_key(KeyEvent::from(KeyCode::Char('4')));
+        let ops_frame = app.render(140, 32);
+        assert!(ops_frame.contains("OPERATION LOG"));
+        assert!(ops_frame.contains("jj Time Machine"));
+        assert!(app.ops_view.ops.len() >= 4);
+
+        // Move to op #2 and press Enter -> opens Restore confirmation modal.
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.choice_modal.open);
+        let modal_frame = app.render(140, 32);
+        assert!(modal_frame.contains("Restore Repo to Operation"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

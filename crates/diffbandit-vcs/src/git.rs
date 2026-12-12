@@ -466,6 +466,12 @@ pub fn list_commits(root: &Path, limit: usize, all_branches: bool) -> Result<Vec
             refs,
             is_head,
             subject: parts[6].to_string(),
+            change_id_prefix_len: 0,
+            commit_short: None,
+            is_conflict: false,
+            is_empty: false,
+            is_immutable: false,
+            is_divergent: false,
         });
     }
     Ok(commits)
@@ -1241,6 +1247,12 @@ fn parse_commit_records(out: &str) -> Vec<CommitInfo> {
             refs,
             is_head,
             subject: parts[6].to_string(),
+            change_id_prefix_len: 0,
+            commit_short: None,
+            is_conflict: false,
+            is_empty: false,
+            is_immutable: false,
+            is_divergent: false,
         });
     }
     commits

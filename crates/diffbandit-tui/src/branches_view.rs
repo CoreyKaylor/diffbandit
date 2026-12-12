@@ -61,6 +61,7 @@ pub struct BranchesView {
     pub branches: Vec<BranchInfo>,
     pub rows: Vec<BranchRow>,
     pub filter: String,
+    pub is_jj: bool,
     pub selected_row: usize,
     pub scroll: usize,
     pub focus: BranchFocus,
@@ -83,6 +84,7 @@ impl BranchesView {
             branches: Vec::new(),
             rows: Vec::new(),
             filter: String::new(),
+            is_jj: false,
             selected_row: 0,
             scroll: 0,
             focus: BranchFocus::Branches,
@@ -95,6 +97,7 @@ impl BranchesView {
     }
 
     pub fn reload(&mut self, repo: &Repo) {
+        self.is_jj = repo.is_jj();
         let prev_name = self.selected_branch().map(|b| b.name.clone());
         self.details_cache.clear();
         self.branches = repo.list_branches().unwrap_or_default();
@@ -164,7 +167,11 @@ impl BranchesView {
 
         if !local_indices.is_empty() {
             self.rows.push(BranchRow::Section {
-                title: "Local Branches",
+                title: if self.is_jj {
+                    "Local Bookmarks"
+                } else {
+                    "Local Branches"
+                },
                 count: local_indices.len(),
             });
             for idx in local_indices {
@@ -173,7 +180,11 @@ impl BranchesView {
         }
         if !remote_indices.is_empty() {
             self.rows.push(BranchRow::Section {
-                title: "Remote Branches",
+                title: if self.is_jj {
+                    "Remote Bookmarks"
+                } else {
+                    "Remote Branches"
+                },
                 count: remote_indices.len(),
             });
             for idx in remote_indices {
@@ -458,15 +469,16 @@ impl BranchesView {
 
         let local_n = self.branches.iter().filter(|b| !b.is_remote).count();
         let remote_n = self.branches.iter().filter(|b| b.is_remote).count();
+        let noun = if self.is_jj { "Bookmarks" } else { "Branches" };
         let list_title = if self.is_filtered() {
             format!(
-                "Branches ({}/{}) [/{}]",
+                "{noun} ({}/{}) [/{}]",
                 self.matched_branch_count(),
                 self.branches.len(),
                 self.filter.trim()
             )
         } else {
-            format!("Branches ({local_n} local, {remote_n} remote)")
+            format!("{noun} ({local_n} local, {remote_n} remote)")
         };
         screen.draw_box(
             list_box,
@@ -490,8 +502,20 @@ impl BranchesView {
 
         let det_title = self
             .selected_branch()
-            .map(|b| format!("Branch {}", b.name))
-            .unwrap_or_else(|| "Branch Origin & Divergence".to_string());
+            .map(|b| {
+                if self.is_jj {
+                    format!("Bookmark {}", b.name)
+                } else {
+                    format!("Branch {}", b.name)
+                }
+            })
+            .unwrap_or_else(|| {
+                if self.is_jj {
+                    "Bookmark Origin & Divergence".to_string()
+                } else {
+                    "Branch Origin & Divergence".to_string()
+                }
+            });
         screen.draw_box(
             det_box,
             &det_title,

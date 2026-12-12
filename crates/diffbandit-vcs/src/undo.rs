@@ -30,6 +30,12 @@ pub enum UndoTarget {
         worktree_before: Option<Vec<u8>>,
         worktree_after: Option<Vec<u8>>,
     },
+    /// A Jujutsu operation snapshot that can be safely restored via `jj op restore`.
+    JjOp {
+        path: String,
+        op_before: String,
+        op_after: String,
+    },
 }
 
 /// One undoable action recorded by DiffBandit.
@@ -44,7 +50,8 @@ impl UndoEntry {
         match &self.target {
             UndoTarget::WorktreeFile { path, .. }
             | UndoTarget::GitIndexBlob { path, .. }
-            | UndoTarget::GitBoth { path, .. } => path,
+            | UndoTarget::GitBoth { path, .. }
+            | UndoTarget::JjOp { path, .. } => path,
         }
     }
 }

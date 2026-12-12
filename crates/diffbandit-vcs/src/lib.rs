@@ -167,6 +167,14 @@ pub struct CommitInfo {
     pub refs: Vec<String>,
     pub is_head: bool,
     pub subject: String,
+    /// Unique shortest-prefix length for Jujutsu Change IDs (0 in Git).
+    pub change_id_prefix_len: usize,
+    /// Secondary short commit ID shown alongside Change ID in Jujutsu.
+    pub commit_short: Option<String>,
+    pub is_conflict: bool,
+    pub is_empty: bool,
+    pub is_immutable: bool,
+    pub is_divergent: bool,
 }
 
 /// Per-file diffstat inside a [`CommitDetails`] view.
@@ -302,6 +310,32 @@ pub struct StashDetails {
     pub parent_short: String,
     pub parent_subject: String,
     pub files: Vec<CommitFileStat>,
+}
+
+/// One entry in the Jujutsu Operation Log (`jj op log`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpLogEntry {
+    pub id: String,
+    pub short_id: String,
+    pub is_current: bool,
+    pub age: String,
+    pub user: String,
+    pub description: String,
+}
+
+/// Full rendered summary of one Jujutsu operation (`jj op show <id>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpLogDetails {
+    pub id: String,
+    pub lines: Vec<String>,
+}
+
+/// Scope of a Jujutsu rebase (`-r`, `-b`, or `-s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JjRebaseMode {
+    Revision,
+    Branch,
+    Source,
 }
 
 /// Kind of in-progress Git sequencer or merge operation.
@@ -626,9 +660,18 @@ impl Repo {
     }
 
     pub fn list_commits_opts(&self, limit: usize, all_branches: bool) -> Result<Vec<CommitInfo>, String> {
+        self.list_commits_revset(limit, None, all_branches)
+    }
+
+    pub fn list_commits_revset(
+        &self,
+        limit: usize,
+        revset: Option<&str>,
+        all_branches: bool,
+    ) -> Result<Vec<CommitInfo>, String> {
         match self.kind {
             VcsKind::Git => git::list_commits(&self.root, limit, all_branches),
-            VcsKind::Jj => jj::list_commits(&self.root, limit),
+            VcsKind::Jj => jj::list_commits(&self.root, limit, revset, all_branches),
             VcsKind::Files => Ok(Vec::new()),
         }
     }
@@ -670,9 +713,7 @@ impl Repo {
     ) -> Result<(String, UndoEntry), String> {
         match self.kind {
             VcsKind::Git => git::stage_hunk_undoable(&self.root, entry, hunk, unstage, opts),
-            VcsKind::Jj => Err(
-                "hunk-level jj squash coming soon (use Space in panel to squash file)".to_string(),
-            ),
+            VcsKind::Jj => jj::stage_hunk_undoable(&self.root, entry, hunk, unstage, opts),
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -683,7 +724,7 @@ impl Repo {
     ) -> Result<(String, UndoEntry), String> {
         match self.kind {
             VcsKind::Git => git::toggle_stage_file_undoable(&self.root, entry),
-            VcsKind::Jj => Err("undoable jj squash coming in Phase 2 (use jj undo)".to_string()),
+            VcsKind::Jj => jj::toggle_stage_file_undoable(&self.root, entry),
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -772,7 +813,7 @@ impl Repo {
         hunks: &[Hunk],
         opts: DiffOptions,
     ) -> Vec<HunkStageState> {
-        if self.kind != VcsKind::Git || hunks.is_empty() {
+        if !matches!(self.kind, VcsKind::Git | VcsKind::Jj) || hunks.is_empty() {
             return vec![HunkStageState::Unstaged; hunks.len()];
         }
         if entry.stage == StageState::Staged {
@@ -999,6 +1040,30 @@ impl Repo {
                 restore_index(path, index_before, index_after, index_before_mode)?;
                 restore_file(path, worktree_before, worktree_after)?;
             }
+            UndoTarget::JjOp {
+                op_before,
+                op_after,
+                ..
+            } => {
+                if self.kind != VcsKind::Jj {
+                    return Err("jj operation undo is only supported in Jujutsu repositories".to_string());
+                }
+                if !op_after.is_empty() {
+                    if let Some(cur) = jj::current_op_id(&self.root) {
+                        if cur != *op_after {
+                            return Err(
+                                "cannot undo: jj operation changed after the DiffBandit action (use 4:Ops to restore)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if op_before.is_empty() {
+                    jj::jj_undo(&self.root)?;
+                } else {
+                    jj::op_restore(&self.root, op_before)?;
+                }
+            }
         }
         Ok(format!("Undid: {}", entry.description))
     }
@@ -1067,7 +1132,7 @@ impl Repo {
     pub fn merge_branch(&self, name: &str) -> Result<String, String> {
         match self.kind {
             VcsKind::Git => git::merge_branch(&self.root, name),
-            VcsKind::Jj => Err("use `jj new @ <rev>` to create a merge commit in jj".to_string()),
+            VcsKind::Jj => jj::merge_bookmark(&self.root, name).map(|o| o.message),
             VcsKind::Files => Err("merge is only available in a repository".to_string()),
         }
     }
@@ -1182,6 +1247,7 @@ impl Repo {
     pub fn is_ancestor(&self, rev: &str, descendant: &str) -> bool {
         match self.kind {
             VcsKind::Git => git::is_ancestor(&self.root, rev, descendant),
+            VcsKind::Jj => jj::is_ancestor(&self.root, rev, descendant),
             _ => false,
         }
     }
@@ -1196,6 +1262,7 @@ impl Repo {
     pub fn short_commit(&self, rev: &str) -> Option<String> {
         match self.kind {
             VcsKind::Git => git::short_commit(&self.root, rev),
+            VcsKind::Jj => jj::short_commit(&self.root, rev),
             _ => None,
         }
     }
@@ -1245,6 +1312,142 @@ impl Repo {
             VcsKind::Git => git::execute_interactive_rebase(&self.root, base_rev, plan, autostash),
             _ => Err("interactive rebase is only available in Git repositories".to_string()),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // First-class Jujutsu (jj) operations
+
+    pub fn is_jj(&self) -> bool {
+        self.kind == VcsKind::Jj
+    }
+
+    pub fn jj_new(
+        &self,
+        revs: &[&str],
+        insert_before: Option<&str>,
+        insert_after: Option<&str>,
+    ) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj new is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_new(&self.root, revs, insert_before, insert_after)
+    }
+
+    pub fn jj_edit(&self, rev: &str) -> Result<OperationOutcome, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj edit is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_edit(&self.root, rev)
+    }
+
+    pub fn jj_describe(&self, rev: &str, message: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj describe is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_describe(&self.root, rev, message)
+    }
+
+    pub fn jj_rev_description(&self, rev: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj description is only available in Jujutsu repositories".to_string());
+        }
+        jj::rev_description(&self.root, rev)
+    }
+
+    pub fn jj_squash(&self, from_rev: &str, into_rev: Option<&str>) -> Result<OperationOutcome, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj squash is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_squash(&self.root, from_rev, into_rev)
+    }
+
+    pub fn jj_abandon(&self, rev: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj abandon is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_abandon(&self.root, rev)
+    }
+
+    pub fn jj_duplicate(&self, rev: &str, onto: Option<&str>) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj duplicate is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_duplicate(&self.root, rev, onto)
+    }
+
+    pub fn jj_revert(&self, rev: &str, onto: &str) -> Result<OperationOutcome, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj revert is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_revert(&self.root, rev, onto)
+    }
+
+    pub fn jj_rebase(
+        &self,
+        mode: JjRebaseMode,
+        rev: &str,
+        onto: &str,
+    ) -> Result<OperationOutcome, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj rebase is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_rebase(&self.root, mode, rev, onto)
+    }
+
+    pub fn jj_undo(&self) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj undo is only available in Jujutsu repositories".to_string());
+        }
+        jj::jj_undo(&self.root)
+    }
+
+    pub fn jj_bookmark_set(&self, name: &str, rev: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj bookmark set is only available in Jujutsu repositories".to_string());
+        }
+        jj::set_bookmark(&self.root, name, rev)
+    }
+
+    pub fn jj_bookmark_track(&self, name_at_remote: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj bookmark track is only available in Jujutsu repositories".to_string());
+        }
+        jj::track_bookmark(&self.root, name_at_remote)
+    }
+
+    pub fn jj_bookmark_forget(&self, name: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj bookmark forget is only available in Jujutsu repositories".to_string());
+        }
+        jj::forget_bookmark(&self.root, name)
+    }
+
+    pub fn jj_push_bookmark(&self, name: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj push bookmark is only available in Jujutsu repositories".to_string());
+        }
+        jj::push_bookmark(&self.root, name)
+    }
+
+    pub fn jj_list_ops(&self, limit: usize) -> Result<Vec<OpLogEntry>, String> {
+        if self.kind != VcsKind::Jj {
+            return Ok(Vec::new());
+        }
+        jj::list_ops(&self.root, limit)
+    }
+
+    pub fn jj_op_details(&self, op_id: &str) -> Result<OpLogDetails, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj op show is only available in Jujutsu repositories".to_string());
+        }
+        jj::op_details(&self.root, op_id)
+    }
+
+    pub fn jj_op_restore(&self, op_id: &str) -> Result<String, String> {
+        if self.kind != VcsKind::Jj {
+            return Err("jj op restore is only available in Jujutsu repositories".to_string());
+        }
+        jj::op_restore(&self.root, op_id)
     }
 }
 
@@ -1725,5 +1928,142 @@ mod tests {
         );
         tr.repo.operation_abort().unwrap();
         assert!(tr.repo.in_progress_operation().is_none());
+    }
+
+    #[test]
+    fn jj_full_workbench_staging_history_bookmarks_conflicts_and_ops() {
+        if !jj::is_available() {
+            return;
+        }
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_jj_vcs_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jj_cmd = |args: &[&str]| {
+            let out = Command::new("jj")
+                .current_dir(&dir)
+                .args(["--no-pager", "--color=never"])
+                .args(args)
+                .output()
+                .expect("jj should run");
+            assert!(
+                out.status.success(),
+                "jj {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        jj_cmd(&["git", "init", "--colocate"]);
+        jj_cmd(&["config", "set", "--repo", "user.name", "JJ Tester"]);
+        jj_cmd(&["config", "set", "--repo", "user.email", "jj@example.com"]);
+
+        std::fs::write(dir.join("app.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        jj_cmd(&["describe", "-m", "chore: initial base"]);
+        jj_cmd(&["bookmark", "create", "main", "-r", "@"]);
+        jj_cmd(&["new"]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        assert_eq!(repo.kind, VcsKind::Jj);
+
+        // 1. Hunk-level staging in jj (creates staging change @- and squashes hunk 1 only).
+        std::fs::write(dir.join("app.txt"), "ONE\ntwo\nthree\nfour\nFIVE\n").unwrap();
+        let entries = repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        assert_eq!(entries.len(), 1);
+        let loaded = repo.load_diff(&DiffScope::WorkingTree, &entries[0]).unwrap();
+        let hunks = diffbandit_diff::compute_hunks(
+            &loaded.left_text,
+            &loaded.right_text,
+            DiffOptions::default(),
+        );
+        assert_eq!(hunks.len(), 2);
+
+        let (_msg, undo_hunk) = repo
+            .stage_hunk_undoable(&entries[0], &hunks[0], false, DiffOptions::default())
+            .unwrap();
+        let partial_entries = repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        assert_eq!(partial_entries[0].stage, StageState::Partial);
+        let states = repo.staged_hunk_states(&partial_entries[0], &hunks, DiffOptions::default());
+        assert_eq!(states, vec![HunkStageState::Staged, HunkStageState::Unstaged]);
+
+        // Undo hunk staging via UndoTarget::JjOp!
+        repo.apply_undo(&undo_hunk).unwrap();
+        let after_undo = repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        assert_eq!(after_undo[0].stage, StageState::Unstaged);
+
+        // 2. Commit & history operations (`describe`, `new`, `duplicate`, `revert`, `abandon`, `undo`).
+        repo.jj_describe("@", "feat: update app bounds").unwrap();
+        assert_eq!(repo.jj_rev_description("@").unwrap(), "feat: update app bounds");
+
+        let commits = repo.list_commits_revset(50, Some("mutable()"), false).unwrap();
+        assert!(!commits.is_empty());
+        assert!(commits[0].change_id_prefix_len >= 1);
+        assert!(commits[0].is_head);
+        assert!(commits[0].commit_short.is_some());
+
+        let det = repo.commit_details(&commits[0].hash).unwrap();
+        assert_eq!(det.files.len(), 1);
+        assert!(det.files[0].added >= 2);
+        assert!(det.files[0].removed >= 2);
+
+        // Create a second commit, abandon it, and bring it back with `jj_undo`!
+        repo.jj_new(&["@"], None, None).unwrap();
+        std::fs::write(dir.join("extra.txt"), "extra\n").unwrap();
+        repo.jj_describe("@", "feat: extra file").unwrap();
+        let extra_hash = repo.list_commits_revset(1, Some("@"), false).unwrap()[0].hash.clone();
+        repo.jj_abandon(&extra_hash).unwrap();
+        assert!(!dir.join("extra.txt").exists());
+        repo.jj_undo().unwrap();
+        assert!(dir.join("extra.txt").exists());
+
+        // 3. Bookmarks & divergence against trunk/main.
+        repo.create_branch("feature/jj").unwrap();
+        let bms = repo.list_branches().unwrap();
+        assert!(bms.iter().any(|b| b.name == "feature/jj"));
+        let bm = bms.iter().find(|b| b.name == "feature/jj").unwrap();
+        let bm_det = repo.branch_details(bm).unwrap();
+        assert!(!bm_det.divergence_commits.is_empty());
+
+        // 4. Create a real jj conflict, load 3-way blobs with labels, and resolve!
+        repo.jj_new(&["main"], None, None).unwrap();
+        std::fs::write(dir.join("app.txt"), "SIDE-ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+        repo.jj_describe("@", "feat: side conflict").unwrap();
+        let side_hash = repo.list_commits_revset(1, Some("@"), false).unwrap()[0].hash.clone();
+        let merge_out = repo.jj_new(&["feature/jj", &side_hash], None, None);
+        assert!(merge_out.is_ok());
+        let conflict_entries = repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        let c_entry = conflict_entries
+            .iter()
+            .find(|e| e.path == "app.txt" && e.status == FileStatus::Conflicted)
+            .expect("app.txt should be conflicted in @");
+        let blobs = repo.load_conflict(c_entry).unwrap();
+        assert!(blobs.base.contains("one"));
+        assert!(blobs.local.contains("ONE") || blobs.remote.contains("ONE"));
+        assert!(blobs.local.contains("SIDE-ONE") || blobs.remote.contains("SIDE-ONE"));
+
+        repo.save_resolved_conflict("app.txt", "RESOLVED\ntwo\nthree\nfour\nFIVE\n", true)
+            .unwrap();
+        let resolved_entries = repo.list_entries(&DiffScope::WorkingTree).unwrap();
+        assert!(resolved_entries
+            .iter()
+            .all(|e| e.status != FileStatus::Conflicted));
+
+        // 5. Operation Log (`jj op log`, `jj op show`, `jj op restore`).
+        let ops = repo.jj_list_ops(20).unwrap();
+        assert!(ops.len() >= 5);
+        assert!(ops[0].is_current);
+        let op_det = repo.jj_op_details(&ops[0].id).unwrap();
+        assert!(!op_det.lines.is_empty());
+        // Restore to an earlier op and undo right back.
+        let restore_msg = repo.jj_op_restore(&ops[2].id).unwrap();
+        assert!(restore_msg.contains("Restored repo to operation"));
+        repo.jj_undo().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

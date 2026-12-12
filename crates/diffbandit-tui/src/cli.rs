@@ -27,6 +27,7 @@ pub struct CliArgs {
     pub merge_files: Option<MergeFilesArg>,
     pub merge_repo_path: Option<String>,
     pub open_log: bool,
+    pub open_ops: bool,
     pub renderer: RendererMode,
     pub wedge_style: WedgeStyle,
     pub colorspace: ColorspacePreference,
@@ -59,6 +60,7 @@ impl Default for CliArgs {
             merge_files: None,
             merge_repo_path: None,
             open_log: false,
+            open_ops: false,
             renderer,
             wedge_style,
             colorspace: ColorspacePreference::Auto,
@@ -78,7 +80,8 @@ USAGE:
   diffbandit --staged | --cached       Staged changes only
   diffbandit compare [--direct] [BASE] Compare working tree against merge-base (or BASE)
   diffbandit show <REV>                Review a single commit
-  diffbandit log                       Open commit log browser
+  diffbandit log                       Open commit/change graph browser
+  diffbandit ops                       Open Jujutsu operation log (time machine)
   diffbandit <A>..<B> | <A>...<B>      Compare two revisions
   diffbandit diff <LEFT> <RIGHT>       Compare two files directly (no repo needed)
   diffbandit merge <FILE>              Open 3-way merge for a conflicted repo file
@@ -196,6 +199,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
         None => cli.scope = DiffScope::WorkingTree,
         Some("log") => {
             cli.open_log = true;
+            cli.scope = DiffScope::WorkingTree;
+        }
+        Some("ops") => {
+            cli.open_ops = true;
             cli.scope = DiffScope::WorkingTree;
         }
         Some("show") => {

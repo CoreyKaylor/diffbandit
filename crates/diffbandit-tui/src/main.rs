@@ -8,6 +8,7 @@ mod detect;
 mod fuzzy;
 mod log_view;
 mod merge_view;
+mod ops_view;
 mod panel_tree;
 mod rebase_view;
 mod screen;

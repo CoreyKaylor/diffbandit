@@ -42,6 +42,9 @@ pub struct LogView {
     pub commits: Vec<CommitInfo>,
     pub visible_indices: Vec<usize>,
     pub filter: String,
+    pub revset: Option<String>,
+    pub is_jj: bool,
+    jj_initialized: bool,
     pub graph: GraphLayout,
     pub all_branches: bool,
     pub selected: usize,
@@ -66,6 +69,9 @@ impl LogView {
             commits: Vec::new(),
             visible_indices: Vec::new(),
             filter: String::new(),
+            revset: None,
+            is_jj: false,
+            jj_initialized: false,
             graph: GraphLayout::default(),
             all_branches: true,
             selected: 0,
@@ -80,9 +86,17 @@ impl LogView {
     }
 
     pub fn reload(&mut self, repo: &Repo) {
+        self.is_jj = repo.is_jj();
+        if self.is_jj && !self.jj_initialized {
+            self.jj_initialized = true;
+            // In jj, default to jj's configured `revsets.log` (mutable + trunk + bookmarks);
+            // `a` toggles `all()`.
+            self.all_branches = false;
+        }
+        let prev_hash = self.selected_commit().map(|c| c.hash.clone());
         self.details_cache.clear();
         self.commits = repo
-            .list_commits_opts(300, self.all_branches)
+            .list_commits_revset(300, self.revset.as_deref(), self.all_branches)
             .unwrap_or_default();
         let g_commits: Vec<GraphCommit> = self
             .commits
@@ -98,6 +112,16 @@ impl LogView {
         if self.visible_indices.is_empty() {
             self.selected = 0;
             self.scroll = 0;
+        } else if let Some(prev) = prev_hash {
+            if let Some(pos) = self
+                .visible_indices
+                .iter()
+                .position(|&i| self.commits[i].hash == prev)
+            {
+                self.selected = pos;
+            } else {
+                self.selected = self.selected.min(self.visible_indices.len() - 1);
+            }
         } else {
             self.selected = self.selected.min(self.visible_indices.len() - 1);
         }
@@ -105,6 +129,38 @@ impl LogView {
         self.details_scroll = 0;
         self.ensure_details(repo);
         self.invalidate_gfx();
+    }
+
+    pub fn set_revset(&mut self, expr: Option<String>, repo: &Repo) -> Result<String, String> {
+        let cleaned = expr
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "default");
+        // Validate the revset before replacing state so typos never blank the graph.
+        let test_commits = repo.list_commits_revset(300, cleaned.as_deref(), self.all_branches)?;
+        self.revset = cleaned.clone();
+        self.selected = 0;
+        self.scroll = 0;
+        self.details_cache.clear();
+        self.commits = test_commits;
+        let g_commits: Vec<GraphCommit> = self
+            .commits
+            .iter()
+            .map(|c| GraphCommit {
+                hash: c.hash.clone(),
+                parents: c.parents.clone(),
+                is_head: c.is_head,
+            })
+            .collect();
+        self.graph = compute_graph_layout(&g_commits);
+        self.rebuild_filter();
+        self.selected_file = 0;
+        self.details_scroll = 0;
+        self.ensure_details(repo);
+        self.invalidate_gfx();
+        Ok(match cleaned {
+            Some(r) => format!("Revset '{r}' ({} changes)", self.commits.len()),
+            None => format!("Revset reset to default ({} changes)", self.commits.len()),
+        })
     }
 
     pub fn set_filter(&mut self, query: &str, repo: Option<&Repo>) {
@@ -258,11 +314,18 @@ impl LogView {
     }
 
     pub fn toggle_all_branches(&mut self, repo: &Repo) -> String {
+        self.revset = None;
         self.all_branches = !self.all_branches;
         self.selected = 0;
         self.scroll = 0;
         self.reload(repo);
-        if self.all_branches {
+        if self.is_jj {
+            if self.all_branches {
+                format!("Revset: all() ({} changes)", self.commits.len())
+            } else {
+                format!("Revset: default ({} changes)", self.commits.len())
+            }
+        } else if self.all_branches {
             format!("Log scope: all branches ({} commits)", self.commits.len())
         } else {
             format!("Log scope: current branch ({} commits)", self.commits.len())
@@ -368,16 +431,33 @@ impl LogView {
         screen.fill_rect(list_box, Style::default().bg(theme.bg));
         screen.fill_rect(det_box, Style::default().bg(theme.bg_alt));
 
-        let scope_tag = if self.all_branches { "all" } else { "HEAD" };
+        let scope_tag = if let Some(ref expr) = self.revset {
+            format!("revset: {expr}")
+        } else if self.is_jj {
+            if self.all_branches {
+                "all()".to_string()
+            } else {
+                "default".to_string()
+            }
+        } else if self.all_branches {
+            "all".to_string()
+        } else {
+            "HEAD".to_string()
+        };
+        let heading = if self.is_jj {
+            "Change Graph"
+        } else {
+            "Commit Graph"
+        };
         let list_title = if self.is_filtered() {
             format!(
-                "Commit Graph ({}/{}) [{scope_tag}] [/{}]",
+                "{heading} ({}/{}) [{scope_tag}] [/{}]",
                 self.visible_indices.len(),
                 self.commits.len(),
                 self.filter.trim()
             )
         } else {
-            format!("Commit Graph ({}) [{scope_tag}]", self.commits.len())
+            format!("{heading} ({}) [{scope_tag}]", self.commits.len())
         };
         screen.draw_box(
             list_box,
@@ -401,8 +481,20 @@ impl LogView {
 
         let det_title = self
             .selected_commit()
-            .map(|c| format!("Commit {}", c.short_hash))
-            .unwrap_or_else(|| "Commit Details".to_string());
+            .map(|c| {
+                if self.is_jj {
+                    format!("Change {}", c.short_hash)
+                } else {
+                    format!("Commit {}", c.short_hash)
+                }
+            })
+            .unwrap_or_else(|| {
+                if self.is_jj {
+                    "Change Details".to_string()
+                } else {
+                    "Commit Details".to_string()
+                }
+            });
         screen.draw_box(
             det_box,
             &det_title,
@@ -626,15 +718,58 @@ impl LogView {
             let mut x = tbl.x;
             let right_edge = tbl.x + tbl.w;
 
-            // Hash
-            let hash_s = format!("{:<width$}  ", commit.short_hash, width = hash_w);
-            x += screen.put_str(
-                x,
-                y,
-                right_edge.saturating_sub(x),
-                &hash_s,
-                Style::default().fg(theme.warn).bg(row_bg),
-            );
+            // Hash / jj Change ID (with jj shortest-unique-prefix highlighting!)
+            if self.is_jj && commit.change_id_prefix_len > 0 {
+                // Status glyph (`@` working copy, `×` conflict, `◆` immutable, `○` mutable)
+                let (glyph, glyph_fg) = if commit.is_head {
+                    ("@ ", theme.ok)
+                } else if commit.is_conflict {
+                    ("× ", theme.error)
+                } else if commit.is_immutable {
+                    ("◆ ", theme.accent)
+                } else {
+                    ("○ ", theme.fg_dim)
+                };
+                x += screen.put_str(
+                    x,
+                    y,
+                    right_edge.saturating_sub(x),
+                    glyph,
+                    Style::default().fg(glyph_fg).bg(row_bg).bold(),
+                );
+                let byte_split = commit
+                    .short_hash
+                    .char_indices()
+                    .nth(commit.change_id_prefix_len)
+                    .map(|(i, _)| i)
+                    .unwrap_or(commit.short_hash.len());
+                let (prefix, rest) = commit.short_hash.split_at(byte_split);
+                x += screen.put_str(
+                    x,
+                    y,
+                    right_edge.saturating_sub(x),
+                    prefix,
+                    Style::default().fg(theme.accent_alt).bg(row_bg).bold(),
+                );
+                let pad_w = hash_w.saturating_sub(commit.change_id_prefix_len);
+                let rest_s = format!("{rest:<pad_w$}  ");
+                x += screen.put_str(
+                    x,
+                    y,
+                    right_edge.saturating_sub(x),
+                    &rest_s,
+                    Style::default().fg(theme.fg_muted).bg(row_bg),
+                );
+            } else {
+                let hash_s = format!("{:<width$}  ", commit.short_hash, width = hash_w);
+                x += screen.put_str(
+                    x,
+                    y,
+                    right_edge.saturating_sub(x),
+                    &hash_s,
+                    Style::default().fg(theme.warn).bg(row_bg),
+                );
+            }
 
             // Compact age
             let age_s = format!("{:>width$}  ", commit.age, width = age_w);
@@ -715,9 +850,42 @@ impl LogView {
                 );
             }
 
+            // Jujutsu status pills (`conflict`, `divergent`, `empty`) before subject.
+            if self.is_jj {
+                if commit.is_conflict && right_edge > x + 10 {
+                    x += screen.put_str(
+                        x,
+                        y,
+                        right_edge.saturating_sub(x),
+                        "[conflict] ",
+                        Style::default().fg(theme.error).bg(row_bg).bold(),
+                    );
+                }
+                if commit.is_divergent && right_edge > x + 11 {
+                    x += screen.put_str(
+                        x,
+                        y,
+                        right_edge.saturating_sub(x),
+                        "[divergent] ",
+                        Style::default().fg(theme.warn).bg(row_bg).bold(),
+                    );
+                }
+                if commit.is_empty && right_edge > x + 8 {
+                    x += screen.put_str(
+                        x,
+                        y,
+                        right_edge.saturating_sub(x),
+                        "(empty) ",
+                        Style::default().fg(theme.fg_dim).bg(row_bg),
+                    );
+                }
+            }
+
             // Subject
             let subj_st = if is_sel {
                 Style::default().fg(theme.fg).bg(row_bg).bold()
+            } else if self.is_jj && commit.subject == "(no description set)" {
+                Style::default().fg(theme.fg_dim).bg(row_bg)
             } else {
                 Style::default().fg(theme.fg).bg(row_bg)
             };
@@ -749,15 +917,26 @@ impl LogView {
         let w = body.w.saturating_sub(1);
         let x0 = body.x + 1;
 
-        // Full hash
+        // Full hash (or Change ID + Commit ID in Jujutsu)
         if y < max_y {
-            screen.put_str(
-                x0,
-                y,
-                w,
-                &det.hash,
-                Style::default().fg(theme.warn).bg(theme.bg_alt).bold(),
-            );
+            if self.is_jj {
+                let id_line = format!("Change {}  ·  Commit {}", det.hash, det.short_hash);
+                screen.put_str(
+                    x0,
+                    y,
+                    w,
+                    &id_line,
+                    Style::default().fg(theme.accent_alt).bg(theme.bg_alt).bold(),
+                );
+            } else {
+                screen.put_str(
+                    x0,
+                    y,
+                    w,
+                    &det.hash,
+                    Style::default().fg(theme.warn).bg(theme.bg_alt).bold(),
+                );
+            }
             y += 1;
         }
         // Refs
