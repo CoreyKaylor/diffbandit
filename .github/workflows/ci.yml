@@ -154,3 +154,22 @@ jobs:
             -Wl,-rpath,'$ORIGIN' \
             -o target/release/ffi_smoke
           ./target/release/ffi_smoke
+
+      - name: Run standalone LuaJIT FFI binding smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+          LUA_PATH="bindings/lua/?.lua;;" luajit -e '
+            local api = require("diffbandit_ffi").load("target/release/libdiffbandit_ffi.so")
+            assert(api.abi_version == 2)
+            local hunks = api.compute_hunks("alpha\nbeta\ngamma\n", "alpha\nBETA\ngamma\ndelta\n")
+            assert(#hunks == 2)
+            assert(api.resolve_text("foo mid bar\n", "foo mid baz\n", "qux mid baz\n") == "qux mid bar\n")
+            local graph = api.render_graph_cells({
+              { hash = "aaa", parents = { "bbb" }, is_head = true },
+              { hash = "bbb", parents = {}, is_head = false },
+            }, 6)
+            assert(graph and #graph.rows == 2)
+            assert(api.pressure_core_width(hunks, 3, 24, 20) >= 3)
+            print("bindings/lua/diffbandit_ffi.lua ABI v2 smoke test OK")
+          '
