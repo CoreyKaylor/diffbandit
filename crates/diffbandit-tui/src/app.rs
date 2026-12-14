@@ -43,6 +43,10 @@ use crate::theme::Theme;
 const ID_RIBBONS: u32 = 0x0044_4211;
 const ID_MM_LEFT: u32 = 0x0044_4212;
 const ID_MM_RIGHT: u32 = 0x0044_4213;
+const ID_TITLE_LOGO: u32 = 0x0044_4218;
+
+const TITLE_LOGO_RGBA: &[u8] = include_bytes!("../assets/logo_64x64.rgba");
+const TITLE_LOGO_DIM: u32 = 64;
 
 const SCROLLOFF: usize = 5;
 
@@ -126,6 +130,7 @@ struct GfxCache {
     left_mm_key: String,
     right_mm_key: String,
     transmitted_any: bool,
+    logo_transmitted: bool,
 }
 
 #[derive(Default)]
@@ -498,6 +503,7 @@ impl App {
         self.gfx_cache.ribbon_key.clear();
         self.gfx_cache.left_mm_key.clear();
         self.gfx_cache.right_mm_key.clear();
+        self.gfx_cache.logo_transmitted = false;
         if let Some(ref mut mv) = self.merge_view {
             mv.invalidate_gfx();
         }
@@ -508,8 +514,9 @@ impl App {
     /// Kitty escape sequences to delete all active virtual images cleanly.
     pub fn kitty_cleanup_seq(&mut self) -> String {
         let mut out = String::new();
-        if self.gfx_cache.transmitted_any {
+        if self.gfx_cache.transmitted_any || self.gfx_cache.logo_transmitted {
             self.gfx_cache.transmitted_any = false;
+            self.gfx_cache.logo_transmitted = false;
             self.gfx_cache.ribbon_key.clear();
             self.gfx_cache.left_mm_key.clear();
             self.gfx_cache.right_mm_key.clear();
@@ -517,6 +524,7 @@ impl App {
                 kitty::delete(ID_RIBBONS),
                 kitty::delete(ID_MM_LEFT),
                 kitty::delete(ID_MM_RIGHT),
+                kitty::delete(ID_TITLE_LOGO),
             ];
             if self.in_tmux {
                 out.push_str(&kitty::wrap_tmux_all(&cmds));
@@ -4692,7 +4700,7 @@ impl App {
             kitty_prefix.push_str(&self.kitty_cleanup_seq());
         }
 
-        self.render_top_bar();
+        self.render_top_bar(&mut kitty_prefix);
         let modal_open = self.show_help
             || self.commit_modal.open
             || self.file_actions_modal.open
@@ -4785,7 +4793,7 @@ impl App {
         self.screen.render_ansi(&kitty_prefix)
     }
 
-    fn render_top_bar(&mut self) {
+    fn render_top_bar(&mut self, kitty_prefix: &mut String) {
         let bar = self.layout.top_bar;
         let base = Style::default().fg(self.theme.fg).bg(self.theme.bg_bar);
         self.screen.fill_rect(bar, base);
@@ -4999,6 +5007,52 @@ impl App {
         let gfx_stat = if self.use_kitty { " kitty " } else { " cells " };
 
         let mut x = 0u16;
+        if self.use_kitty && bar.w >= 4 {
+            if !self.gfx_cache.logo_transmitted {
+                // Alpha-composite the 64x64 emblem over `theme.bg_bar` so it blends
+                // cleanly into the top bar with crisp edges and accurate colorspace.
+                let bg = self.theme.bg_bar;
+                let mut pixels = Vec::with_capacity(TITLE_LOGO_RGBA.len());
+                for px in TITLE_LOGO_RGBA.chunks_exact(4) {
+                    let a = px[3] as f64 / 255.0;
+                    let r = ((px[0] as f64) * a + (bg.r as f64) * (1.0 - a)).round() as u8;
+                    let g = ((px[1] as f64) * a + (bg.g as f64) * (1.0 - a)).round() as u8;
+                    let b = ((px[2] as f64) * a + (bg.b as f64) * (1.0 - a)).round() as u8;
+                    let raw = Rgb::new(r, g, b);
+                    let c = match self.colorspace {
+                        ImageColorspace::DisplayP3 => diffbandit_gfx::srgb_to_display_p3(raw),
+                        ImageColorspace::Srgb => raw,
+                    };
+                    pixels.extend_from_slice(&[c.r, c.g, c.b, 255]);
+                }
+                let compressed = zlib::compress_zlib(&pixels);
+                let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
+                    ID_TITLE_LOGO,
+                    TITLE_LOGO_DIM,
+                    TITLE_LOGO_DIM,
+                    2,
+                    1,
+                    &compressed,
+                    true,
+                ));
+                if self.in_tmux {
+                    kitty_prefix.push_str(&kitty::wrap_tmux_all(&chunks));
+                } else {
+                    for c in chunks {
+                        kitty_prefix.push_str(&c);
+                    }
+                }
+                self.gfx_cache.logo_transmitted = true;
+            }
+            // Place a 2x1-cell square logo badge at the far left of the title bar.
+            x += 1;
+            self.screen.put_kitty_placeholders(
+                Rect::new(x, 0, 2, 1),
+                ID_TITLE_LOGO,
+                self.theme.bg_bar,
+            );
+            x += 3; // 2 logo cols + 1 breathing-room space
+        }
         x += self.screen.put_str(
             x,
             0,

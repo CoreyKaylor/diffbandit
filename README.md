@@ -1,40 +1,227 @@
-# diffbandit
+<p align="center">
+  <img src="docs/assets/logo.png" alt="DiffBandit logo" width="160">
+</p>
 
-Native Rust core engine, C/FFI bindings, and upcoming standalone terminal VCS & diff workbench for DiffBandit.
+<h1 align="center">diffbandit</h1>
+
+<p align="center">
+  Standalone terminal diff, 3-way merge, and Git / Jujutsu workbench — plus the native Rust core powering <a href="https://github.com/CoreyKaylor/diffbandit.nvim">diffbandit.nvim</a>.
+</p>
+
+DiffBandit is a terminal diff viewer and full Git / Jujutsu (`jj`) workbench built around a natural comparison model: the source document keeps its original shape and line numbers, the destination document keeps its own shape and line numbers, and a compact connector gutter draws the relationship between them.
+
+Instead of inserting visual diff noise into either document or stretching rows to force alignment, DiffBandit preserves each side as you normally read it. The middle gutter carries the explanation: additions, deletions, changes, word-level emphasis, scroll-clipped regions, and 3-way merge relationships are routed between documents without distorting either one.
+
+## Features
+
+- **IntelliJ-grade diff engine** (`diffbandit-diff`): zero-dependency pure Rust port of JetBrains IntelliJ IDEA's diff and simple-conflict resolution pipeline (bidirectional Myers LCS, whitespace-agnostic line alignment, boundary sliding, word-level sub-block splitting, and intra-line emphasis).
+- **Smooth Kitty Graphics rendering** (`diffbandit-gfx`): anti-aliased cubic-bezier diff ribbons, clickable pixel-resolution overview minimaps, and cubic-bezier commit & branch fork graphs in terminals supporting the Kitty graphics protocol + Unicode placeholders (Ghostty, Kitty, Rex, tmux 3.3+ with passthrough).
+- **Full non-Kitty fallback**: automatic capability probing with a first-class Unicode / Powerline cell renderer (`--cells` / `gzk`) drawing directional transition wedges, vertical rails, 2x half-block minimaps, and 4-way box-drawing DAGs everywhere else.
+- **Scroll lock**: scrolling one pane glides the other through the diff, holding cleanly at an added or deleted region's origin (`s` toggles scroll lock ON/OFF).
+- **Files & staging sidebar (`1:Files`)**: tree and flat-list views (`t`), directory folding (`za`), live fuzzy filtering (`/`), per-file and per-hunk staging (`Space`) with `▎` hunk markers, file actions (`a`), commit/amend modal (`cc` / `Ctrl-A`), and safe snapshot undo (`u`).
+- **Commit / Change Graph (`2:Log`)**: full-width DAG with Kitty bezier graph, commit detail & diffstat inspector, live fuzzy filter (`/`), `--all`/HEAD scope (`a`), cherry-pick (`y`), revert (`v`), and safe Soft/Mixed/Hard reset (`X`).
+- **Branches & Bookmarks workspace (`3:Br` / `3:Bm`)**: origin (merge-base) detection, ahead/behind divergence vs trunk & upstream, embedded Bezier fork diagram, changed-files inspector, checkout (`Space`), create (`n`), merge (`m`), rebase (`r`), delete (`d`/`D`), and remote fetch/pull/push (`f`/`p`/`P`).
+- **Stashes workspace (`4:St`)**: full-width stash table with live fuzzy filter, tracked + untracked (`-u`) file preview, `Enter` diff inspection, apply (`a`), pop (`p`), drop (`d`), and create (`n`/`Z`).
+- **Visual Interactive Rebase Planner**: oldest-to-newest visual plan (`i` in Log, `r` in Branches) with color-coded `[pick  ]`/`[reword]`/`[squash]`/`[fixup ]`/`[drop  ]` pills, `╰─▲` fold connectors, inline commit-message editor, live `Before → After` Resulting History preview, `--autostash` toggle (`A`), and guardrails.
+- **3-way merge & guided conflict recovery**: dual-ribbon local / result / remote resolver with accept local (`>>`), accept remote (`<<`), accept both (`gb`/`gB`), IntelliJ simple conflict auto-resolution (`gm`), undo/redo (`u`/`Ctrl-R`), save & stage (`w`), and a pinned Guided Conflict Recovery Card (`gc` Continue, `gs` Skip, `ga` Abort).
+- **Git Reflog Time Machine (`O` / `diffbandit reflog`)**: visual timeline with color-coded `[RESET   ]`/`[REBASE  ]`/`[AMEND   ]`/`[COMMIT  ]` badges, live `Delta vs current HEAD` inspector, `Enter` diff recovery, non-destructive rescue branch (`b`), cherry-pick (`y`), and Soft/Mixed/Hard restore (`r`).
+- **First-class Jujutsu (`jj`) workbench**: automatic detection in colocated or native `jj` workspaces, shortest-unique-prefix Change ID highlighting, `[conflict]`/`[divergent]`/`(empty)` badges, custom revset queries (`:`), hunk-level squash staging (`jj diffedit`), full change & bookmark actions, and the **Operation Log Time Machine (`4:Ops` / `diffbandit ops`)** with instant `u` (`jj undo`) and `op restore`.
+- **Editor & Neovim handoff**: jump straight to `$EDITOR` at the active hunk (`gf`) or hand off the live session to `diffbandit.nvim` for full LSP editing (`E`).
+- **Shared C/FFI library (`diffbandit-ffi`)**: exports the diff, word-emphasis, simple-merge, minimap, and DAG graph engines over C ABI (`libdiffbandit_ffi`) so [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) can run at native speed with a 100% pure-Lua fallback.
+
+## Requirements
+
+- Rust 1.75+ toolchain (`cargo`) to build from source.
+- `git` for Git repositories (invoked directly so user hooks, SSH/GPG signing, and credential helpers always work).
+- `jj` (optional) for Jujutsu repositories.
+- A terminal with Kitty graphics + Unicode placeholder support (Ghostty, Kitty, Rex, or libghostty-based terminals; or tmux 3.3+ with `allow-passthrough on`) for anti-aliased bezier ribbons, pixel minimaps, and the title-bar logo. Every other terminal automatically uses the Unicode cell renderer.
+
+## Rendering
+
+Connectors, minimaps, and commit graphs draw as smooth, anti-aliased pixel graphics in terminals that answer the in-band Kitty graphics probe:
+
+- Ghostty (including automatic sRGB → Display P3 conversion on macOS)
+- Kitty
+- Rex
+- anything based on libghostty
+
+Detection is automatic at startup, including inside tmux 3.3+ with `allow-passthrough on`. Everywhere else — including iTerm2, Terminal.app, and Zellij — DiffBandit automatically renders the same routes with Unicode transition wedges, vertical rails, 2x half-block minimaps, and 4-way box-drawing graphs.
+
+Toggle renderers live at any time with `gzk`, or override via CLI / environment:
+
+```sh
+diffbandit --kitty              # force Kitty Graphics bezier ribbons & pixel minimaps
+diffbandit --cells              # force Unicode cell renderer
+diffbandit --cells --cell-wedges # use Powerline cell-fill diagonal wedges
+diffbandit --p3                 # force Display P3 image colorspace
+diffbandit --srgb               # force sRGB image colorspace
+diffbandit --cell-px 18x36      # override measured cell pixel size
+```
+
+Environment variables:
+
+- `DIFFBANDIT_CONNECTOR_RENDERER=auto|kitty|cells`
+- `DIFFBANDIT_CELL_WEDGES=1`
+- `DIFFBANDIT_VCS=auto|git|jj` (force Git or jj in a colocated repo)
+
+## Build & Install
+
+```sh
+# Build the standalone TUI binary and native FFI shared library
+cargo build --release
+
+# Install `diffbandit` into ~/.cargo/bin
+cargo install --path crates/diffbandit-tui
+
+# Optional: enable `git diffbandit`
+ln -sf ~/.cargo/bin/diffbandit ~/.local/bin/git-diffbandit
+```
+
+The release build also produces `target/release/libdiffbandit_ffi.{so,dylib,dll}` for consumption by [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and other FFI hosts.
+
+## Quick Start & CLI Usage
+
+Arguments mirror `git diff` and `diffbandit.nvim`'s launcher:
+
+```sh
+diffbandit                            # working tree changes with sidebar panel
+diffbandit --staged                   # staged changes only (--cached alias)
+diffbandit compare                    # current branch vs merge-base with trunk
+diffbandit compare --direct main      # working tree directly against main
+diffbandit show HEAD                  # review a single commit
+diffbandit main..feature              # compare two revisions directly
+diffbandit main...feature             # compare two revisions via merge-base
+diffbandit log                        # open full-width Commit / Change Graph
+diffbandit reflog                     # open Git Reflog Time Machine
+diffbandit ops                        # open Jujutsu Operation Log Time Machine
+diffbandit diff left.rs right.rs      # compare two files directly (no repo needed)
+diffbandit merge path/to/file.rs      # open 3-way merge for a conflicted repo file
+diffbandit merge BASE LOCAL REMOTE [OUT] # standalone 3-way merge (git mergetool / jj)
+```
+
+### External merge & diff tool
+
+Git:
+
+```sh
+git config --global mergetool.diffbandit.cmd 'diffbandit merge "$BASE" "$LOCAL" "$REMOTE" "$MERGED"'
+git config --global mergetool.diffbandit.trustExitCode true
+git config --global difftool.diffbandit.cmd 'diffbandit diff "$LOCAL" "$REMOTE"'
+```
+
+Jujutsu (`~/.config/jj/config.toml`):
+
+```toml
+[merge-tools.diffbandit]
+program = "diffbandit"
+merge-args = ["merge", "$base", "$left", "$right", "$output"]
+diff-args = ["diff", "$left", "$right"]
+merge-tool-edits-conflict-markers = false
+
+[ui]
+merge-editor = "diffbandit"
+```
+
+## Workspaces
+
+Switch between full-width workspaces from anywhere using number keys (`1`–`4`) or uppercase mnemonics (`C`, `L`, `B`, `S`, `O`):
+
+- **`1` / `C` — Files & Diff Panel**: live working-tree review with tree/list toggle (`t`), per-file and per-hunk staging (`Space`), commit/amend modal (`cc`), file actions (`a`), and automatic 3-way merge for conflicted files.
+- **`2` / `L` — Commit / Change Graph**: Kitty bezier DAG (or Unicode cell DAG), commit detail & diffstat inspector, fuzzy filter (`/`), commit review (`Enter`), interactive rebase (`i`), cherry-pick (`y`), revert (`v`), and safe reset (`X`).
+- **`3` / `B` — Branches / Bookmarks**: local and remote branches with merge-base origin, ahead/behind divergence bar, embedded Bezier fork graph, changed files, checkout (`Space`), create (`n`), merge (`m`), rebase (`r`), delete (`d`/`D`), and remote sync (`f`/`p`/`P`).
+- **`4` / `S` — Stashes (Git) / Operation Log (Jujutsu)**: full-width Git stashes (apply/pop/drop/diff) or Jujutsu's atomic `jj op log` time machine (`u` undo, `Enter`/`r` restore).
+- **`O` — Time Machine**: opens the **Git Reflog Time Machine** in Git repositories (`Enter` diff vs `HEAD`, `b` non-destructive rescue branch, `y` cherry-pick, `r` Soft/Mixed/Hard reset) or the **Operation Log** in Jujutsu repositories.
+
+## Visual Interactive Rebase Planner
+
+Press `i` on any ancestor commit in the Git Commit Graph (or `r` on a branch in the Branches workspace) to open the full-width Interactive Rebase Planner:
+
+- Commits are listed **oldest → newest** with color-coded action pills (`[pick  ]`, `[reword]`, `[squash]`, `[fixup ]`, `[drop  ]`) and `╰─▲` fold connectors.
+- Live **Resulting History (`Before → After`)** preview and commit diff inspector update on every keypress.
+- Inline floating commit-message editor (`r` / `e`) writes exact messages via non-interactive `GIT_SEQUENCE_EDITOR` + `GIT_EDITOR` scripts.
+- Built-in guardrails prevent squashing/fixing up the first active commit and warn when the worktree is dirty (with `A` to toggle `--autostash`).
+- If a rebase, cherry-pick, or revert hits conflicts, DiffBandit automatically hands off into **3-Way Merge** with a pinned **Guided Conflict Recovery Card** (`gc` Continue, `gs` Skip, `ga` Abort).
+
+## Jujutsu (`jj`) Workbench
+
+In any Jujutsu workspace (colocated or standalone), DiffBandit switches to the `jj` backend automatically (`DIFFBANDIT_VCS=git` forces Git in a colocated repo).
+
+| DiffBandit | Jujutsu (`jj`) |
+|---|---|
+| Working tree (`1:Files`) | `@-` → `@` (or `@--` → `@` with stage markers when an undescribed staging change `@-` is active) |
+| Stage file / hunk (`Space`) | Auto-inserts an empty staging change under `@` if needed and squashes into `@-` (hunk-level via non-interactive `jj diffedit`) |
+| Undo (`u`) | Restores exact pre-action operation (`jj op restore` / `jj undo`) |
+| Change Graph (`2:Log`) | Shortest-unique-prefix Change IDs, `@`/`×`/`○`/`◆` glyphs, `[conflict]`/`[divergent]`/`(empty)` badges, `:` custom revsets (`all()`, `mutable()`, `conflicts()`, `trunk()..@`), `n` new/insert/merge, `e` edit (auto-opens 3-way merge on `[conflict]`), `d` describe, `s` squash, `r` rebase (`-b`/`-s`/`-r`), `b` set bookmark, `y` duplicate, `v` revert, `D` abandon |
+| Bookmarks (`3:Bm`) | Local & remote bookmarks with divergence vs `trunk()` (falling back to local `main`/`master`), `Space` new change, `e` edit, `m` move/set to `@`/`@-`, `M` merge `@ + bookmark`, `r` rebase, `t` track, `D` forget, `P` push |
+| Operation Log (`4:Ops` / `O`) | Full `jj op log` + syntax-colored `jj op show` inspector, `/` filter, `Enter`/`r` restore operation, `u` `jj undo` |
+
+## Default Keys
+
+Press `?` or `g?` in any view for the live keybinding overlay.
+
+### Diff & Global (also work from the Files panel)
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | In panel: select file; in diff: move cursor down / up (with scroll lock) |
+| `J` / `K` | In panel: scroll previewed diff half a page down / up |
+| `Ctrl-d` / `Ctrl-u` | Scroll half a page down / up |
+| `]c` / `[c` | Next / previous hunk (or conflict in 3-way merge) |
+| `]f` / `[f` | Next / previous changed file |
+| `]d` / `[d` | Align both panes to bottom / top of documents |
+| `]s` | Snap opposite pane to cursor line |
+| `Space` | Toggle stage for active hunk (in diff) or selected file (in panel) |
+| `>>` | Apply left hunk to right working-tree file (or accept local in 3-way merge) |
+| `<<` | Accept remote in 3-way merge |
+| `u` | Undo last DiffBandit action (or `jj undo` in Jujutsu repos) |
+| `/` / `n` / `N` | Live fuzzy filter (in panels/workspaces) or incremental search (in diff) |
+| `s` | Toggle scroll-lock ON/OFF |
+| `gzp` / `gzk` | Toggle sidebar panel / toggle Kitty Graphics vs Unicode cell renderer |
+| `1`–`4` / `C` `L` `B` `S` `O` | Switch workspaces: Files, Log, Branches/Bookmarks, Stashes/Ops, Time Machine |
+| `cc` | Open commit message modal (`Ctrl-A` toggles amend) |
+| `gf` / `E` | Open file at cursor in `$EDITOR` / hand off live session to `diffbandit.nvim` |
+| `R` / `?` / `q` | Refresh / help overlay / quit |
+
+### 3-Way Merge & Conflict Recovery
+
+| Key | Action |
+| --- | --- |
+| `]c` / `[c` | Next / previous conflict |
+| `>>` / `gl` | Accept local (`ours`) into result |
+| `<<` / `gr` | Accept remote (`theirs`) into result |
+| `gb` / `gB` | Accept both sides (local-then-remote / remote-then-local) |
+| `gm` | Auto-resolve all simple non-overlapping word-level conflicts |
+| `gx` | Reset active conflict to base |
+| `u` / `Ctrl-r` | Undo / redo merge edits |
+| `w` | Write resolved result (and stage in Git / snapshot in `jj`) |
+| `gc` / `gs` / `ga` | Continue / Skip / Abort active rebase, cherry-pick, revert, or merge |
 
 ## Workspace Crates
 
-- **`diffbandit-diff`** — Zero-dependency pure Rust port of JetBrains IntelliJ IDEA's diff and 3-way simple conflict resolution engine (`com.intellij.util.diff`, Apache-2.0):
-  - Bidirectional Myers LCS with unique-element pre-discard (`Reindexer` + `MyersLCS`)
-  - Smart line alignment (`ByLineRt`: whitespace-agnostic primary matching skipping unimportant lines, `LineChunkOptimizer` boundary sliding, exact second-step realignment, and whitespace-ignoring policy)
-  - Word-level diffing and sub-block splitting (`ByWordRt`: tokenization with continuous-script support, `WordChunkOptimizer`, `LineFragmentSplitter`, punctuation delimiter adjustment, intra-line emphasis spans)
-  - 3-way merge region model & IntelliJ-style simple conflict auto-resolution (`MergeResolveUtil.tryResolve`)
-- **`diffbandit-gfx`** — Zero-dependency pure Rust graphics & terminal protocol crate:
-  - IntelliJ cubic bezier ribbon geometry (`CTRL_PROXIMITY_X = 0.3`) and 4x-subsampled anti-aliased RGBA rasterizer
-  - Pixel-resolution overview minimap rasterizer (semantic hunk bands, active halo, translucent viewport thumb, cursor indicator, mouse hit-testing)
-  - Ghostty macOS sRGB → Display P3 colorspace conversion
-  - Pure-Rust RFC 1950/1951 zlib compressor & PNG encoder
-  - Kitty Graphics Protocol encoder (`U+10EEEE` Unicode placeholders, 297 row/col diacritics, chunked direct & temp-file transmission, tmux DCS passthrough, DEC 2026 synchronized output)
-- **`diffbandit-vcs`** — Unified Git and Jujutsu (`jj`) backend (status, working-tree/staged/compare/range/commit diffs, commit log, file & hunk staging, discard, commit/amend).
-- **`diffbandit-tui`** — Standalone interactive `diffbandit` TUI binary (sidebar Files/Log panels, IntelliJ scroll-locked side-by-side diff, live Kitty bezier ribbons & clickable pixel-resolution minimaps, mouse support, commit modal, `$EDITOR` & `diffbandit.nvim` handoff).
-- **`diffbandit-ffi`** — C ABI shared/static library (`libdiffbandit_ffi`) enabling LuaJIT FFI consumption by [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and other languages.
+- **`crates/diffbandit-diff`** — Zero-dependency pure Rust port of IntelliJ IDEA's line/word diff, hunk staging, and 3-way simple conflict resolution engine (`unsafe_code = "deny"`).
+- **`crates/diffbandit-gfx`** — Zero-dependency pure Rust cubic-bezier ribbon geometry, 4x-subsampled AA RGBA rasterizer, pixel minimap, DAG layout & bezier graph rasterizer, Display P3 conversion, RFC 1950/1951 zlib + PNG encoder, Kitty Graphics protocol encoder, and Unicode/Powerline cell connector solver (`unsafe_code = "deny"`).
+- **`crates/diffbandit-vcs`** — Unified Git and Jujutsu (`jj`) backend with snapshot undo, interactive rebase execution, sequencer conflict recovery, Git reflog, and Jujutsu Operation Log (`unsafe_code = "deny"`).
+- **`crates/diffbandit-tui`** — Standalone interactive `diffbandit` TUI binary (`unsafe_code = "deny"`).
+- **`crates/diffbandit-ffi`** — C ABI shared/static library (`libdiffbandit_ffi`) consumed by `diffbandit.nvim` via LuaJIT FFI (and usable from any C-FFI language).
 
-## Build, Test & Run
+## Integration with `diffbandit.nvim`
+
+[`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) automatically detects `libdiffbandit_ffi` when present (via `DIFFBANDIT_NATIVE_LIB` or standard library paths) to accelerate diffing, word emphasis, simple merge resolution, pixel minimaps, and commit/fork graphs — while keeping a 100% pure-Lua fallback whenever the native library is absent (`DIFFBANDIT_NATIVE=0` disables FFI explicitly).
+
+## Testing
 
 ```sh
-cargo test
-cargo build --release
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the standalone interactive TUI inside any Git or Jujutsu repo:
-./target/release/diffbandit
-./target/release/diffbandit log
-./target/release/diffbandit show HEAD
-./target/release/diffbandit diff left.rs right.rs
-
-# Live Kitty Graphics visual demo (Ghostty, Kitty, or tmux with allow-passthrough):
+# Live Kitty Graphics visual demo (Ghostty, Kitty, Rex, or tmux with allow-passthrough):
 cargo run --release -p diffbandit-gfx --example showcase
 ```
 
+## Acknowledgments
+
+Huge thanks to [JetBrains](https://www.jetbrains.com/) for open-sourcing the diff engine that powers IntelliJ IDEA and the rest of their IDEs ([`intellij-community`](https://github.com/JetBrains/intellij-community), Apache 2.0). DiffBandit's `diffbandit-diff` crate ports that line- and word-level comparison pipeline and simple-conflict resolver cleanly into zero-dependency Rust so block boundaries, boundary sliding, and intra-line emphasis match what the IDE shows.
+
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Licensed under the Apache License, Version 2.0. See [`LICENSE`](LICENSE).
