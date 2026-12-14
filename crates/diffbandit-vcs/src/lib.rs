@@ -1620,10 +1620,12 @@ mod tests {
         }
     }
 
+    const NULL_DEV: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
     fn git_cmd(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEV)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .output()
@@ -1768,7 +1770,7 @@ mod tests {
         // Produce a real merge conflict.
         let merge_out = Command::new("git")
             .current_dir(&tr.dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEV)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["merge", "feature"])
             .output()

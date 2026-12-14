@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for dry-run artifacts (does not publish a GitHub Release)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bin_name: diffbandit
+            lib_name: libdiffbandit_ffi.so
+            archive: tar.gz
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bin_name: diffbandit
+            lib_name: libdiffbandit_ffi.so
+            archive: tar.gz
+            cross_linux_arm64: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            bin_name: diffbandit
+            lib_name: libdiffbandit_ffi.dylib
+            archive: tar.gz
+            cross_linux_arm64: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            bin_name: diffbandit
+            lib_name: libdiffbandit_ffi.dylib
+            archive: tar.gz
+            cross_linux_arm64: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin_name: diffbandit.exe
+            lib_name: diffbandit_ffi.dll
+            archive: zip
+            cross_linux_arm64: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ inputs.tag || 'dev' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross-linker
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build diffbandit CLI and diffbandit-ffi library
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p diffbandit-tui -p diffbandit-ffi
+
+      - name: Package Unix release archives
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          OUT="target/${TARGET}/release"
+          mkdir -p dist
+
+          # Full TUI + FFI bundle
+          BUNDLE="diffbandit-${TAG}-${TARGET}"
+          mkdir -p "stage/${BUNDLE}/include"
+          cp "${OUT}/${{ matrix.bin_name }}" "stage/${BUNDLE}/"
+          cp "${OUT}/${{ matrix.lib_name }}" "stage/${BUNDLE}/"
+          cp crates/diffbandit-ffi/include/diffbandit.h "stage/${BUNDLE}/include/"
+          cp LICENSE README.md "stage/${BUNDLE}/"
+          chmod +x "stage/${BUNDLE}/${{ matrix.bin_name }}"
+          tar -C stage -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
+
+          # Lightweight standalone FFI bundle (for diffbandit.nvim & LuaJIT/C consumers)
+          FFI_BUNDLE="libdiffbandit_ffi-${TAG}-${TARGET}"
+          mkdir -p "stage/${FFI_BUNDLE}"
+          cp "${OUT}/${{ matrix.lib_name }}" "stage/${FFI_BUNDLE}/"
+          cp crates/diffbandit-ffi/include/diffbandit.h "stage/${FFI_BUNDLE}/"
+          cp LICENSE "stage/${FFI_BUNDLE}/"
+          tar -C "stage/${FFI_BUNDLE}" -czf "dist/${FFI_BUNDLE}.tar.gz" .
+
+          ls -lh dist/
+
+      - name: Package Windows release archives
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tag = "${{ steps.meta.outputs.tag }}"
+          $Target = "${{ matrix.target }}"
+          $Out = "target/$Target/release"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # Full TUI + FFI bundle
+          $Bundle = "diffbandit-$Tag-$Target"
+          New-Item -ItemType Directory -Force -Path "stage/$Bundle/include" | Out-Null
+          Copy-Item "$Out/${{ matrix.bin_name }}" "stage/$Bundle/"
+          Copy-Item "$Out/${{ matrix.lib_name }}" "stage/$Bundle/"
+          Copy-Item "crates/diffbandit-ffi/include/diffbandit.h" "stage/$Bundle/include/"
+          Copy-Item "LICENSE", "README.md" "stage/$Bundle/"
+          Compress-Archive -Path "stage/$Bundle" -DestinationPath "dist/$Bundle.zip"
+
+          # Lightweight standalone FFI bundle
+          $FfiBundle = "libdiffbandit_ffi-$Tag-$Target"
+          New-Item -ItemType Directory -Force -Path "stage/$FfiBundle" | Out-Null
+          Copy-Item "$Out/${{ matrix.lib_name }}" "stage/$FfiBundle/"
+          Copy-Item "crates/diffbandit-ffi/include/diffbandit.h" "stage/$FfiBundle/"
+          Copy-Item "LICENSE" "stage/$FfiBundle/"
+          Compress-Archive -Path "stage/$FfiBundle/*" -DestinationPath "dist/$FfiBundle.zip"
+
+          Get-ChildItem dist/
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          EXTRA_FLAGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "DiffBandit ${TAG}" \
+            --generate-notes \
+            "${EXTRA_FLAGS[@]}"

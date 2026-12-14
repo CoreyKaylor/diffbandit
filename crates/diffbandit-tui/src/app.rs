@@ -8379,7 +8379,7 @@ mod tests {
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -8667,7 +8667,7 @@ mod tests {
         let run_git = |args: &[&str]| -> std::process::Output {
             Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -9130,7 +9130,7 @@ mod tests {
         let run_git = |cwd: &std::path::Path, args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(cwd)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -9318,7 +9318,7 @@ mod tests {
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -9536,7 +9536,7 @@ mod tests {
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -9727,7 +9727,7 @@ mod tests {
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()
@@ -10363,7 +10363,7 @@ mod tests {
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&dir)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(args)
                 .output()

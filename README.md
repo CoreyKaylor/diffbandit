@@ -5,6 +5,11 @@
 <h1 align="center">diffbandit</h1>
 
 <p align="center">
+  <a href="https://github.com/CoreyKaylor/diffbandit/actions/workflows/ci.yml"><img src="https://github.com/CoreyKaylor/diffbandit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/CoreyKaylor/diffbandit/releases"><img src="https://img.shields.io/github/v/release/CoreyKaylor/diffbandit?include_prereleases" alt="Release"></a>
+</p>
+
+<p align="center">
   Standalone terminal diff, 3-way merge, and Git / Jujutsu workbench — plus the native Rust core powering <a href="https://github.com/CoreyKaylor/diffbandit.nvim">diffbandit.nvim</a>.
 </p>
 
@@ -65,6 +70,20 @@ Environment variables:
 - `DIFFBANDIT_VCS=auto|git|jj` (force Git or jj in a colocated repo)
 
 ## Build & Install
+
+### Prebuilt binaries
+
+Tagged releases on [GitHub Releases](https://github.com/CoreyKaylor/diffbandit/releases) ship prebuilt archives with `SHA256SUMS.txt` for:
+
+- `x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu` (`.tar.gz`)
+- `aarch64-apple-darwin` & `x86_64-apple-darwin` (`.tar.gz`)
+- `x86_64-pc-windows-msvc` (`.zip`)
+
+Each target publishes two archives:
+- `diffbandit-<tag>-<target>.{tar.gz,zip}` — full bundle with the `diffbandit` CLI, `libdiffbandit_ffi.{so,dylib,dll}`, and `include/diffbandit.h`.
+- `libdiffbandit_ffi-<tag>-<target>.{tar.gz,zip}` — compact native FFI library + C header for [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and external LuaJIT / C consumers.
+
+### From source
 
 ```sh
 # Build the standalone TUI binary and native FFI shared library

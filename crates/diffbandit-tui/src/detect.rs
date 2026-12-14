@@ -10,14 +10,20 @@
 //!   query (`a=q,U=1,t=d,f=24`) followed by a `DA1` sentinel (`\x1b[c`) over
 //!   `/dev/tty` in raw mode — never blindly trusting `$TERM`.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
-use diffbandit_gfx::{kitty, CellSize};
+#[cfg(unix)]
+use diffbandit_gfx::kitty;
+use diffbandit_gfx::CellSize;
 
 use crate::cli::RendererMode;
 
+#[cfg(any(unix, test))]
 const QUERY_ID: u32 = 0x00DB_0F01;
 const MIN_TMUX_VERSION: (u32, u32) = (3, 3);
 const KNOWN_TMUX_KITTY_TERMINALS: &[&str] = &["ghostty", "kitty"];

@@ -1,0 +1,156 @@
+name: CI
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/ci.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "bindings/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/ci.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "bindings/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Clippy & formatting checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check whitespace
+        run: git diff --check
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install jj (Linux)
+        if: runner.os == 'Linux'
+        env:
+          JJ_VERSION: v0.46.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/jj-vcs/jj/releases/download/${JJ_VERSION}/jj-${JJ_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" ./jj
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/jj" --version
+
+      - name: Install jj (macOS)
+        if: runner.os == 'macOS'
+        env:
+          JJ_VERSION: v0.46.0
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://github.com/jj-vcs/jj/releases/download/${JJ_VERSION}/jj-${JJ_VERSION}-aarch64-apple-darwin.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin" ./jj
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/jj" --version
+
+      - name: Run workspace tests (Unix)
+        if: runner.os != 'Windows'
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+        run: cargo test --workspace
+
+      - name: Run workspace tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          GIT_CONFIG_GLOBAL: NUL
+          GIT_CONFIG_NOSYSTEM: "1"
+        run: cargo test --workspace
+
+  ffi-smoke:
+    name: C ABI & FFI smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release FFI library
+        run: cargo build --release -p diffbandit-ffi
+
+      - name: Compile and run C header smoke test
+        run: |
+          cat <<'EOF' > /tmp/ffi_smoke.c
+          #include <assert.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include "diffbandit.h"
+
+          int main(void) {
+              uint32_t abi = db_abi_version();
+              assert(abi == DB_ABI_VERSION);
+
+              const char *left = "alpha\nbeta\ngamma\n";
+              const char *right = "alpha\nBETA\ngamma\ndelta\n";
+              DbDiffResult *res = db_compute_hunks(
+                  (const uint8_t *)left, strlen(left),
+                  (const uint8_t *)right, strlen(right),
+                  false
+              );
+              assert(res != NULL);
+              assert(res->hunks_len == 2);
+              db_diff_result_free(res);
+
+              printf("diffbandit-ffi C ABI v%u smoke test OK\n", abi);
+              return 0;
+          }
+          EOF
+          cc -Wall -Wextra -Werror \
+            -I crates/diffbandit-ffi/include \
+            /tmp/ffi_smoke.c \
+            -L target/release -ldiffbandit_ffi \
+            -Wl,-rpath,'$ORIGIN' \
+            -o target/release/ffi_smoke
+          ./target/release/ffi_smoke
