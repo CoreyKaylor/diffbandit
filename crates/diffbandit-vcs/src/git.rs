@@ -2125,6 +2125,15 @@ fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn sh_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = raw.into_owned();
+    sh_single_quote(&normalized)
+}
+
 fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content)
         .map_err(|e| format!("failed to write script {}: {e}", path.display()))?;
@@ -2271,10 +2280,7 @@ pub fn execute_interactive_rebase(
         std::fs::write(&todo_path, todo_body)
             .map_err(|e| format!("failed to write rebase todo: {e}"))?;
 
-        let seq_body = format!(
-            "#!/bin/sh\ncp {} \"$1\"\n",
-            sh_single_quote(&todo_path.to_string_lossy())
-        );
+        let seq_body = format!("#!/bin/sh\ncp {} \"$1\"\n", sh_path(&todo_path));
         write_executable_script(&seq_script, &seq_body)?;
 
         for (idx, msg) in editor_queue.iter().enumerate() {
@@ -2290,7 +2296,7 @@ pub fn execute_interactive_rebase(
 
         let ed_body = format!(
             "#!/bin/sh\nDIR={}\nN=$(cat \"$DIR/counter\")\nN=$((N + 1))\nprintf \"%s\\n\" \"$N\" > \"$DIR/counter\"\nif [ -f \"$DIR/msg_$N\" ]; then\n  cp \"$DIR/msg_$N\" \"$1\"\nfi\nexit 0\n",
-            sh_single_quote(&tmp_dir.to_string_lossy())
+            sh_path(&tmp_dir)
         );
         write_executable_script(&ed_script, &ed_body)?;
         Ok(())
@@ -2311,8 +2317,8 @@ pub fn execute_interactive_rebase(
         args.push(base_rev);
     }
 
-    let seq_str = seq_script.to_string_lossy().into_owned();
-    let ed_str = ed_script.to_string_lossy().into_owned();
+    let seq_str = format!("sh {}", sh_path(&seq_script));
+    let ed_str = format!("sh {}", sh_path(&ed_script));
     let res = run_git_outcome(
         root,
         &args,
