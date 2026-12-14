@@ -17,9 +17,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-#[cfg(unix)]
-use diffbandit_gfx::kitty;
-use diffbandit_gfx::CellSize;
+use diffbandit_gfx::{kitty, CellSize};
 
 use crate::cli::RendererMode;
 
