@@ -198,5 +198,6 @@ jobs:
           gh release create "${TAG}" dist/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "DiffBandit ${TAG}" \
+            --draft \
             --generate-notes \
             "${EXTRA_FLAGS[@]}"
