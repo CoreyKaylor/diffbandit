@@ -3,6 +3,7 @@
 //! All exported functions use flat `#[repr(C)]` buffers (zero JSON overhead on
 //! hot paths) and guard against unwinding across the FFI boundary.
 
+use std::cell::RefCell;
 use std::panic::catch_unwind;
 use std::ptr;
 use std::slice;
@@ -16,10 +17,14 @@ use diffbandit_diff::{
 use diffbandit_gfx::kitty;
 use diffbandit_gfx::{
     compute_graph_layout, line_for_pixel_y, pressure_core_width_for_hunks, render_graph_cells,
-    render_graph_rgba, render_minimap, render_ribbons, srgb_to_display_p3, CellSize, GraphCommit,
-    GraphPalette, GraphRenderSpec, ImageColorspace, InsertionLineSpec, MinimapMark, MinimapPalette,
-    MinimapSpec, RenderSpec, Rgb, Ribbon, RibbonColors, RibbonPalette,
+    render_graph_rgba, render_minimap, render_ribbons, render_ribbons_into, srgb_to_display_p3,
+    CellSize, GraphCommit, GraphPalette, GraphRenderSpec, ImageColorspace, InsertionLineSpec,
+    MinimapMark, MinimapPalette, MinimapSpec, RenderSpec, Rgb, Ribbon, RibbonColors, RibbonPalette,
 };
+
+thread_local! {
+    static RGBA_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 pub const DB_ABI_VERSION: u32 = 2;
 
@@ -832,27 +837,27 @@ pub unsafe extern "C" fn db_render_ribbons_kitty(
             return ptr::null_mut();
         };
         let rspec = decode_render_spec(&*spec);
-        let img = render_ribbons(&ribs, &rspec);
-        let payload = if compress {
-            diffbandit_gfx::zlib::compress_zlib(&img.pixels)
-        } else {
-            img.pixels
-        };
-        let chunks = kitty::transmit_virtual(&kitty::TransmitOptions::direct(
-            image_id,
-            img.width,
-            img.height,
-            rspec.cols,
-            rspec.rows,
-            &payload,
-            compress,
-        ));
-        let wire = if tmux_wrap {
-            kitty::wrap_tmux_all(&chunks)
-        } else {
-            chunks.concat()
-        };
-        pack_bytes(wire.into_bytes(), img.width, img.height)
+        let (width, height, wire) = RGBA_SCRATCH.with(|cell| {
+            let mut pixels = cell.borrow_mut();
+            let (w, h) = render_ribbons_into(&ribs, &rspec, &mut pixels);
+            let payload_owned;
+            let payload: &[u8] = if compress {
+                payload_owned = diffbandit_gfx::zlib::compress_zlib(&pixels);
+                &payload_owned
+            } else {
+                &pixels
+            };
+            let chunks = kitty::transmit_virtual(&kitty::TransmitOptions::direct(
+                image_id, w, h, rspec.cols, rspec.rows, payload, compress,
+            ));
+            let wire = if tmux_wrap {
+                kitty::wrap_tmux_all(&chunks)
+            } else {
+                chunks.concat()
+            };
+            (w, h, wire)
+        });
+        pack_bytes(wire.into_bytes(), width, height)
     })
     .unwrap_or(ptr::null_mut())
 }

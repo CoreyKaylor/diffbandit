@@ -259,11 +259,37 @@ fn fill_ribbon(
             if y1 < y0 as isize {
                 continue;
             }
-            for py in y0..=(y1 as usize) {
-                let py_i = py as isize;
-                let cov = if py_i >= full_lo && py_i <= full_hi {
-                    1.0
-                } else {
+            let y1_u = y1 as usize;
+            let solid_start = (full_lo.max(y0 as isize) as usize).min(y1_u + 1);
+            let solid_end = full_hi.min(y1).max(-1);
+            let row_stride = w * 4;
+            let solid_px = [col_color.r, col_color.g, col_color.b, 255];
+
+            let top_end = if solid_end >= solid_start as isize {
+                solid_start
+            } else {
+                y1_u + 1
+            };
+            for py in y0..top_end {
+                let py_f = py as f64;
+                let py1_f = (py + 1) as f64;
+                let mut sum = 0.0;
+                for k in 0..SUBSAMPLES {
+                    let span = bots[k].min(py1_f) - tops[k].max(py_f);
+                    if span > 0.0 {
+                        sum += span;
+                    }
+                }
+                blend_over(buf, py * row_stride + x * 4, col_color, sum / SUBSAMPLES as f64);
+            }
+            if solid_end >= solid_start as isize {
+                let se = solid_end as usize;
+                let mut off = solid_start * row_stride + x * 4;
+                for _ in solid_start..=se {
+                    buf[off..off + 4].copy_from_slice(&solid_px);
+                    off += row_stride;
+                }
+                for py in (se + 1)..=y1_u {
                     let py_f = py as f64;
                     let py1_f = (py + 1) as f64;
                     let mut sum = 0.0;
@@ -273,9 +299,8 @@ fn fill_ribbon(
                             sum += span;
                         }
                     }
-                    sum / SUBSAMPLES as f64
-                };
-                blend_over(buf, (py * w + x) * 4, col_color, cov);
+                    blend_over(buf, py * row_stride + x * 4, col_color, sum / SUBSAMPLES as f64);
+                }
             }
         }
     }
@@ -338,13 +363,17 @@ fn stroke_edge(
     }
 }
 
-/// Rasterize `ribbons` into a straight-alpha RGBA image according to `spec`.
-pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
+/// Rasterize `ribbons` into a reusable caller-owned RGBA buffer `pixels`,
+/// clearing and resizing it to `width * height * 4` bytes. Reusing `pixels`
+/// across frames avoids repeated large-allocation page faults.
+pub fn render_ribbons_into(ribbons: &[Ribbon], spec: &RenderSpec, pixels: &mut Vec<u8>) -> (u32, u32) {
     let w = spec.cols * spec.cell.w;
     let h = spec.rows * spec.cell.h;
-    let mut img = RgbaImage::new_transparent(w, h);
+    let needed = (w as usize) * (h as usize) * 4;
+    pixels.clear();
+    pixels.resize(needed, 0);
     if w == 0 || h == 0 {
-        return img;
+        return (w, h);
     }
 
     let w_f = w as f64;
@@ -383,7 +412,7 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
             colors.fill
         };
         fill_ribbon(
-            &mut img.pixels,
+            pixels,
             wu,
             hu,
             &shape,
@@ -399,7 +428,7 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
                 let (lt_px, lb_px) = side_extent(ribbon.lt, ribbon.lb, ch, line);
                 let (rt_px, rb_px) = side_extent(ribbon.rt, ribbon.rb, ch, line);
                 stroke_edge(
-                    &mut img.pixels,
+                    pixels,
                     wu,
                     hu,
                     &shape,
@@ -409,7 +438,7 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
                     border_px,
                 );
                 stroke_edge(
-                    &mut img.pixels,
+                    pixels,
                     wu,
                     hu,
                     &shape,
@@ -422,5 +451,16 @@ pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
         }
     }
 
-    img
+    (w, h)
+}
+
+/// Rasterize `ribbons` into a straight-alpha RGBA image according to `spec`.
+pub fn render_ribbons(ribbons: &[Ribbon], spec: &RenderSpec) -> RgbaImage {
+    let mut pixels = Vec::new();
+    let (width, height) = render_ribbons_into(ribbons, spec, &mut pixels);
+    RgbaImage {
+        width,
+        height,
+        pixels,
+    }
 }

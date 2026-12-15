@@ -1,16 +1,31 @@
 //! Pure-Rust RFC 1950/1951 zlib compressor (LZ77 + fixed Huffman) and minimal
-//! RGBA PNG encoder — zero external dependencies.
+//! RGBA PNG encoder — zero external dependencies, zero unsafe code.
+
+use std::cell::RefCell;
 
 use crate::raster::RgbaImage;
 
 const ADLER_MOD: u32 = 65_521;
 
-/// Compute RFC 1950 Adler-32 checksum.
+/// Compute RFC 1950 Adler-32 checksum (16-byte unrolled for auto-vectorization).
 pub fn adler32(data: &[u8]) -> u32 {
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     for chunk in data.chunks(5552) {
-        for &b in chunk {
+        let mut iter = chunk.chunks_exact(16);
+        for blk in iter.by_ref() {
+            // Unrolled 16 bytes: s2 accumulates weighted sum without inner modulo.
+            let mut sum = 0u32;
+            let mut weighted = 0u32;
+            for (idx, &b) in blk.iter().enumerate() {
+                let v = b as u32;
+                sum += v;
+                weighted += v * (16 - idx as u32);
+            }
+            s2 += s1 * 16 + weighted;
+            s1 += sum;
+        }
+        for &b in iter.remainder() {
             s1 += b as u32;
             s2 += s1;
         }
@@ -22,16 +37,28 @@ pub fn adler32(data: &[u8]) -> u32 {
 
 /// Compute ISO 3309 / PNG CRC-32 checksum.
 pub fn crc32(data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                if (c & 1) != 0 {
+                    c = (c >> 1) ^ 0xedb8_8320;
+                } else {
+                    c >>= 1;
+                }
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
     let mut crc: u32 = 0xffff_ffff;
     for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xedb8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
+        crc = TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -51,43 +78,28 @@ impl BitWriter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_bits(&mut self, value: u32, count: u32) {
         self.buf |= (value as u64) << self.bits;
         self.bits += count;
+        if self.bits >= 32 {
+            self.out.extend_from_slice(&(self.buf as u32).to_le_bytes());
+            self.buf >>= 32;
+            self.bits -= 32;
+        }
+    }
+
+    fn flush_byte(&mut self) {
         while self.bits >= 8 {
             self.out.push((self.buf & 0xff) as u8);
             self.buf >>= 8;
             self.bits -= 8;
         }
-    }
-
-    #[inline]
-    fn write_huffman(&mut self, code: u32, count: u32) {
-        // Huffman codes are transmitted MSB-first in RFC 1951.
-        let rev = (code.reverse_bits()) >> (32 - count);
-        self.write_bits(rev, count);
-    }
-
-    fn flush_byte(&mut self) {
         if self.bits > 0 {
             self.out.push((self.buf & 0xff) as u8);
             self.buf = 0;
             self.bits = 0;
         }
-    }
-}
-
-#[inline]
-fn emit_lit_len(w: &mut BitWriter, sym: u32) {
-    if sym <= 143 {
-        w.write_huffman(0x30 + sym, 8);
-    } else if sym <= 255 {
-        w.write_huffman(0x190 + (sym - 144), 9);
-    } else if sym <= 279 {
-        w.write_huffman(sym - 256, 7);
-    } else {
-        w.write_huffman(0xc0 + (sym - 280), 8);
     }
 }
 
@@ -108,38 +120,112 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
-#[inline]
-fn emit_match(w: &mut BitWriter, length: usize, distance: usize) {
-    let len_u16 = length as u16;
-    let mut lcode = 28usize;
-    for i in 0..28 {
-        if len_u16 < LEN_BASE[i + 1] {
-            lcode = i;
-            break;
-        }
-    }
-    emit_lit_len(w, 257 + lcode as u32);
-    let lextra = LEN_EXTRA[lcode] as u32;
-    if lextra > 0 {
-        w.write_bits((len_u16 - LEN_BASE[lcode]) as u32, lextra);
-    }
-
-    let dist_u16 = distance as u16;
-    let mut dcode = 29usize;
-    for i in 0..29 {
-        if dist_u16 < DIST_BASE[i + 1] {
-            dcode = i;
-            break;
-        }
-    }
-    w.write_huffman(dcode as u32, 5);
-    let dextra = DIST_EXTRA[dcode] as u32;
-    if dextra > 0 {
-        w.write_bits((dist_u16 - DIST_BASE[dcode]) as u32, dextra);
-    }
+const fn rev_bits(code: u32, count: u32) -> u16 {
+    (code.reverse_bits() >> (32 - count)) as u16
 }
 
-#[inline]
+/// Pre-reversed fixed Huffman literal/length codes and bit lengths (RFC 1951).
+const LIT_LEN_CODE: [u16; 286] = {
+    let mut t = [0u16; 286];
+    let mut s = 0usize;
+    while s < 286 {
+        let (code, bits) = if s <= 143 {
+            (0x30 + s as u32, 8)
+        } else if s <= 255 {
+            (0x190 + (s as u32 - 144), 9)
+        } else if s <= 279 {
+            (s as u32 - 256, 7)
+        } else {
+            (0xc0 + (s as u32 - 280), 8)
+        };
+        t[s] = rev_bits(code, bits);
+        s += 1;
+    }
+    t
+};
+
+const LIT_LEN_BITS: [u8; 286] = {
+    let mut t = [0u8; 286];
+    let mut s = 0usize;
+    while s < 286 {
+        t[s] = if s <= 143 {
+            8
+        } else if s <= 255 {
+            9
+        } else if s <= 279 {
+            7
+        } else {
+            8
+        };
+        s += 1;
+    }
+    t
+};
+
+/// O(1) lookup from match length (3..=258) to length code index (0..=28).
+const LEN_CODE_LUT: [u8; 259] = {
+    let mut t = [0u8; 259];
+    let mut len = 3usize;
+    while len <= 258 {
+        let mut idx = 28u8;
+        let mut i = 0usize;
+        while i < 28 {
+            if (len as u16) < LEN_BASE[i + 1] {
+                idx = i as u8;
+                break;
+            }
+            i += 1;
+        }
+        t[len] = idx;
+        len += 1;
+    }
+    t
+};
+
+/// Pre-reversed 5-bit fixed Huffman distance codes.
+const DIST_REV_CODE: [u16; 30] = {
+    let mut t = [0u16; 30];
+    let mut i = 0usize;
+    while i < 30 {
+        t[i] = rev_bits(i as u32, 5);
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn dist_code(distance: usize) -> usize {
+    let d = (distance - 1) as u32;
+    if d < 4 {
+        return d as usize;
+    }
+    let msb = 31 - d.leading_zeros();
+    ((msb << 1) + ((d >> (msb - 1)) & 1)) as usize
+}
+
+#[inline(always)]
+fn emit_lit_len(w: &mut BitWriter, sym: usize) {
+    w.write_bits(LIT_LEN_CODE[sym] as u32, LIT_LEN_BITS[sym] as u32);
+}
+
+#[inline(always)]
+fn emit_match(w: &mut BitWriter, length: usize, distance: usize) {
+    let lcode = LEN_CODE_LUT[length] as usize;
+    let sym = 257 + lcode;
+    let lextra = LEN_EXTRA[lcode] as u32;
+    let lbits = LIT_LEN_BITS[sym] as u32;
+    let combined_len =
+        (LIT_LEN_CODE[sym] as u32) | (((length as u32 - LEN_BASE[lcode] as u32) & 0x1f) << lbits);
+    w.write_bits(combined_len, lbits + lextra);
+
+    let dcode = dist_code(distance);
+    let dextra = DIST_EXTRA[dcode] as u32;
+    let combined_dist =
+        (DIST_REV_CODE[dcode] as u32) | ((distance as u32 - DIST_BASE[dcode] as u32) << 5);
+    w.write_bits(combined_dist, 5 + dextra);
+}
+
+#[inline(always)]
 fn hash3(data: &[u8], pos: usize) -> usize {
     let v = (data[pos] as usize)
         | ((data[pos + 1] as usize) << 8)
@@ -147,10 +233,93 @@ fn hash3(data: &[u8], pos: usize) -> usize {
     ((v.wrapping_mul(0x1e35_a7bd)) >> 19) & 0x1fff
 }
 
+/// Fast match length comparison using 8-byte `u64` chunks (safe Rust).
+#[inline(always)]
+fn match_len(data: &[u8], cand: usize, pos: usize, max_len: usize) -> usize {
+    let a = &data[cand..cand + max_len];
+    let b = &data[pos..pos + max_len];
+    let mut len = 0usize;
+    while len + 8 <= max_len {
+        let va = u64::from_ne_bytes(a[len..len + 8].try_into().unwrap());
+        let vb = u64::from_ne_bytes(b[len..len + 8].try_into().unwrap());
+        if va != vb {
+            let diff = va ^ vb;
+            #[cfg(target_endian = "little")]
+            let matching = (diff.trailing_zeros() / 8) as usize;
+            #[cfg(target_endian = "big")]
+            let matching = (diff.leading_zeros() / 8) as usize;
+            return len + matching;
+        }
+        len += 8;
+    }
+    while len < max_len && a[len] == b[len] {
+        len += 1;
+    }
+    len
+}
+
+/// Fast-path repeat length for 4-byte (RGBA pixel) or 1-byte runs using `u64`.
+#[inline(always)]
+fn rle4_len(data: &[u8], pos: usize, max_len: usize) -> usize {
+    let p = &data[pos - 4..pos];
+    let pat64 = u64::from_ne_bytes([p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3]]);
+    let slice = &data[pos..pos + max_len];
+    let mut len = 0usize;
+    while len + 8 <= max_len {
+        let v = u64::from_ne_bytes(slice[len..len + 8].try_into().unwrap());
+        if v != pat64 {
+            let diff = v ^ pat64;
+            #[cfg(target_endian = "little")]
+            let matching = (diff.trailing_zeros() / 8) as usize;
+            #[cfg(target_endian = "big")]
+            let matching = (diff.leading_zeros() / 8) as usize;
+            return len + matching;
+        }
+        len += 8;
+    }
+    while len < max_len && slice[len] == p[len & 3] {
+        len += 1;
+    }
+    len
+}
+
+const HASH_SIZE: usize = 8192;
+
+struct HashScratch {
+    pos: Vec<u32>,
+    gen: Vec<u32>,
+    cur_gen: u32,
+}
+
+impl HashScratch {
+    fn new() -> Self {
+        Self {
+            pos: vec![0u32; HASH_SIZE],
+            gen: vec![0u32; HASH_SIZE],
+            cur_gen: 1,
+        }
+    }
+
+    #[inline]
+    fn begin(&mut self) -> u32 {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gen.fill(0);
+            self.cur_gen = 1;
+        }
+        self.cur_gen
+    }
+}
+
+thread_local! {
+    static HASH_SCRATCH: RefCell<HashScratch> = RefCell::new(HashScratch::new());
+}
+
 /// Compress `data` into an RFC 1950 zlib stream using LZ77 + fixed Huffman.
 ///
 /// Optimized for RGBA graphics buffers (long transparent and flat-color runs),
-/// typically achieving 20x–80x compression in microseconds with zero C/crate deps.
+/// typically achieving 20x–80x compression in sub-millisecond time with zero
+/// C/crate deps and zero unsafe code.
 pub fn compress_zlib(data: &[u8]) -> Vec<u8> {
     let mut w = BitWriter::with_capacity((data.len() / 8).max(64));
     // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (fast, valid FCHECK).
@@ -160,72 +329,96 @@ pub fn compress_zlib(data: &[u8]) -> Vec<u8> {
     // Deflate block header: BFINAL=1, BTYPE=01 (fixed Huffman).
     w.write_bits(0b011, 3);
 
-    const HASH_SIZE: usize = 8192;
     const MAX_DIST: usize = 32_768;
     const MAX_LEN: usize = 258;
-    const EMPTY: u32 = u32::MAX;
 
-    let mut head = vec![EMPTY; HASH_SIZE];
     let n = data.len();
-    let mut i = 0usize;
+    HASH_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let gen = scratch.begin();
+        let HashScratch {
+            pos: ref mut head_pos,
+            gen: ref mut head_gen,
+            ..
+        } = *scratch;
 
-    while i < n {
-        let mut best_len = 0usize;
-        let mut best_dist = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if i + 3 <= n {
+                let max_possible = MAX_LEN.min(n - i);
 
-        if i + 3 <= n {
-            // Fast RLE check for 1-byte and 4-byte (RGBA pixel) repeats, plus hash match.
-            let h = hash3(data, i);
-            let prev = head[h];
-            head[h] = i as u32;
-
-            let candidates = [
-                if i >= 4 { Some(i - 4) } else { None },
-                if i >= 1 { Some(i - 1) } else { None },
-                if prev != EMPTY {
-                    Some(prev as usize)
-                } else {
-                    None
-                },
-            ];
-
-            let max_possible = MAX_LEN.min(n - i);
-            for cand in candidates.into_iter().flatten() {
-                let dist = i - cand;
-                if dist == 0 || dist > MAX_DIST {
-                    continue;
-                }
-                if data[cand] != data[i] || data[cand + 1] != data[i + 1] || data[cand + 2] != data[i + 2] {
-                    continue;
-                }
-                let mut len = 3;
-                while len < max_possible && data[cand + len] == data[i + len] {
-                    len += 1;
-                }
-                if len > best_len {
-                    best_len = len;
-                    best_dist = dist;
-                    if best_len == max_possible {
-                        break;
+                // Ultra-fast RGBA pixel / transparent-run RLE path (skips hashing on full runs).
+                if i >= 4
+                    && data[i] == data[i - 4]
+                    && data[i + 1] == data[i - 3]
+                    && data[i + 2] == data[i - 2]
+                    && (max_possible < 4 || data[i + 3] == data[i - 1])
+                {
+                    let len = rle4_len(data, i, max_possible);
+                    if len >= 3 {
+                        emit_match(&mut w, len, 4);
+                        i += len;
+                        continue;
                     }
                 }
-            }
-        }
 
-        if best_len >= 3 {
-            emit_match(&mut w, best_len, best_dist);
-            // Insert intermediate positions into hash table for short matches.
-            let end = (i + best_len).min(n.saturating_sub(2));
-            let step_limit = (i + 8).min(end);
-            for p in (i + 1)..step_limit {
-                head[hash3(data, p)] = p as u32;
+                let h = hash3(data, i);
+                let prev_valid = head_gen[h] == gen;
+                let prev = head_pos[h] as usize;
+                head_gen[h] = gen;
+                head_pos[h] = i as u32;
+
+                let mut best_len = 0usize;
+                let mut best_dist = 0usize;
+
+                if i >= 1
+                    && data[i] == data[i - 1]
+                    && data[i + 1] == data[i]
+                    && data[i + 2] == data[i]
+                {
+                    let len = match_len(data, i - 1, i, max_possible);
+                    if len > best_len {
+                        best_len = len;
+                        best_dist = 1;
+                    }
+                }
+
+                if best_len < max_possible && prev_valid {
+                    let dist = i - prev;
+                    if dist > 0
+                        && dist <= MAX_DIST
+                        && data[prev] == data[i]
+                        && data[prev + 1] == data[i + 1]
+                        && data[prev + 2] == data[i + 2]
+                    {
+                        let len = match_len(data, prev, i, max_possible);
+                        if len > best_len {
+                            best_len = len;
+                            best_dist = dist;
+                        }
+                    }
+                }
+
+                if best_len >= 3 {
+                    emit_match(&mut w, best_len, best_dist);
+                    if best_len < 32 {
+                        let end = (i + best_len).min(n.saturating_sub(2));
+                        let step_limit = (i + 4).min(end);
+                        for p in (i + 1)..step_limit {
+                            let hp = hash3(data, p);
+                            head_gen[hp] = gen;
+                            head_pos[hp] = p as u32;
+                        }
+                    }
+                    i += best_len;
+                    continue;
+                }
             }
-            i += best_len;
-        } else {
-            emit_lit_len(&mut w, data[i] as u32);
+
+            emit_lit_len(&mut w, data[i] as usize);
             i += 1;
         }
-    }
+    });
 
     // End-of-block symbol (256).
     emit_lit_len(&mut w, 256);
@@ -254,21 +447,21 @@ pub fn encode_png(image: &RgbaImage) -> Vec<u8> {
         let off = y * row_bytes;
         raw.extend_from_slice(&image.pixels[off..off + row_bytes]);
     }
+    let idat = compress_zlib(&raw);
 
-    let compressed = compress_zlib(&raw);
-    let mut out = Vec::with_capacity(compressed.len() + 64);
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&image.width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&image.height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 6; // color type: RGBA
-    ihdr[10] = 0; // compression: deflate
-    ihdr[11] = 0; // filter: adaptive
-    ihdr[12] = 0; // interlace: none
-    push_png_chunk(&mut out, b"IHDR", &ihdr);
-    push_png_chunk(&mut out, b"IDAT", &compressed);
-    push_png_chunk(&mut out, b"IEND", &[]);
-    out
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&image.width.to_be_bytes());
+    ihdr.extend_from_slice(&image.height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // color type RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &idat);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
 }

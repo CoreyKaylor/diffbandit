@@ -34,7 +34,7 @@ pub use minimap::{
     line_for_pixel_y, marks_from_hunks, render_minimap, MinimapMark, MinimapPalette, MinimapSide,
     MinimapSpec,
 };
-pub use raster::{render_ribbons, InsertionLineSpec, RenderSpec, RgbaImage};
+pub use raster::{render_ribbons, render_ribbons_into, InsertionLineSpec, RenderSpec, RgbaImage};
 
 #[cfg(test)]
 mod tests {
