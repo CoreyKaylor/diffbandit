@@ -10,6 +10,8 @@ mod log_view;
 mod merge_view;
 mod ops_view;
 mod panel_tree;
+mod pr_review;
+mod pr_view;
 mod rebase_view;
 mod reflog_view;
 mod screen;

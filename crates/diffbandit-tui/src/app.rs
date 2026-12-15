@@ -17,6 +17,9 @@ use diffbandit_gfx::{
     CellSize, ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb,
     Ribbon, TerminalEnv, Viewport, WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
 };
+use diffbandit_vcs::pr::{
+    self, PrDiffScopeMode, PrDiffSide, PrFileViewedState, ReviewEvent,
+};
 use diffbandit_vcs::{
     compute_rebase_preview, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope,
     FileEntry, FileStatus, InProgressOperation, JjRebaseMode, LoadedDiff, OperationOutcome,
@@ -31,6 +34,11 @@ use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::ops_view::{OpsFocus, OpsView};
 use crate::panel_tree::{self, PanelRow, PanelViewMode};
+use crate::pr_review::{
+    pr_header_summary, ComposerModal, ComposerTarget, InboxEntry, InboxFilter, PrModal,
+    PrReviewSession, SubmitFocus,
+};
+use crate::pr_view::{PrBrowserFocus, PrView};
 use crate::rebase_view::{RebaseFocus, RebaseView};
 use crate::reflog_view::{ReflogFocus, ReflogView};
 use crate::screen::{Rect, Screen, Style};
@@ -69,6 +77,7 @@ pub enum SidebarTab {
     Branches,
     Stashes,
     Reflog,
+    Prs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +319,8 @@ pub struct App {
     pub stashes_view: StashesView,
     pub ops_view: OpsView,
     pub reflog_view: ReflogView,
+    pub pr_view: PrView,
+    pub pr_review: Option<PrReviewSession>,
     pub file_filter: String,
     pub filter_bar: FilterBar,
     pub search: SearchState,
@@ -428,6 +439,8 @@ impl App {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -485,7 +498,11 @@ impl App {
                 app.focus = Focus::Diff;
             }
         }
-        if cli.open_log {
+        if let Some(pr_num) = cli.open_pr_number {
+            app.open_pr_review_by_number(pr_num);
+        } else if cli.open_prs {
+            app.open_prs_tab();
+        } else if cli.open_log {
             app.open_log_view();
         } else if cli.open_ops && app.is_jj() {
             app.open_stashes_tab();
@@ -621,16 +638,40 @@ impl App {
             if let Some(ref repo) = self.repo {
                 self.reflog_view.reload(repo);
             }
+        } else if self.sidebar_tab == SidebarTab::Prs {
+            if let Some(ref repo) = self.repo {
+                self.pr_view.reload(&repo.root);
+            }
         }
     }
 
     pub fn rebuild_panel_rows(&mut self, sync_to_selected_file: bool) {
-        self.panel_rows = panel_tree::build_rows_filtered(
+        let mut rows = panel_tree::build_rows_filtered(
             &self.entries,
             self.panel_view,
             &self.collapsed_dirs,
             &self.file_filter,
         );
+        if let Some(ref pr) = self.pr_review {
+            if pr.filter_unviewed_only || pr.filter_threads_only {
+                rows.retain(|row| match row {
+                    PanelRow::File { entry_index, .. } => {
+                        let Some(entry) = self.entries.get(*entry_index) else {
+                            return false;
+                        };
+                        let ok_unviewed = !pr.filter_unviewed_only
+                            || pr.details.file_viewed_state(&entry.path)
+                                != PrFileViewedState::Viewed;
+                        let ok_threads = !pr.filter_threads_only
+                            || pr.details.unresolved_threads_for_file(&entry.path) > 0
+                            || pr.staged.count_for_file(&entry.path) > 0;
+                        ok_unviewed && ok_threads
+                    }
+                    _ => true,
+                });
+            }
+        }
+        self.panel_rows = rows;
         if self.panel_rows.is_empty() {
             self.selected_row = 0;
             return;
@@ -885,6 +926,11 @@ impl App {
                 self.open_reflog_tab();
                 true
             }
+            SidebarTab::Prs => {
+                self.pr_review = None;
+                self.open_prs_tab();
+                true
+            }
             SidebarTab::Files => false,
         }
     }
@@ -959,7 +1005,59 @@ impl App {
             Ok(hit)
         } else {
             let res = match (&self.repo, &self.scope) {
-                (Some(repo), _) => repo.load_diff(&self.scope, &entry),
+                (Some(repo), _) => {
+                    let local_try = repo.load_diff(&self.scope, &entry);
+                    match local_try {
+                        Ok(d) => Ok(d),
+                        Err(local_err) => {
+                            if let Some(ref pr) = self.pr_review {
+                                let (left_ref, right_ref) = match &self.scope {
+                                    DiffScope::Range { left, right, .. } => {
+                                        (left.as_str(), right.as_str())
+                                    }
+                                    DiffScope::Commit(c) => (
+                                        pr.details.summary.base_oid.as_str(),
+                                        c.as_str(),
+                                    ),
+                                    _ => (
+                                        pr.details.summary.base_oid.as_str(),
+                                        pr.details.summary.head_oid.as_str(),
+                                    ),
+                                };
+                                let owner = &pr.details.owner;
+                                let rname = &pr.details.repo_name;
+                                let left_text = pr::fetch_blob_via_gh(
+                                    &repo.root, owner, rname, &entry.path, left_ref,
+                                )
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                                let right_text = pr::fetch_blob_via_gh(
+                                    &repo.root, owner, rname, &entry.path, right_ref,
+                                )
+                                .ok()
+                                .flatten()
+                                .unwrap_or_default();
+                                if left_text.is_empty() && right_text.is_empty() {
+                                    Err(local_err)
+                                } else {
+                                    let short_l = &left_ref[..left_ref.len().min(7)];
+                                    let short_r = &right_ref[..right_ref.len().min(7)];
+                                    Ok(LoadedDiff {
+                                        left_text,
+                                        right_text,
+                                        left_label: format!("{} ({short_l})", entry.path),
+                                        right_label: format!("{} ({short_r})", entry.path),
+                                        editable_path: None,
+                                        is_binary: false,
+                                    })
+                                }
+                            } else {
+                                Err(local_err)
+                            }
+                        }
+                    }
+                }
                 (None, DiffScope::Files { left, right }) => {
                     diffbandit_vcs::load_file_pair(left, right)
                 }
@@ -1204,6 +1302,1405 @@ impl App {
         self.invalidate_gfx();
     }
 
+    fn current_entry_path(&self) -> Option<&str> {
+        self.entries.get(self.selected_file).map(|e| e.path.as_str())
+    }
+
+    pub fn open_prs_tab(&mut self) {
+        if self.repo.is_none() {
+            self.status_msg = "PR review requires a Git repository".to_string();
+            return;
+        }
+        if let Some(ref pr) = self.pr_review {
+            if pr.staged.has_unsent_work() {
+                if let Some(ref mut pr_mut) = self.pr_review {
+                    pr_mut.modal = Some(PrModal::ConfirmExit { quit_app: false });
+                }
+                return;
+            }
+        }
+        self.pr_review = None;
+        self.clear_2way_kitty();
+        self.clear_merge_view();
+        self.leave_log_view();
+        self.leave_branches_view();
+        self.filter_bar.active = false;
+        self.sidebar_open = true;
+        self.sidebar_tab = SidebarTab::Prs;
+        self.focus = Focus::Sidebar;
+        if let Some(ref repo) = self.repo {
+            self.pr_view.reload(&repo.root);
+        }
+        self.invalidate_gfx();
+    }
+
+    pub fn open_pr_review_by_number(&mut self, number: u64) {
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            self.status_msg = "PR review requires a Git repository".to_string();
+            return;
+        };
+        match pr::fetch_pr_details(&root, number) {
+            Ok(details) => {
+                self.enter_pr_review(details, None);
+            }
+            Err(err) => {
+                self.status_msg = format!("error loading PR #{number}: {err}");
+            }
+        }
+    }
+
+    fn open_selected_pr_in_review(&mut self, preferred_path: Option<String>) {
+        let Some(pr_summary) = self.pr_view.selected_pr().cloned() else {
+            return;
+        };
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let details = if let Some(cached) = self.pr_view.details_cache.get(&pr_summary.number).cloned() {
+            cached
+        } else {
+            match pr::fetch_pr_details(&root, pr_summary.number) {
+                Ok(d) => {
+                    self.pr_view.details_cache.insert(pr_summary.number, d.clone());
+                    d
+                }
+                Err(err) => {
+                    self.status_msg = format!("error loading PR #{}: {err}", pr_summary.number);
+                    return;
+                }
+            }
+        };
+        self.enter_pr_review(details, preferred_path);
+    }
+
+    fn enter_pr_review(&mut self, details: diffbandit_vcs::PrDetails, preferred_path: Option<String>) {
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let objects_local = pr::ensure_pr_objects_local(&root, &details).unwrap_or(false);
+        let num = details.summary.number;
+        let title = details.summary.title.clone();
+        self.pr_review = Some(PrReviewSession::new(details, objects_local));
+        self.filter_bar.active = false;
+        self.return_tab = Some(SidebarTab::Prs);
+        self.sidebar_tab = SidebarTab::Files;
+        self.sidebar_open = true;
+        self.focus = if preferred_path.is_some() {
+            Focus::Diff
+        } else {
+            Focus::Sidebar
+        };
+        self.load_pr_diff_for_current_scope(preferred_path);
+        self.status_msg = format!(
+            "Reviewing PR #{num}: {title} — v:viewed  c:comment  s:suggest  T:inbox  X:checks  S:submit"
+        );
+    }
+
+    fn load_pr_diff_for_current_scope(&mut self, preferred_path: Option<String>) {
+        let Some((scope, fallback_entries, objects_local)) = self.pr_review.as_ref().map(|pr| {
+            let d = &pr.details;
+            let scope = match &pr.scope_mode {
+                PrDiffScopeMode::FullPr => DiffScope::Range {
+                    left: d.summary.base_oid.clone(),
+                    right: d.summary.head_oid.clone(),
+                    merge_base: true,
+                },
+                PrDiffScopeMode::SingleCommit(idx) => {
+                    let oid = d
+                        .commits
+                        .get(*idx)
+                        .map(|c| c.oid.clone())
+                        .unwrap_or_else(|| d.summary.head_oid.clone());
+                    DiffScope::Commit(oid)
+                }
+                PrDiffScopeMode::SinceLastReview(oid) => DiffScope::Range {
+                    left: oid.clone(),
+                    right: d.summary.head_oid.clone(),
+                    merge_base: false,
+                },
+            };
+            let fallback: Vec<FileEntry> = d.files.iter().map(|f| f.to_file_entry()).collect();
+            (scope, fallback, pr.objects_local)
+        }) else {
+            return;
+        };
+
+        self.scope = scope;
+        self.diff_cache.clear();
+        let prev = preferred_path.or_else(|| self.current_entry_path().map(String::from));
+
+        let entries = if objects_local {
+            match self.repo.as_ref().map(|r| r.list_entries(&self.scope)) {
+                Some(Ok(list)) if !list.is_empty() => list,
+                _ => fallback_entries,
+            }
+        } else {
+            fallback_entries
+        };
+        self.entries = entries;
+        self.selected_file = prev
+            .as_deref()
+            .and_then(|p| self.entries.iter().position(|e| e.path == p))
+            .unwrap_or(0);
+        self.rebuild_panel_rows(true);
+        self.load_selected_file(false);
+        self.invalidate_gfx();
+    }
+
+    fn refresh_active_pr_review(&mut self) {
+        let Some((num, root)) = self
+            .pr_review
+            .as_ref()
+            .map(|p| p.number())
+            .zip(self.repo.as_ref().map(|r| r.root.clone()))
+        else {
+            return;
+        };
+        match pr::fetch_pr_details(&root, num) {
+            Ok(details) => {
+                let objects_local = pr::ensure_pr_objects_local(&root, &details).unwrap_or(false);
+                if let Some(ref mut pr) = self.pr_review {
+                    pr.staged.head_oid = details.summary.head_oid.clone();
+                    pr.details = details;
+                    pr.objects_local = objects_local;
+                }
+                self.load_pr_diff_for_current_scope(None);
+                self.status_msg = format!("Refreshed PR #{num} (staged drafts preserved)");
+            }
+            Err(err) => {
+                self.status_msg = format!("error refreshing PR #{num}: {err}");
+            }
+        }
+    }
+
+    fn toggle_pr_file_viewed(&mut self, jump_next_unviewed: bool) {
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            return;
+        };
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let Some((node_id, currently_viewed)) = self.pr_review.as_ref().map(|pr| {
+            (
+                pr.details.node_id.clone(),
+                pr.details.file_viewed_state(&path) == PrFileViewedState::Viewed,
+            )
+        }) else {
+            return;
+        };
+        let target_viewed = if jump_next_unviewed {
+            true
+        } else {
+            !currently_viewed
+        };
+        let sync_res = if !node_id.is_empty() {
+            pr::set_file_viewed(&root, &node_id, &path, target_viewed)
+        } else {
+            Ok(())
+        };
+        if let Some(ref mut pr) = self.pr_review {
+            pr.details.set_file_viewed_state(
+                &path,
+                if target_viewed {
+                    PrFileViewedState::Viewed
+                } else {
+                    PrFileViewedState::Unviewed
+                },
+            );
+        }
+        self.rebuild_panel_rows(true);
+        let sync_note = match sync_res {
+            Ok(()) => " (synced to GitHub)",
+            Err(_) => " (local only — GitHub sync failed)",
+        };
+        self.status_msg = format!(
+            "{} {path}{sync_note}",
+            if target_viewed { "Marked viewed:" } else { "Unmarked viewed:" }
+        );
+        if jump_next_unviewed {
+            self.jump_to_next_unviewed_pr_file();
+        }
+    }
+
+    fn jump_to_next_unviewed_pr_file(&mut self) {
+        let Some(ref pr) = self.pr_review else {
+            return;
+        };
+        if self.entries.is_empty() {
+            return;
+        }
+        let n = self.entries.len();
+        for offset in 1..=n {
+            let idx = (self.selected_file + offset) % n;
+            let path = self.entries[idx].path.clone();
+            if pr.details.file_viewed_state(&path) != PrFileViewedState::Viewed {
+                self.selected_file = idx;
+                self.rebuild_panel_rows(true);
+                self.load_selected_file(false);
+                self.status_msg = format!("Next unviewed: {path}");
+                return;
+            }
+        }
+        self.status_msg = "All files in this PR are marked viewed! Press S to submit review.".to_string();
+    }
+
+    fn cycle_pr_diff_scope(&mut self) {
+        let Some(ref mut pr) = self.pr_review else {
+            return;
+        };
+        let next = match &pr.scope_mode {
+            PrDiffScopeMode::FullPr => {
+                if !pr.details.commits.is_empty() {
+                    PrDiffScopeMode::SingleCommit(0)
+                } else if let Some(ref oid) = pr.details.last_viewer_review_oid {
+                    PrDiffScopeMode::SinceLastReview(oid.clone())
+                } else {
+                    PrDiffScopeMode::FullPr
+                }
+            }
+            PrDiffScopeMode::SingleCommit(_) => {
+                if let Some(ref oid) = pr.details.last_viewer_review_oid {
+                    if oid != &pr.details.summary.head_oid {
+                        PrDiffScopeMode::SinceLastReview(oid.clone())
+                    } else {
+                        PrDiffScopeMode::FullPr
+                    }
+                } else {
+                    PrDiffScopeMode::FullPr
+                }
+            }
+            PrDiffScopeMode::SinceLastReview(_) => PrDiffScopeMode::FullPr,
+        };
+        let label = next.label(&pr.details.commits);
+        pr.scope_mode = next;
+        self.load_pr_diff_for_current_scope(None);
+        self.status_msg = format!("PR diff scope: {label}");
+    }
+
+    fn step_pr_commit_scope(&mut self, delta: isize) {
+        let Some(ref mut pr) = self.pr_review else {
+            return;
+        };
+        let total = pr.details.commits.len();
+        if total == 0 {
+            self.status_msg = "PR has no commits to step through".to_string();
+            return;
+        }
+        let next_idx = match pr.scope_mode {
+            PrDiffScopeMode::SingleCommit(cur) => {
+                (cur as isize + delta).clamp(0, total as isize - 1) as usize
+            }
+            _ => {
+                if delta >= 0 {
+                    0
+                } else {
+                    total - 1
+                }
+            }
+        };
+        pr.scope_mode = PrDiffScopeMode::SingleCommit(next_idx);
+        let headline = pr.details.commits[next_idx].headline.clone();
+        let label = pr.scope_mode.label(&pr.details.commits);
+        self.load_pr_diff_for_current_scope(None);
+        self.status_msg = format!("{label}: {headline}");
+    }
+
+    fn active_pr_side(&self) -> PrDiffSide {
+        match self.active_side {
+            DiffSide::Left => PrDiffSide::Left,
+            DiffSide::Right => PrDiffSide::Right,
+        }
+    }
+
+    fn active_pr_cursor_line(&self) -> usize {
+        match self.active_side {
+            DiffSide::Left => self.left_cursor.max(1),
+            DiffSide::Right => self.right_cursor.max(1),
+        }
+    }
+
+    fn open_pr_comment_composer(&mut self, is_suggestion: bool) {
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            return;
+        };
+        let side = self.active_pr_side();
+        let cur_line = self.active_pr_cursor_line();
+        let (start_line, end_line) = self
+            .pr_review
+            .as_ref()
+            .and_then(|pr| pr.visual_range(side, cur_line))
+            .map(|(s, e)| (if s < e { Some(s) } else { None }, e))
+            .unwrap_or((None, cur_line));
+
+        let src_lines = match side {
+            PrDiffSide::Left => &self.left_lines,
+            PrDiffSide::Right => &self.right_lines,
+        };
+        let lo = start_line.unwrap_or(end_line).max(1);
+        let hi = end_line.max(lo).min(src_lines.len().max(1));
+        let mut context_lines = Vec::new();
+        let mut raw_snippet = Vec::new();
+        for ln in lo..=hi {
+            if let Some(txt) = src_lines.get(ln.saturating_sub(1)) {
+                context_lines.push(format!("{ln:>4} │ {txt}"));
+                raw_snippet.push(txt.as_str());
+            }
+        }
+
+        let range_lbl = match start_line {
+            Some(s) => format!("L{s}-L{end_line}"),
+            None => format!("L{end_line}"),
+        };
+        let initial_text = if is_suggestion {
+            format!("```suggestion\n{}\n```", raw_snippet.join("\n"))
+        } else {
+            String::new()
+        };
+        let title = if is_suggestion {
+            "Stage Code Suggestion".to_string()
+        } else {
+            "Stage Inline Review Comment".to_string()
+        };
+        let subtitle = format!(
+            "{path}:{range_lbl} ({}) — staged locally until you press S to Submit",
+            side.short_label()
+        );
+        if let Some(ref mut pr) = self.pr_review {
+            pr.visual_anchor = None;
+            pr.modal = Some(PrModal::Composer(ComposerModal {
+                title,
+                subtitle,
+                target: ComposerTarget::NewInline {
+                    path,
+                    side,
+                    start_line,
+                    line: end_line,
+                    is_suggestion,
+                },
+                context_lines,
+                text: initial_text,
+            }));
+        }
+        self.invalidate_gfx();
+    }
+
+    fn open_pr_thread_drawer_at_cursor(&mut self) -> bool {
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            return false;
+        };
+        let side = self.active_pr_side();
+        let line = self.active_pr_cursor_line();
+        let has_items = self.pr_review.as_ref().is_some_and(|pr| {
+            let (t, s) = pr.items_at_line(&path, side, line);
+            !t.is_empty() || !s.is_empty()
+        });
+        if !has_items {
+            return false;
+        }
+        if let Some(ref mut pr) = self.pr_review {
+            pr.modal = Some(PrModal::ThreadDrawer {
+                path,
+                side,
+                line,
+                selected_item: 0,
+                scroll: 0,
+            });
+        }
+        self.invalidate_gfx();
+        true
+    }
+
+    fn jump_to_pr_location(&mut self, path: &str, side: PrDiffSide, line: usize) {
+        if let Some(idx) = self.entries.iter().position(|e| e.path == path) {
+            if idx != self.selected_file {
+                self.selected_file = idx;
+                self.rebuild_panel_rows(true);
+                self.load_selected_file(false);
+            }
+        }
+        self.focus = Focus::Diff;
+        self.active_side = match side {
+            PrDiffSide::Left => DiffSide::Left,
+            PrDiffSide::Right => DiffSide::Right,
+        };
+        let target = line.max(1);
+        match side {
+            PrDiffSide::Left => {
+                let max_l = self.left_lines.len().max(1);
+                self.left_cursor = target.min(max_l);
+                let half = (self.viewport_rows() / 2).max(1);
+                self.left_topline = self.left_cursor.saturating_sub(half).max(1);
+                if self.scroll_lock {
+                    let mapped = scroll::map_line(
+                        &self.hunks,
+                        self.left_topline as f64,
+                        true,
+                        self.right_lines.len().max(1),
+                    ) as usize;
+                    self.right_topline = mapped.max(1);
+                    self.right_cursor = self.right_topline.min(self.right_lines.len().max(1));
+                }
+            }
+            PrDiffSide::Right => {
+                let max_r = self.right_lines.len().max(1);
+                self.right_cursor = target.min(max_r);
+                let half = (self.viewport_rows() / 2).max(1);
+                self.right_topline = self.right_cursor.saturating_sub(half).max(1);
+                if self.scroll_lock {
+                    let mapped = scroll::map_line(
+                        &self.hunks,
+                        self.right_topline as f64,
+                        false,
+                        self.left_lines.len().max(1),
+                    ) as usize;
+                    self.left_topline = mapped.max(1);
+                    self.left_cursor = self.left_topline.min(self.left_lines.len().max(1));
+                }
+            }
+        }
+        self.invalidate_gfx();
+    }
+
+    fn jump_pr_thread(&mut self, forward: bool) {
+        let Some(targets) = self
+            .pr_review
+            .as_ref()
+            .map(|pr| pr.thread_jump_targets(!pr.hide_resolved_threads))
+        else {
+            return;
+        };
+        if targets.is_empty() {
+            self.status_msg = "No review threads or staged comments in this PR".to_string();
+            return;
+        }
+        let cur_path = self.current_entry_path().unwrap_or("").to_string();
+        let cur_line = self.active_pr_cursor_line();
+
+        let chosen = if forward {
+            targets
+                .iter()
+                .find(|(p, _, l)| (*p > cur_path) || (*p == cur_path && *l > cur_line))
+                .or_else(|| targets.first())
+        } else {
+            targets
+                .iter()
+                .rev()
+                .find(|(p, _, l)| (*p < cur_path) || (*p == cur_path && *l < cur_line))
+                .or_else(|| targets.last())
+        };
+        if let Some((path, side, line)) = chosen.cloned() {
+            self.jump_to_pr_location(&path, side, line);
+            self.status_msg = format!("Thread at {path}:L{line} ({}) — Enter/K to inspect", side.short_label());
+        }
+    }
+
+    fn open_current_pr_in_browser(&mut self) {
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let num = self
+            .pr_review
+            .as_ref()
+            .map(PrReviewSession::number)
+            .or_else(|| self.pr_view.selected_pr().map(|p| p.number));
+        let Some(number) = num else {
+            return;
+        };
+        match pr::open_pr_in_browser(&root, number) {
+            Ok(()) => self.status_msg = format!("Opened PR #{number} in browser"),
+            Err(err) => self.status_msg = format!("error opening browser: {err}"),
+        }
+    }
+
+    fn checkout_selected_pr(&mut self) {
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else {
+            return;
+        };
+        let Some(number) = self.pr_view.selected_pr().map(|p| p.number) else {
+            return;
+        };
+        match pr::checkout_pr(&root, number) {
+            Ok(msg) => {
+                self.refresh_all();
+                self.status_msg = msg;
+            }
+            Err(err) => self.status_msg = format!("error checking out PR #{number}: {err}"),
+        }
+    }
+
+    fn handle_pr_view_key(&mut self, key: KeyEvent) {
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "gx" => {
+                        self.open_current_pr_in_browser();
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "gg" => {
+                        self.pr_view.selected = 0;
+                        self.pr_view.scroll = 0;
+                        if let Some(ref repo) = self.repo {
+                            self.pr_view.ensure_details(&repo.root);
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+        }
+
+        let root_opt = self.repo.as_ref().map(|r| r.root.clone());
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('g') => self.pending_keys.push('g'),
+            KeyCode::Char('/') => self.open_filter_bar(),
+            KeyCode::Esc if !self.pr_view.search_filter.trim().is_empty() => {
+                self.clear_active_filter();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.pr_view.move_selection(1, root_opt.as_deref());
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.pr_view.move_selection(-1, root_opt.as_deref());
+            }
+            KeyCode::Char('J') => {
+                self.pr_view.move_selection(8, root_opt.as_deref());
+            }
+            KeyCode::Char('K') => {
+                self.pr_view.move_selection(-8, root_opt.as_deref());
+            }
+            KeyCode::Char('G') => {
+                let last = self.pr_view.visible_indices.len().saturating_sub(1);
+                self.pr_view.selected = last;
+                if let Some(r) = root_opt.as_deref() {
+                    self.pr_view.ensure_details(r);
+                }
+            }
+            KeyCode::Char('f') | KeyCode::Char(']') => {
+                let next = self.pr_view.filter_tab.next();
+                self.pr_view.switch_filter_tab(next, root_opt.as_deref());
+            }
+            KeyCode::Char('[') => {
+                let prev = self.pr_view.filter_tab.prev();
+                self.pr_view.switch_filter_tab(prev, root_opt.as_deref());
+            }
+            KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => {
+                self.pr_view.toggle_focus();
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.pr_view.focus = PrBrowserFocus::List;
+            }
+            KeyCode::Enter => {
+                let pref = (self.pr_view.focus == PrBrowserFocus::Files)
+                    .then(|| self.pr_view.selected_file_path())
+                    .flatten();
+                self.open_selected_pr_in_review(pref);
+            }
+            KeyCode::Char('C') => {
+                self.checkout_selected_pr();
+            }
+            KeyCode::Char('R') => {
+                if let Some(r) = root_opt.as_deref() {
+                    self.pr_view.reload(r);
+                    self.status_msg = "Reloaded pull requests from GitHub".to_string();
+                }
+            }
+            KeyCode::Char('1') => {
+                self.return_tab = None;
+                self.sidebar_tab = SidebarTab::Files;
+                self.scope = self.base_scope.clone();
+                self.refresh_all();
+            }
+            KeyCode::Char('2') | KeyCode::Char('L') => self.open_log_view(),
+            KeyCode::Char('3') | KeyCode::Char('B') => self.open_branches_tab(),
+            KeyCode::Char('4') | KeyCode::Char('S') => self.open_stashes_tab(),
+            KeyCode::Char('O') => self.open_time_machine(),
+            _ => {}
+        }
+    }
+
+    fn handle_pr_modal_key(&mut self, key: KeyEvent) {
+        let modal_snapshot = match self.pr_review.as_ref().and_then(|p| p.modal.clone()) {
+            Some(m) => m,
+            None => return,
+        };
+        let root = match self.repo.as_ref() {
+            Some(r) => r.root.clone(),
+            None => return,
+        };
+
+        match modal_snapshot {
+            PrModal::Composer(mut comp) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('s' | 'S'))
+                {
+                    let trimmed = comp.text.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.status_msg = "Comment body cannot be empty".to_string();
+                        return;
+                    }
+                    match comp.target {
+                        ComposerTarget::NewInline {
+                            path,
+                            side,
+                            start_line,
+                            line,
+                            is_suggestion,
+                        } => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.stage_comment(
+                                    path.clone(),
+                                    side,
+                                    start_line,
+                                    line,
+                                    trimmed,
+                                    is_suggestion,
+                                    None,
+                                );
+                                pr.modal = None;
+                            }
+                            self.rebuild_panel_rows(true);
+                            self.status_msg = format!(
+                                "Staged {} on {path}:L{line} — press S when ready to submit review",
+                                if is_suggestion { "suggestion" } else { "comment" }
+                            );
+                        }
+                        ComposerTarget::StageReply {
+                            thread_id,
+                            path,
+                            side,
+                            line,
+                        } => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.stage_comment(
+                                    path.clone(),
+                                    side,
+                                    None,
+                                    line,
+                                    trimmed,
+                                    false,
+                                    Some(thread_id),
+                                );
+                                pr.modal = Some(PrModal::ThreadDrawer {
+                                    path,
+                                    side,
+                                    line,
+                                    selected_item: 0,
+                                    scroll: 0,
+                                });
+                            }
+                            self.rebuild_panel_rows(true);
+                            self.status_msg =
+                                "Staged thread reply — press S when ready to submit review"
+                                    .to_string();
+                        }
+                        ComposerTarget::EditStaged { staged_id } => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.update_comment(staged_id, trimmed);
+                                pr.modal = None;
+                            }
+                            self.status_msg = "Updated staged comment".to_string();
+                        }
+                        ComposerTarget::PrTimelineComment => {
+                            let num = self.pr_review.as_ref().map(PrReviewSession::number).unwrap_or(0);
+                            match pr::add_pr_comment(&root, num, &trimmed) {
+                                Ok(()) => {
+                                    if let Some(ref mut pr) = self.pr_review {
+                                        pr.modal = Some(PrModal::Overview { scroll: 0 });
+                                    }
+                                    self.refresh_active_pr_review();
+                                    self.status_msg = format!("Posted comment on PR #{num}");
+                                }
+                                Err(err) => {
+                                    self.status_msg = format!("error posting PR comment: {err}");
+                                }
+                            }
+                        }
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Enter => {
+                        comp.push_newline();
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Composer(comp));
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        comp.backspace();
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Composer(comp));
+                        }
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        comp.push_char(c);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Composer(comp));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            PrModal::ThreadDrawer {
+                path,
+                side,
+                line,
+                mut selected_item,
+                mut scroll,
+            } => {
+                let (thread_ids, staged_ids) = self
+                    .pr_review
+                    .as_ref()
+                    .map(|pr| {
+                        let (ts, ss) = pr.items_at_line(&path, side, line);
+                        (
+                            ts.into_iter().map(|t| (t.id.clone(), t.is_resolved)).collect::<Vec<_>>(),
+                            ss.into_iter().map(|c| (c.id, c.body.clone())).collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default();
+                let total = thread_ids.len() + staged_ids.len();
+
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        scroll = scroll.saturating_add(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ThreadDrawer {
+                                path,
+                                side,
+                                line,
+                                selected_item,
+                                scroll,
+                            });
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        scroll = scroll.saturating_sub(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ThreadDrawer {
+                                path,
+                                side,
+                                line,
+                                selected_item,
+                                scroll,
+                            });
+                        }
+                    }
+                    KeyCode::Tab if total > 0 => {
+                        selected_item = (selected_item + 1) % total;
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ThreadDrawer {
+                                path,
+                                side,
+                                line,
+                                selected_item,
+                                scroll,
+                            });
+                        }
+                    }
+                    KeyCode::Char('r') => {
+                        if let Some((tid, _)) = thread_ids.get(selected_item).or_else(|| thread_ids.first()) {
+                            let tid = tid.clone();
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Composer(ComposerModal {
+                                    title: "Stage Reply to Review Thread".to_string(),
+                                    subtitle: format!("{path}:L{line} ({}) — staged until Submit", side.short_label()),
+                                    target: ComposerTarget::StageReply {
+                                        thread_id: tid,
+                                        path,
+                                        side,
+                                        line,
+                                    },
+                                    context_lines: Vec::new(),
+                                    text: String::new(),
+                                }));
+                            }
+                        } else {
+                            self.status_msg = "No GitHub thread selected to reply to".to_string();
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some((tid, is_res)) =
+                            thread_ids.get(selected_item).or_else(|| thread_ids.first())
+                        {
+                            let next = !*is_res;
+                            match pr::set_thread_resolved(&root, tid, next) {
+                                Ok(()) => {
+                                    if let Some(ref mut pr) = self.pr_review {
+                                        pr.details.set_thread_resolved(tid, next);
+                                    }
+                                    self.rebuild_panel_rows(true);
+                                    self.status_msg = if next {
+                                        "Resolved review thread on GitHub".to_string()
+                                    } else {
+                                        "Unresolved review thread on GitHub".to_string()
+                                    };
+                                }
+                                Err(err) => {
+                                    self.status_msg = format!("error toggling resolve: {err}");
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        let staged_pick = selected_item
+                            .checked_sub(thread_ids.len())
+                            .and_then(|i| staged_ids.get(i))
+                            .or_else(|| staged_ids.first());
+                        if let Some((sid, body)) = staged_pick {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Composer(ComposerModal {
+                                    title: "Edit Staged Comment".to_string(),
+                                    subtitle: format!("{path}:L{line} ({})", side.short_label()),
+                                    target: ComposerTarget::EditStaged { staged_id: *sid },
+                                    context_lines: Vec::new(),
+                                    text: body.clone(),
+                                }));
+                            }
+                        } else {
+                            self.status_msg = "No staged comment on this line to edit".to_string();
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        let staged_pick = selected_item
+                            .checked_sub(thread_ids.len())
+                            .and_then(|i| staged_ids.get(i))
+                            .or_else(|| staged_ids.first());
+                        if let Some((sid, _)) = staged_pick {
+                            let sid = *sid;
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.remove_comment(sid);
+                                let (t, s) = pr.items_at_line(&path, side, line);
+                                if t.is_empty() && s.is_empty() {
+                                    pr.modal = None;
+                                }
+                            }
+                            self.rebuild_panel_rows(true);
+                            self.status_msg = "Dropped staged comment".to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            PrModal::ThreadInbox {
+                mut filter,
+                mut selected,
+                scroll,
+            } => {
+                let entries = self
+                    .pr_review
+                    .as_ref()
+                    .map(|pr| pr.inbox_entries(filter))
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Tab | KeyCode::Char('f') => {
+                        filter = filter.next();
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ThreadInbox {
+                                filter,
+                                selected: 0,
+                                scroll: 0,
+                            });
+                        }
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        if !entries.is_empty() {
+                            selected = (selected + 1).min(entries.len() - 1);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::ThreadInbox {
+                                    filter,
+                                    selected,
+                                    scroll,
+                                });
+                            }
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ThreadInbox {
+                                filter,
+                                selected,
+                                scroll,
+                            });
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = entries.get(selected) {
+                            let (p, s, l) = item.location();
+                            let p = p.to_string();
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = None;
+                            }
+                            self.jump_to_pr_location(&p, s, l);
+                            self.status_msg = format!("Jumped to {p}:L{l} — Enter/K to inspect thread");
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(InboxEntry::Thread {
+                            thread_id,
+                            is_resolved,
+                            ..
+                        }) = entries.get(selected)
+                        {
+                            let next = !*is_resolved;
+                            match pr::set_thread_resolved(&root, thread_id, next) {
+                                Ok(()) => {
+                                    if let Some(ref mut pr) = self.pr_review {
+                                        pr.details.set_thread_resolved(thread_id, next);
+                                    }
+                                    self.rebuild_panel_rows(true);
+                                    self.status_msg = if next {
+                                        "Resolved thread".to_string()
+                                    } else {
+                                        "Unresolved thread".to_string()
+                                    };
+                                }
+                                Err(err) => self.status_msg = format!("error: {err}"),
+                            }
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(InboxEntry::Staged { staged_id, .. }) = entries.get(selected) {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.remove_comment(*staged_id);
+                            }
+                            self.rebuild_panel_rows(true);
+                            self.status_msg = "Dropped staged comment".to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            PrModal::Overview { mut scroll } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        scroll = scroll.saturating_add(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Overview { scroll });
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        scroll = scroll.saturating_sub(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Overview { scroll });
+                        }
+                    }
+                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        scroll = scroll.saturating_add(10);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Overview { scroll });
+                        }
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        scroll = scroll.saturating_sub(10);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Overview { scroll });
+                        }
+                    }
+                    KeyCode::Char('c') => {
+                        let num = self.pr_review.as_ref().map(PrReviewSession::number).unwrap_or(0);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Composer(ComposerModal {
+                                title: format!("Add PR #{num} Conversation Comment"),
+                                subtitle: "Posts immediately to the PR timeline via `gh pr comment`".to_string(),
+                                target: ComposerTarget::PrTimelineComment,
+                                context_lines: Vec::new(),
+                                text: String::new(),
+                            }));
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        self.open_current_pr_in_browser();
+                    }
+                    _ => {}
+                }
+            }
+
+            PrModal::Checks {
+                mut selected,
+                scroll,
+                mut viewing_log,
+            } => {
+                if let Some((name, lines, mut log_scroll)) = viewing_log {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: None,
+                                });
+                            }
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            log_scroll = log_scroll.saturating_add(1);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, log_scroll)),
+                                });
+                            }
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            log_scroll = log_scroll.saturating_sub(1);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, log_scroll)),
+                                });
+                            }
+                        }
+                        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            log_scroll = log_scroll.saturating_add(12);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, log_scroll)),
+                                });
+                            }
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            log_scroll = log_scroll.saturating_sub(12);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, log_scroll)),
+                                });
+                            }
+                        }
+                        KeyCode::Char('g') => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, 0)),
+                                });
+                            }
+                        }
+                        KeyCode::Char('G') => {
+                            let end = lines.len().saturating_sub(1);
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.modal = Some(PrModal::Checks {
+                                    selected,
+                                    scroll,
+                                    viewing_log: Some((name, lines, end)),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
+                let check_count = self
+                    .pr_review
+                    .as_ref()
+                    .map(|p| p.details.checks.len())
+                    .unwrap_or(0);
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if check_count > 0 => {
+                        selected = (selected + 1).min(check_count - 1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Checks {
+                                selected,
+                                scroll,
+                                viewing_log: None,
+                            });
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Checks {
+                                selected,
+                                scroll,
+                                viewing_log: None,
+                            });
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let pick = self
+                            .pr_review
+                            .as_ref()
+                            .and_then(|p| p.details.checks.get(selected))
+                            .cloned();
+                        if let Some(ch) = pick {
+                            if let Some(run_id) = ch.run_id {
+                                match pr::fetch_failed_check_log(&root, &run_id) {
+                                    Ok(log_txt) => {
+                                        let lines: Vec<String> = log_txt
+                                            .lines()
+                                            .map(crate::pr_review::clean_gh_actions_log_line)
+                                            .collect();
+                                        let initial_scroll =
+                                            crate::pr_review::find_ci_failure_scroll(&lines);
+                                        viewing_log = Some((ch.name, lines, initial_scroll));
+                                        if let Some(ref mut pr) = self.pr_review {
+                                            pr.modal = Some(PrModal::Checks {
+                                                selected,
+                                                scroll,
+                                                viewing_log,
+                                            });
+                                        }
+                                    }
+                                    Err(err) => {
+                                        self.status_msg = format!("error fetching CI log: {err}");
+                                    }
+                                }
+                            } else {
+                                self.status_msg = format!(
+                                    "Check '{}' has no GitHub Actions run ID (open in browser with gx)",
+                                    ch.name
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            PrModal::SubmitReview {
+                mut focus,
+                mut selected_staged,
+                staged_scroll,
+            } => {
+                // Ctrl-S submits the entire staged review atomically!
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('s' | 'S'))
+                {
+                    let submit_res = self.pr_review.as_ref().map(|pr| {
+                        (
+                            pr.number(),
+                            pr::submit_staged_review(&root, &pr.details, &pr.staged),
+                        )
+                    });
+                    if let Some((num, res)) = submit_res {
+                        match res {
+                            Ok(outcome) => {
+                                if let Some(ref mut pr) = self.pr_review {
+                                    pr.staged.clear_submitted();
+                                    pr.modal = None;
+                                }
+                                self.refresh_active_pr_review();
+                                self.status_msg = outcome.summary_message(num);
+                            }
+                            Err(err) => {
+                                self.status_msg = format!("error submitting review: {err}");
+                            }
+                        }
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+
+                // Ctrl-1 / Ctrl-2 / Ctrl-3 or Alt-v cycles verdict from anywhere in Submit modal.
+                if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('v' | 'V')) {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.staged.event = match pr.staged.event {
+                            ReviewEvent::Comment => ReviewEvent::Approve,
+                            ReviewEvent::Approve => ReviewEvent::RequestChanges,
+                            ReviewEvent::RequestChanges => ReviewEvent::Comment,
+                        };
+                    }
+                    return;
+                }
+
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = None;
+                        }
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Tab => {
+                        focus = match focus {
+                            SubmitFocus::Summary => SubmitFocus::Comments,
+                            SubmitFocus::Comments => SubmitFocus::Summary,
+                        };
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::SubmitReview {
+                                focus,
+                                selected_staged,
+                                staged_scroll,
+                            });
+                        }
+                    }
+                    KeyCode::Char('1') if focus == SubmitFocus::Comments || key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.staged.event = ReviewEvent::Comment;
+                        }
+                    }
+                    KeyCode::Char('2') if focus == SubmitFocus::Comments || key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.staged.event = ReviewEvent::Approve;
+                        }
+                    }
+                    KeyCode::Char('3') if focus == SubmitFocus::Comments || key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.staged.event = ReviewEvent::RequestChanges;
+                        }
+                    }
+                    _ if focus == SubmitFocus::Summary => match key.code {
+                        KeyCode::Enter => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.body.push('\n');
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.body.pop();
+                            }
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            if let Some(ref mut pr) = self.pr_review {
+                                pr.staged.body.push(c);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {
+                        let count = self
+                            .pr_review
+                            .as_ref()
+                            .map(|p| p.staged.comments.len())
+                            .unwrap_or(0);
+                        match key.code {
+                            KeyCode::Char('j') | KeyCode::Down if count > 0 => {
+                                selected_staged = (selected_staged + 1).min(count - 1);
+                                if let Some(ref mut pr) = self.pr_review {
+                                    pr.modal = Some(PrModal::SubmitReview {
+                                        focus,
+                                        selected_staged,
+                                        staged_scroll,
+                                    });
+                                }
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                selected_staged = selected_staged.saturating_sub(1);
+                                if let Some(ref mut pr) = self.pr_review {
+                                    pr.modal = Some(PrModal::SubmitReview {
+                                        focus,
+                                        selected_staged,
+                                        staged_scroll,
+                                    });
+                                }
+                            }
+                            KeyCode::Char('d') if count > 0 => {
+                                if let Some(ref mut pr) = self.pr_review {
+                                    if let Some(c) = pr.staged.comments.get(selected_staged) {
+                                        let id = c.id;
+                                        pr.staged.remove_comment(id);
+                                        selected_staged = selected_staged
+                                            .min(pr.staged.comments.len().saturating_sub(1));
+                                        pr.modal = Some(PrModal::SubmitReview {
+                                            focus,
+                                            selected_staged,
+                                            staged_scroll,
+                                        });
+                                    }
+                                }
+                                self.rebuild_panel_rows(true);
+                                self.status_msg = "Dropped staged comment".to_string();
+                            }
+                            KeyCode::Enter if count > 0 => {
+                                let loc = self
+                                    .pr_review
+                                    .as_ref()
+                                    .and_then(|p| p.staged.comments.get(selected_staged))
+                                    .map(|c| (c.path.clone(), c.side, c.line));
+                                if let Some((p, s, l)) = loc {
+                                    if let Some(ref mut pr) = self.pr_review {
+                                        pr.modal = None;
+                                    }
+                                    self.jump_to_pr_location(&p, s, l);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            PrModal::ConfirmExit { quit_app } => match key.code {
+                KeyCode::Esc => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.modal = None;
+                    }
+                    self.invalidate_gfx();
+                }
+                KeyCode::Char('s' | 'S') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.modal = Some(PrModal::SubmitReview {
+                            focus: SubmitFocus::Summary,
+                            selected_staged: 0,
+                            staged_scroll: 0,
+                        });
+                    }
+                }
+                KeyCode::Char('d' | 'D') => {
+                    self.pr_review = None;
+                    if quit_app {
+                        self.should_quit = true;
+                    } else {
+                        self.open_prs_tab();
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
     fn open_selected_reflog_diff(&mut self, preferred_path: Option<String>) {
         let Some(entry) = self.reflog_view.selected_entry().cloned() else {
             return;
@@ -1318,6 +2815,7 @@ impl App {
                 }
             }
             SidebarTab::Reflog => self.reflog_view.filter.clone(),
+            SidebarTab::Prs => self.pr_view.search_filter.clone(),
             SidebarTab::Files => self.file_filter.clone(),
         };
         self.filter_bar.open();
@@ -1343,6 +2841,10 @@ impl App {
             }
             SidebarTab::Reflog => {
                 self.reflog_view.set_filter(&q, self.repo.as_ref());
+            }
+            SidebarTab::Prs => {
+                let root = self.repo.as_ref().map(|r| r.root.as_path());
+                self.pr_view.set_search_filter(&q, root);
             }
             SidebarTab::Files => {
                 self.file_filter = q;
@@ -1404,6 +2906,12 @@ impl App {
                 &self.reflog_view.filter,
                 self.reflog_view.visible_indices.len(),
                 self.reflog_view.entries.len(),
+            ),
+            SidebarTab::Prs => (
+                "PRs",
+                &self.pr_view.search_filter,
+                self.pr_view.visible_indices.len(),
+                self.pr_view.prs.len(),
             ),
             SidebarTab::Files => (
                 "files",
@@ -2795,6 +4303,11 @@ impl App {
             return;
         }
 
+        if self.pr_review.as_ref().is_some_and(|p| p.modal.is_some()) {
+            self.handle_pr_modal_key(key);
+            return;
+        }
+
         if self.rebase_view.is_some() {
             self.handle_rebase_view_key(key);
             return;
@@ -2818,6 +4331,11 @@ impl App {
         // Full-width Git Reflog Time Machine handles its own keys.
         if self.sidebar_tab == SidebarTab::Reflog {
             self.handle_reflog_view_key(key);
+            return;
+        }
+        // Full-width GitHub Pull Request Browser (`gh`) handles its own keys.
+        if self.sidebar_tab == SidebarTab::Prs {
+            self.handle_pr_view_key(key);
             return;
         }
 
@@ -2884,6 +4402,39 @@ impl App {
                         self.snap_other_pane();
                         return;
                     }
+                    "]t" if self.pr_review.is_some() => {
+                        self.jump_pr_thread(true);
+                        return;
+                    }
+                    "[t" if self.pr_review.is_some() => {
+                        self.jump_pr_thread(false);
+                        return;
+                    }
+                    "]m" if self.pr_review.is_some() => {
+                        self.step_pr_commit_scope(1);
+                        return;
+                    }
+                    "[m" if self.pr_review.is_some() => {
+                        self.step_pr_commit_scope(-1);
+                        return;
+                    }
+                    "gx" if self.pr_review.is_some() => {
+                        self.open_current_pr_in_browser();
+                        return;
+                    }
+                    "gt" => {
+                        self.toggle_panel_view();
+                        return;
+                    }
+                    "gzs" => {
+                        self.scroll_lock = !self.scroll_lock;
+                        self.status_msg = if self.scroll_lock {
+                            "Scroll lock: ON".to_string()
+                        } else {
+                            "Scroll lock: OFF".to_string()
+                        };
+                        return;
+                    }
                     "gg" => {
                         if self.focus == Focus::Sidebar {
                             match self.sidebar_tab {
@@ -2897,7 +4448,7 @@ impl App {
                                 SidebarTab::Log => self.select_commit(0),
                                 SidebarTab::Branches => self.select_branch(0),
                                 SidebarTab::Stashes => self.select_stash(0),
-                                SidebarTab::Reflog => {}
+                                SidebarTab::Reflog | SidebarTab::Prs => {}
                             }
                         } else if let Some(ref mut mv) = self.merge_view {
                             mv.align_top();
@@ -3150,6 +4701,194 @@ impl App {
             }
         }
 
+        // PR Review Mode dedicated actions (intercepted before normal VCS keys so
+        // `c`, `s`, `v`, `V`, `m`, `S`, `T`, `P`, `X`, `H`, `Esc`, `q` feel native).
+        if self.pr_review.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    if !self.search.query.is_empty() {
+                        self.search.clear();
+                        self.status_msg.clear();
+                        return;
+                    }
+                    if !self.file_filter.trim().is_empty() {
+                        self.clear_active_filter();
+                        return;
+                    }
+                    if self.pr_review.as_ref().is_some_and(|p| p.visual_anchor.is_some()) {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.visual_anchor = None;
+                        }
+                        self.status_msg = "Cancelled visual line selection".to_string();
+                        return;
+                    }
+                    if self.pr_review.as_ref().is_some_and(|p| p.staged.has_unsent_work()) {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ConfirmExit { quit_app: false });
+                        }
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    if self.return_tab.is_some() {
+                        self.return_to_previous_view();
+                        return;
+                    }
+                }
+                KeyCode::Char('q') => {
+                    if self.pr_review.as_ref().is_some_and(|p| p.staged.has_unsent_work()) {
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::ConfirmExit { quit_app: true });
+                        }
+                        self.invalidate_gfx();
+                        return;
+                    }
+                    self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('v') => {
+                    self.toggle_pr_file_viewed(false);
+                    return;
+                }
+                KeyCode::Char('V') => {
+                    if self.focus == Focus::Sidebar {
+                        self.toggle_pr_file_viewed(true);
+                    } else {
+                        let side = self.active_pr_side();
+                        let line = self.active_pr_cursor_line();
+                        if let Some(ref mut pr) = self.pr_review {
+                            if pr.visual_anchor.is_some() {
+                                pr.visual_anchor = None;
+                                self.status_msg = "Visual line selection OFF".to_string();
+                            } else {
+                                pr.visual_anchor = Some((side, line));
+                                self.status_msg = format!(
+                                    "Visual selection started at L{line} ({}) — move j/k, then c:comment or s:suggest",
+                                    side.short_label()
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Char('m') => {
+                    self.cycle_pr_diff_scope();
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    self.open_pr_comment_composer(false);
+                    return;
+                }
+                KeyCode::Char('s') if self.focus == Focus::Diff => {
+                    self.open_pr_comment_composer(true);
+                    return;
+                }
+                KeyCode::Enter if self.focus == Focus::Diff => {
+                    if !self.open_pr_thread_drawer_at_cursor() {
+                        self.status_msg = "No thread on this line — press c to stage a comment or s for a suggestion".to_string();
+                    }
+                    return;
+                }
+                KeyCode::Char('K') if self.focus == Focus::Diff => {
+                    if self.open_pr_thread_drawer_at_cursor() {
+                        return;
+                    }
+                }
+                KeyCode::Char('T') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        let default_filter = if pr.details.unresolved_thread_count() > 0 {
+                            InboxFilter::Unresolved
+                        } else if !pr.staged.comments.is_empty() {
+                            InboxFilter::Staged
+                        } else {
+                            InboxFilter::All
+                        };
+                        pr.modal = Some(PrModal::ThreadInbox {
+                            filter: default_filter,
+                            selected: 0,
+                            scroll: 0,
+                        });
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                KeyCode::Char('P') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.modal = Some(PrModal::Overview { scroll: 0 });
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                KeyCode::Char('X') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.modal = Some(PrModal::Checks {
+                            selected: 0,
+                            scroll: 0,
+                            viewing_log: None,
+                        });
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                KeyCode::Char('S') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.modal = Some(PrModal::SubmitReview {
+                            focus: SubmitFocus::Summary,
+                            selected_staged: 0,
+                            staged_scroll: 0,
+                        });
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                KeyCode::Char('H') => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.hide_resolved_threads = !pr.hide_resolved_threads;
+                        self.status_msg = if pr.hide_resolved_threads {
+                            "Resolved threads hidden inline".to_string()
+                        } else {
+                            "Showing all threads inline".to_string()
+                        };
+                    }
+                    return;
+                }
+                KeyCode::Char('u')
+                    if self.focus == Focus::Sidebar
+                        && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.filter_unviewed_only = !pr.filter_unviewed_only;
+                        let on = pr.filter_unviewed_only;
+                        self.rebuild_panel_rows(true);
+                        self.status_msg = if on {
+                            "Sidebar filter: Unviewed files only (u to toggle)".to_string()
+                        } else {
+                            "Sidebar filter: All PR files".to_string()
+                        };
+                    }
+                    return;
+                }
+                KeyCode::Char('t') if self.focus == Focus::Sidebar => {
+                    if let Some(ref mut pr) = self.pr_review {
+                        pr.filter_threads_only = !pr.filter_threads_only;
+                        let on = pr.filter_threads_only;
+                        self.rebuild_panel_rows(true);
+                        self.status_msg = if on {
+                            "Sidebar filter: Files with threads/staged comments only (t to toggle)"
+                                .to_string()
+                        } else {
+                            "Sidebar filter: All PR files".to_string()
+                        };
+                    }
+                    return;
+                }
+                KeyCode::Char('R') => {
+                    self.refresh_active_pr_review();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
@@ -3229,6 +4968,9 @@ impl App {
             }
             KeyCode::Char('4') | KeyCode::Char('S') => {
                 self.open_stashes_tab();
+            }
+            KeyCode::Char('6') => {
+                self.open_prs_tab();
             }
             KeyCode::Char('O') if self.repo.is_some() => {
                 self.open_time_machine();
@@ -3435,7 +5177,7 @@ impl App {
                                 self.select_stash(self.stashes.len() - 1);
                             }
                         }
-                        SidebarTab::Reflog => {}
+                        SidebarTab::Reflog | SidebarTab::Prs => {}
                     }
                 } else if let Some(ref mut mv) = self.merge_view {
                     mv.align_bottom();
@@ -3457,7 +5199,7 @@ impl App {
                         self.sidebar_tab = SidebarTab::Files;
                     }
                 }
-                SidebarTab::Reflog => {}
+                SidebarTab::Reflog | SidebarTab::Prs => {}
                 SidebarTab::Files => {
                     if matches!(
                         self.panel_rows.get(self.selected_row),
@@ -3668,6 +5410,10 @@ impl App {
             KeyCode::Char('O') if self.repo.is_some() => {
                 self.leave_log_view();
                 self.open_time_machine();
+            }
+            KeyCode::Char('6') => {
+                self.leave_log_view();
+                self.open_prs_tab();
             }
             KeyCode::Char('R') => {
                 self.refresh_all();
@@ -3898,6 +5644,10 @@ impl App {
                 self.leave_branches_view();
                 self.open_time_machine();
             }
+            KeyCode::Char('6') => {
+                self.leave_branches_view();
+                self.open_prs_tab();
+            }
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed branches".to_string();
@@ -4051,6 +5801,9 @@ impl App {
             }
             KeyCode::Char('O') if self.repo.is_some() => {
                 self.open_time_machine();
+            }
+            KeyCode::Char('6') => {
+                self.open_prs_tab();
             }
             KeyCode::Char('R') => {
                 self.refresh_all();
@@ -4314,6 +6067,9 @@ impl App {
             KeyCode::Char('4') | KeyCode::Char('S') => {
                 self.open_stashes_tab();
             }
+            KeyCode::Char('6') => {
+                self.open_prs_tab();
+            }
             KeyCode::Char('R') => {
                 self.refresh_all();
                 self.status_msg = "Refreshed Git reflog".to_string();
@@ -4380,7 +6136,7 @@ impl App {
                     self.select_stash(next);
                 }
             }
-            SidebarTab::Reflog => {}
+            SidebarTab::Reflog | SidebarTab::Prs => {}
         }
     }
 
@@ -4390,6 +6146,7 @@ impl App {
             || self.choice_modal.open
             || self.prompt_modal.open
             || self.show_help
+            || self.pr_review.as_ref().is_some_and(|p| p.modal.is_some())
         {
             return;
         }
@@ -4449,6 +6206,22 @@ impl App {
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.stashes_view.click_at(col, row, self.repo.as_ref());
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.sidebar_tab == SidebarTab::Prs {
+            let root = self.repo.as_ref().map(|r| r.root.as_path());
+            match ev.kind {
+                MouseEventKind::ScrollDown => {
+                    self.pr_view.move_selection(3, root);
+                }
+                MouseEventKind::ScrollUp => {
+                    self.pr_view.move_selection(-3, root);
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.pr_view.click_at(col, row, root);
                 }
                 _ => {}
             }
@@ -4572,7 +6345,7 @@ impl App {
                                     self.select_stash(idx);
                                 }
                             }
-                            SidebarTab::Reflog => {}
+                            SidebarTab::Reflog | SidebarTab::Prs => {}
                         }
                         return;
                     }
@@ -4705,7 +6478,8 @@ impl App {
             || self.commit_modal.open
             || self.file_actions_modal.open
             || self.choice_modal.open
-            || self.prompt_modal.open;
+            || self.prompt_modal.open
+            || self.pr_review.as_ref().is_some_and(|p| p.modal.is_some());
         if let Some(ref mut rv) = self.rebase_view {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             rv.render(&mut self.screen, full_body, &self.theme);
@@ -4745,6 +6519,9 @@ impl App {
         } else if self.sidebar_tab == SidebarTab::Reflog {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             self.reflog_view.render(&mut self.screen, full_body, &self.theme);
+        } else if self.sidebar_tab == SidebarTab::Prs {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            self.pr_view.render(&mut self.screen, full_body, &self.theme);
         } else {
             if self.layout.sidebar.w > 0 {
                 self.render_sidebar();
@@ -4788,6 +6565,8 @@ impl App {
             self.render_file_actions_modal();
         } else if self.show_help {
             self.render_help_modal();
+        } else if let Some(ref pr) = self.pr_review {
+            pr.render_modal(&mut self.screen, &self.theme);
         }
 
         self.screen.render_ansi(&kitty_prefix)
@@ -4838,6 +6617,10 @@ impl App {
             }
         } else if self.sidebar_tab == SidebarTab::Reflog {
             " REFLOG TIME MACHINE ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Prs {
+            " PULL REQUESTS (gh) ".to_string()
+        } else if let Some(ref pr) = self.pr_review {
+            format!(" {} ", pr_header_summary(pr))
         } else if self.merge_view.is_some() {
             if let Some(ref op) = self.in_progress_op {
                 format!(" 3-WAY MERGE ({}) ", op.kind.label())
@@ -4912,6 +6695,16 @@ impl App {
                     " entry {}/{} ",
                     self.reflog_view.selected + 1,
                     self.reflog_view.visible_indices.len()
+                )
+            }
+        } else if self.sidebar_tab == SidebarTab::Prs {
+            if self.pr_view.visible_indices.is_empty() {
+                " 0 PRs ".to_string()
+            } else {
+                format!(
+                    " PR {}/{} ",
+                    self.pr_view.selected + 1,
+                    self.pr_view.visible_indices.len()
                 )
             }
         } else if self.entries.is_empty() {
@@ -5153,7 +6946,21 @@ impl App {
         };
         let title = match self.sidebar_tab {
             SidebarTab::Files => {
-                if !self.file_filter.trim().is_empty() {
+                if let Some(ref pr) = self.pr_review {
+                    let mut flags = String::new();
+                    if pr.filter_unviewed_only {
+                        flags.push_str(" [unviewed]");
+                    }
+                    if pr.filter_threads_only {
+                        flags.push_str(" [threads]");
+                    }
+                    format!(
+                        "PR #{} Files ({}/{} viewed){flags}",
+                        pr.number(),
+                        pr.details.viewed_file_count(),
+                        pr.details.files.len()
+                    )
+                } else if !self.file_filter.trim().is_empty() {
                     let vis = panel_tree::visible_file_indices(&self.panel_rows).len();
                     format!(
                         "[1:Files({vis}/{})] [/{}]",
@@ -5162,18 +6969,18 @@ impl App {
                     )
                 } else {
                     format!(
-                        "[1:Files({})] 2:Log {t3} {t4}",
+                        "[1:Files({})] 2:Log {t3} {t4} 6:PR",
                         self.entries.len()
                     )
                 }
             }
-            SidebarTab::Log => format!("1:Files [2:Log({})] {t3} {t4}", self.commits.len()),
+            SidebarTab::Log => format!("1:Files [2:Log({})] {t3} {t4} 6:PR", self.commits.len()),
             SidebarTab::Branches => format!(
-                "1:Files 2:Log [{t3}({})] {t4}",
+                "1:Files 2:Log [{t3}({})] {t4} 6:PR",
                 self.branches.len()
             ),
             SidebarTab::Stashes => format!(
-                "1:Files 2:Log {t3} [{t4}({})]",
+                "1:Files 2:Log {t3} [{t4}({})] 6:PR",
                 if self.is_jj() {
                     self.ops_view.ops.len()
                 } else {
@@ -5184,6 +6991,7 @@ impl App {
                 "1:Files 2:Log {t3} {t4} [Reflog({})]",
                 self.reflog_view.entries.len()
             ),
+            SidebarTab::Prs => format!("1:Files 2:Log {t3} {t4} [6:PRs({})]", self.pr_view.prs.len()),
         };
         self.screen.draw_box(
             sb,
@@ -5350,19 +7158,46 @@ impl App {
                             let indent = (*depth as u16) * 2;
                             let x0 = body.x + 1 + indent;
                             let avail = body.w.saturating_sub(1 + indent);
-                            let prefix =
-                                format!("{} {} ", entry.stage.glyph(), entry.status.code());
+                            let (prefix, pr_right_badge) = if let Some(ref pr) = self.pr_review {
+                                let vs = pr.details.file_viewed_state(&entry.path);
+                                let unres = pr.details.unresolved_threads_for_file(&entry.path);
+                                let staged = pr.staged.count_for_file(&entry.path);
+                                let mut badge = String::new();
+                                if unres > 0 {
+                                    badge.push_str(&format!(" ◆{unres}"));
+                                }
+                                if staged > 0 {
+                                    badge.push_str(&format!(" ✎{staged}"));
+                                }
+                                (format!("{} {} ", vs.checkbox(), entry.status.code()), badge)
+                            } else {
+                                (
+                                    format!("{} {} ", entry.stage.glyph(), entry.status.code()),
+                                    String::new(),
+                                )
+                            };
+                            let prefix_fg = if let Some(ref pr) = self.pr_review {
+                                match pr.details.file_viewed_state(&entry.path) {
+                                    PrFileViewedState::Viewed => self.theme.ok,
+                                    PrFileViewedState::Dismissed => self.theme.warn,
+                                    PrFileViewedState::Unviewed => status_color,
+                                }
+                            } else {
+                                status_color
+                            };
+                            let badge_w = pr_right_badge.chars().count() as u16;
+                            let text_avail = avail.saturating_sub(badge_w);
                             let pw = self.screen.put_str(
                                 x0,
                                 y,
-                                avail,
+                                text_avail,
                                 &prefix,
-                                Style::default().fg(status_color).bg(row_bg),
+                                Style::default().fg(prefix_fg).bg(row_bg),
                             );
                             let nw = self.screen.put_str(
                                 x0 + pw,
                                 y,
-                                avail.saturating_sub(pw),
+                                text_avail.saturating_sub(pw),
                                 name,
                                 Style::default()
                                     .fg(if is_cursor || is_open_file {
@@ -5372,21 +7207,82 @@ impl App {
                                     })
                                     .bg(row_bg),
                             );
-                            if !dir_hint.is_empty() && avail > pw + nw + 2 {
+                            if !dir_hint.is_empty() && text_avail > pw + nw + 2 {
                                 let hint = format!(" {dir_hint}");
                                 self.screen.put_str(
                                     x0 + pw + nw,
                                     y,
-                                    avail.saturating_sub(pw + nw),
+                                    text_avail.saturating_sub(pw + nw),
                                     &hint,
                                     Style::default().fg(self.theme.fg_dim).bg(row_bg),
+                                );
+                            }
+                            if badge_w > 0 && avail >= badge_w {
+                                self.screen.put_str(
+                                    body.x + body.w.saturating_sub(badge_w),
+                                    y,
+                                    badge_w,
+                                    &pr_right_badge,
+                                    Style::default().fg(self.theme.warn).bg(row_bg).bold(),
                                 );
                             }
                         }
                     }
                 }
-                // Guided Conflict Recovery Card pinned cleanly at bottom of Files sidebar.
-                if let Some(ref op) = self.in_progress_op {
+                // Pinned PR Review Progress & Controls Card at bottom of Files sidebar.
+                if let Some(ref pr) = self.pr_review {
+                    if body.h >= 6 {
+                        let card_y = body.y + body.h.saturating_sub(3);
+                        let card_rect = Rect::new(body.x, card_y, body.w, 3);
+                        let card_bg = self.theme.bg_bar;
+                        self.screen.fill_rect(card_rect, Style::default().bg(card_bg));
+                        let viewed = pr.details.viewed_file_count();
+                        let total = pr.details.files.len().max(1);
+                        let bar_len = 8usize;
+                        let filled = (viewed * bar_len + total / 2) / total;
+                        let bar_str = format!(
+                            "{}{}",
+                            "█".repeat(filled.min(bar_len)),
+                            "░".repeat(bar_len.saturating_sub(filled))
+                        );
+                        let staged_n = pr.staged.comments.len();
+                        let line1 = format!(
+                            "PR #{} {bar_str} {viewed}/{} · ✎{staged_n}",
+                            pr.number(),
+                            pr.details.files.len()
+                        );
+                        let line2 = format!(
+                            "Scope: {} (m / ]m [m)",
+                            pr.scope_mode.label(&pr.details.commits)
+                        );
+                        let line3 = "v:view V:next u:unv t:thr S:submit";
+                        let cw = body.w.saturating_sub(2);
+                        self.screen.put_str(
+                            body.x + 1,
+                            card_y,
+                            cw,
+                            &line1,
+                            Style::default()
+                                .fg(if staged_n > 0 { self.theme.warn } else { self.theme.ok })
+                                .bg(card_bg)
+                                .bold(),
+                        );
+                        self.screen.put_str(
+                            body.x + 1,
+                            card_y + 1,
+                            cw,
+                            &line2,
+                            Style::default().fg(self.theme.accent).bg(card_bg),
+                        );
+                        self.screen.put_str(
+                            body.x + 1,
+                            card_y + 2,
+                            cw,
+                            line3,
+                            Style::default().fg(self.theme.fg_dim).bg(card_bg),
+                        );
+                    }
+                } else if let Some(ref op) = self.in_progress_op {
                     if body.h >= 6 {
                         let card_y = body.y + body.h.saturating_sub(3);
                         let card_rect = Rect::new(body.x, card_y, body.w, 3);
@@ -5622,7 +7518,7 @@ impl App {
                     );
                 }
             }
-            SidebarTab::Reflog => {}
+            SidebarTab::Reflog | SidebarTab::Prs => {}
         }
     }
 
@@ -5634,9 +7530,38 @@ impl App {
             .bold();
         self.screen.fill_rect(hdr, hdr_style);
 
-        let (left_lbl, right_lbl) = match &self.loaded {
-            Some(l) => (l.left_label.as_str(), l.right_label.as_str()),
-            None => ("(no file selected)", ""),
+        let (pr_left_lbl, pr_right_lbl): (Option<String>, Option<String>) =
+            if let (Some(ref pr), Some(path)) = (&self.pr_review, self.current_entry_path()) {
+                let s = &pr.details.summary;
+                fn short(oid: &str) -> &str {
+                    &oid[..oid.len().min(7)]
+                }
+                match &pr.scope_mode {
+                    PrDiffScopeMode::FullPr => (
+                        Some(format!("BASE {} ({}) · {path}", s.base_ref, short(&s.base_oid))),
+                        Some(format!("HEAD {} ({}) · {path}", s.head_ref, short(&s.head_oid))),
+                    ),
+                    PrDiffScopeMode::SingleCommit(idx) => {
+                        let c_lbl = pr
+                            .details
+                            .commits
+                            .get(*idx)
+                            .map(|c| format!("{} {} · {path}", c.short_oid, c.headline))
+                            .unwrap_or_else(|| format!("COMMIT · {path}"));
+                        (Some(format!("PARENT · {path}")), Some(c_lbl))
+                    }
+                    PrDiffScopeMode::SinceLastReview(oid) => (
+                        Some(format!("LAST REVIEW ({}) · {path}", short(oid))),
+                        Some(format!("HEAD {} ({}) · {path}", s.head_ref, short(&s.head_oid))),
+                    ),
+                }
+            } else {
+                (None, None)
+            };
+        let (left_lbl, right_lbl) = match (&pr_left_lbl, &pr_right_lbl, &self.loaded) {
+            (Some(l), Some(r), _) => (l.as_str(), r.as_str()),
+            (_, _, Some(l)) => (l.left_label.as_str(), l.right_label.as_str()),
+            _ => ("(no file selected)", ""),
         };
         let left_focused = self.focus == Focus::Diff && self.active_side == DiffSide::Left;
         let right_focused = self.focus == Focus::Diff && self.active_side == DiffSide::Right;
@@ -5701,6 +7626,8 @@ impl App {
             && !self.commit_modal.open
             && !self.prompt_modal.open
             && !self.file_actions_modal.open
+            && !self.choice_modal.open
+            && !self.pr_review.as_ref().is_some_and(|p| p.modal.is_some())
         {
             self.render_kitty_gfx(kitty_prefix, rows, active_chunk);
         } else {
@@ -5788,7 +7715,19 @@ impl App {
                 None => self.theme.bg,
             };
             let is_cursor_row = pane_focused && line_num == cursor_line;
-            let band_bg = if is_cursor_row {
+            let pr_side = if is_left {
+                PrDiffSide::Left
+            } else {
+                PrDiffSide::Right
+            };
+            let in_visual_range = self
+                .pr_review
+                .as_ref()
+                .and_then(|pr| pr.visual_range(pr_side, cursor_line))
+                .is_some_and(|(s, e)| line_num >= s && line_num <= e);
+            let band_bg = if in_visual_range {
+                base_band_bg.mix(self.theme.accent, 0.28)
+            } else if is_cursor_row {
                 base_band_bg.mix(self.theme.fg, 0.08)
             } else {
                 base_band_bg
@@ -5985,6 +7924,53 @@ impl App {
             }
             for c in written..code_rect.w {
                 self.screen.set_cell(code_rect.x + c, y, " ", pad_st);
+            }
+
+            // PR Review inline gutter marker & end-of-line thread pill (zero row
+            // shift, so Kitty Bezier ribbons & minimaps remain pixel-aligned!).
+            if let Some(ref pr) = self.pr_review {
+                let cur_path = self.current_entry_path().unwrap_or("");
+                if let Some(badge) = pr.badge_for_line(cur_path, pr_side, line_num) {
+                    let (glyph, g_fg) = if badge.has_staged {
+                        ("✎", self.theme.accent)
+                    } else if badge.has_unresolved {
+                        ("●", self.theme.warn)
+                    } else {
+                        ("✓", self.theme.ok)
+                    };
+                    let gx = if is_left {
+                        num_rect.x + num_rect.w.saturating_sub(1)
+                    } else {
+                        num_rect.x
+                    };
+                    self.screen.put_str(
+                        gx,
+                        y,
+                        1,
+                        glyph,
+                        Style::default().fg(g_fg).bg(band_bg).bold(),
+                    );
+                    if !badge.preview.is_empty() && written + 6 < code_rect.w {
+                        let pill = format!(" {} ", badge.preview);
+                        let avail_pill = code_rect.w.saturating_sub(written + 2);
+                        let pill_w = (pill.chars().count() as u16).min(avail_pill);
+                        let pill_bg = if badge.has_staged {
+                            self.theme.bg_selected
+                        } else if badge.has_unresolved {
+                            self.theme.bg_alt.mix(self.theme.warn, 0.16)
+                        } else {
+                            self.theme.bg_alt
+                        };
+                        let pill_x = code_rect.x + written + 2;
+                        self.screen.put_str(
+                            pill_x,
+                            y,
+                            pill_w,
+                            &pill,
+                            Style::default().fg(g_fg).bg(pill_bg),
+                        );
+                    }
+                }
             }
         }
     }
@@ -6293,7 +8279,18 @@ impl App {
                 " j/k nav │ / filter │ Enter view diff │ a apply │ p pop │ d drop │ n/Z new │ O reflog │ 1:Files 2:Log 3:Br │ q quit ".to_string()
             }
         } else if self.sidebar_tab == SidebarTab::Reflog {
-            " j/k nav │ / filter │ Enter diff vs HEAD │ b rescue branch │ y cherry-pick │ r reset │ Tab files │ 1:Files 2:Log 3:Br 4:St │ q quit ".to_string()
+            " j/k nav │ / filter │ Enter diff vs HEAD │ b rescue branch │ y cherry-pick │ r reset │ Tab files │ 1-4,6:PRs │ q quit ".to_string()
+        } else if self.sidebar_tab == SidebarTab::Prs {
+            " j/k nav │ f/[/] filter tab │ / search │ Tab files │ Enter review PR │ C checkout │ gx web │ R reload │ 1-4 tabs │ q quit ".to_string()
+        } else if let Some(ref pr) = self.pr_review {
+            let staged_n = pr.staged.comments.len();
+            if pr.visual_anchor.is_some() {
+                " VISUAL RANGE: j/k extend │ c stage comment │ s stage suggestion │ Esc cancel ".to_string()
+            } else if self.focus == Focus::Sidebar {
+                format!(" PR #{} │ v viewed │ V viewed+next │ u unviewed │ t threads │ m scope │ ]m/[m commit │ T inbox │ P overview │ X checks │ S submit ({staged_n}) │ Esc PRs ", pr.number())
+            } else {
+                format!(" PR #{} │ c comment │ s suggest │ V range │ Enter/K thread │ ]t/[t next thread │ v viewed │ m scope │ T inbox │ P info │ X CI │ S submit ({staged_n}) ", pr.number())
+            }
         } else if self.merge_view.is_some() {
             " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
         } else if let Some(prev) = self.return_tab {
@@ -6302,6 +8299,7 @@ impl App {
                 SidebarTab::Branches => "Esc back to Branches",
                 SidebarTab::Stashes => "Esc back to Stashes",
                 SidebarTab::Reflog => "Esc back to Reflog",
+                SidebarTab::Prs => "Esc back to Pull Requests",
                 SidebarTab::Files => "Esc back",
             };
             format!(" {back_lbl} │ j/k nav │ ]c/[c hunk │ ]f/[f file │ / search │ 1:Files 2:Log 3:Br 4:St │ q quit ")
@@ -8012,7 +10010,9 @@ impl App {
             ("]s", "Snap opposite pane to cursor line"),
             ("Enter / Tab", "Focus diff from panel │ toggle sidebar/diff focus"),
             ("Ctrl-w h / l / w", "Switch focus between panel, left pane, right pane"),
-            ("C/L/B/S, 1-4", "Tabs: 1:Files │ 2:Commit Graph │ 3:Branches │ 4:Stashes"),
+            ("C/L/B/S, 1-4, 6", "Tabs: 1:Files │ 2:Log │ 3:Branches │ 4:Stashes │ 6:PRs (gh)"),
+            ("PR Review (6)", "v/V viewed │ c comment │ s suggest │ V range │ ]t/[t threads"),
+            ("PR Drawers", "Enter/K thread │ T inbox │ P overview │ X CI logs │ m scope │ S submit"),
             ("Log Graph (2)", "j/k nav │ Tab details │ Enter open diff │ a all/HEAD"),
             ("Branches (3)", "Enter view diff │ Space checkout │ n new │ m merge │ d/D del"),
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
@@ -8468,6 +10468,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -8760,6 +10762,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9212,6 +11216,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9426,6 +11432,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9631,6 +11639,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -9825,6 +11835,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -10087,6 +12099,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -10269,6 +12283,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -10443,6 +12459,8 @@ mod tests {
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
             reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -10502,6 +12520,464 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Char('1')));
         assert!(app.status_msg.contains("Reset (soft)"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_pr_browser_and_pr_number() {
+        let a = crate::cli::parse_args(["pr".to_string()]).expect("pr browser");
+        assert!(a.open_prs);
+        assert_eq!(a.open_pr_number, None);
+
+        let b = crate::cli::parse_args(["pr".to_string(), "#42".to_string()]).expect("pr #42");
+        assert!(!b.open_prs);
+        assert_eq!(b.open_pr_number, Some(42));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_browser_review_scopes_threads_ci_logs_and_atomic_submit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit-tui-pr-review-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("git");
+            assert!(
+                st.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&st.stderr)
+            );
+            String::from_utf8_lossy(&st.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Reviewer"]);
+        git(&["config", "user.email", "reviewer@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(
+            dir.join("server.rs"),
+            "fn handle(req: &str) -> usize {\n    let len = req.len();\n    len\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("README.md"), "# Demo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "initial"]);
+        let base_oid = git(&["rev-parse", "HEAD"]);
+
+        // Create a feature branch with 2 commits (simulating a PR with follow-up commit).
+        git(&["checkout", "-b", "feat/pr-42"]);
+        std::fs::write(
+            dir.join("server.rs"),
+            "fn handle(req: &str) -> usize {\n    if req.is_empty() {\n        return 0;\n    }\n    req.trim().len()\n}\n",
+        )
+        .unwrap();
+        git(&["add", "server.rs"]);
+        git(&["commit", "-m", "feat: guard empty requests"]);
+        let commit1_oid = git(&["rev-parse", "HEAD"]);
+
+        std::fs::write(dir.join("README.md"), "# Demo\n\nSupports empty request guards.\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "docs: document empty guard"]);
+        let head_oid = git(&["rev-parse", "HEAD"]);
+
+        // Switch back to main AND leave an uncommitted local file to verify ZERO working-tree disruption!
+        git(&["checkout", "main"]);
+        std::fs::write(dir.join("local_wip.txt"), "do not touch me\n").unwrap();
+
+        // Build a deterministic mock `gh` CLI script recording mutations/submissions to a log file.
+        let gh_log = dir.join("gh_calls.log");
+        let gh_script = dir.join("mock_gh.sh");
+        let script_body = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG="{log}"
+echo "ARGS: $*" >> "$LOG"
+if [[ "${{1:-}}" == "repo" && "${{2:-}}" == "view" ]]; then
+  echo '{{"nameWithOwner":"acme/demo"}}'
+  exit 0
+fi
+if [[ "${{1:-}}" == "pr" && "${{2:-}}" == "list" ]]; then
+  cat <<'EOF'
+[
+  {{
+    "number": 42,
+    "title": "Guard empty requests in server",
+    "state": "OPEN",
+    "isDraft": false,
+    "author": {{"login": "alice"}},
+    "headRefName": "feat/pr-42",
+    "baseRefName": "main",
+    "headRefOid": "{head}",
+    "baseRefOid": "{base}",
+    "additions": 6,
+    "deletions": 1,
+    "changedFiles": 2,
+    "reviewDecision": "REVIEW_REQUIRED",
+    "updatedAt": "2026-12-14T16:00:00Z",
+    "url": "https://github.com/acme/demo/pull/42",
+    "labels": [{{"name": "bugfix"}}, {{"name": "backend"}}],
+    "body": "Adds empty request guard and updates docs.",
+    "statusCheckRollup": [
+      {{"name": "clippy", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/demo/actions/runs/55511/job/1"}},
+      {{"name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/acme/demo/actions/runs/55511/job/2"}}
+    ]
+  }}
+]
+EOF
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "view" ]]; then
+  printf "test_empty_guard ... FAILED\nassertion failed: expected 0\n"
+  exit 0
+fi
+if [[ "${{1:-}}" == "api" && "${{2:-}}" == "graphql" ]]; then
+  ALL="$*"
+  if [[ "$ALL" == *"markFileAsViewed"* ]]; then
+    echo "MUTATION: markFileAsViewed" >> "$LOG"
+    echo '{{"data":{{"markFileAsViewed":{{"pullRequest":{{"id":"PR_42"}}}}}}}}'
+    exit 0
+  fi
+  if [[ "$ALL" == *"resolveReviewThread"* ]]; then
+    echo "MUTATION: resolveReviewThread" >> "$LOG"
+    echo '{{"data":{{"resolveReviewThread":{{"thread":{{"id":"T_1","isResolved":true}}}}}}}}'
+    exit 0
+  fi
+  if [[ "$ALL" == *"addPullRequestReviewThreadReply"* ]]; then
+    echo "MUTATION: addPullRequestReviewThreadReply" >> "$LOG"
+    echo '{{"data":{{"addPullRequestReviewThreadReply":{{"comment":{{"id":"RC_NEW"}}}}}}}}'
+    exit 0
+  fi
+  cat <<'EOF'
+{{
+  "data": {{
+    "viewer": {{"login": "corey"}},
+    "repository": {{
+      "pullRequest": {{
+        "id": "PR_42",
+        "number": 42,
+        "title": "Guard empty requests in server",
+        "body": "Adds empty request guard and updates docs.",
+        "state": "OPEN",
+        "isDraft": false,
+        "url": "https://github.com/acme/demo/pull/42",
+        "updatedAt": "2026-12-14T16:00:00Z",
+        "additions": 6,
+        "deletions": 1,
+        "changedFiles": 2,
+        "reviewDecision": "REVIEW_REQUIRED",
+        "baseRefName": "main",
+        "baseRefOid": "{base}",
+        "headRefName": "feat/pr-42",
+        "headRefOid": "{head}",
+        "author": {{"login": "alice"}},
+        "labels": {{"nodes": [{{"name": "bugfix"}}]}},
+        "commits": {{"nodes": [
+          {{"commit": {{"oid": "{c1}", "abbreviatedOid": "{c1s}", "messageHeadline": "feat: guard empty requests", "committedDate": "2026-12-14T14:00:00Z", "author": {{"name": "Alice", "user": {{"login": "alice"}}}}}}}},
+          {{"commit": {{"oid": "{head}", "abbreviatedOid": "{heads}", "messageHeadline": "docs: document empty guard", "committedDate": "2026-12-14T15:30:00Z", "author": {{"name": "Alice", "user": {{"login": "alice"}}}}}}}}
+        ]}},
+        "files": {{"nodes": [
+          {{"path": "README.md", "additions": 2, "deletions": 0, "changeType": "MODIFIED", "viewerViewedState": "UNVIEWED"}},
+          {{"path": "server.rs", "additions": 4, "deletions": 1, "changeType": "MODIFIED", "viewerViewedState": "UNVIEWED"}}
+        ]}},
+        "reviews": {{"nodes": [
+          {{"id": "REV_1", "state": "COMMENTED", "body": "Initial pass looks clean", "submittedAt": "2026-12-14T14:30:00Z", "author": {{"login": "corey"}}, "commit": {{"oid": "{c1}"}}}}
+        ]}},
+        "comments": {{"nodes": [
+          {{"id": "TC_1", "body": "Ready for review!", "createdAt": "2026-12-14T15:35:00Z", "author": {{"login": "alice"}}}}
+        ]}},
+        "reviewThreads": {{"nodes": [
+          {{
+            "id": "T_1",
+            "isResolved": false,
+            "isOutdated": false,
+            "path": "server.rs",
+            "line": 2,
+            "originalLine": 2,
+            "startLine": null,
+            "originalStartLine": null,
+            "diffSide": "RIGHT",
+            "comments": {{"nodes": [
+              {{"id": "RC_1", "databaseId": 101, "body": "Should we trim before checking is_empty?", "createdAt": "2026-12-14T14:31:00Z", "authorAssociation": "OWNER", "diffHunk": "@@ -1,4 +1,6 @@", "isMinimized": false, "author": {{"login": "corey"}}}}
+            ]}}
+          }}
+        ]}},
+        "latestCommit": {{"nodes": [
+          {{"commit": {{"statusCheckRollup": {{"state": "FAILURE", "contexts": {{"nodes": [
+            {{"__typename": "CheckRun", "name": "clippy", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://github.com/acme/demo/actions/runs/55511/job/1", "checkSuite": {{"workflowRun": {{"databaseId": 55511, "workflow": {{"name": "CI"}}}}}}}},
+            {{"__typename": "CheckRun", "name": "unit-tests", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/acme/demo/actions/runs/55511/job/2", "checkSuite": {{"workflowRun": {{"databaseId": 55511, "workflow": {{"name": "CI"}}}}}}}}
+          ]}}}}}}}}
+        ]}}
+      }}
+    }}
+  }}
+}}
+EOF
+  exit 0
+fi
+if [[ "${{1:-}}" == "api" && "${{2:-}}" == *"/pulls/42/reviews" ]]; then
+  BODY=$(cat)
+  echo "SUBMIT_PAYLOAD: $BODY" >> "$LOG"
+  echo '{{"id": 999}}'
+  exit 0
+fi
+echo '{{}}'
+"#,
+            log = gh_log.display(),
+            base = base_oid,
+            head = head_oid,
+            heads = &head_oid[..7],
+            c1 = commit1_oid,
+            c1s = &commit1_oid[..7],
+        );
+        std::fs::write(&gh_script, script_body).unwrap();
+        let mut perms = std::fs::metadata(&gh_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&gh_script, perms).unwrap();
+
+        let prev_gh = std::env::var("DIFFBANDIT_GH_BIN").ok();
+        std::env::set_var("DIFFBANDIT_GH_BIN", &gh_script);
+
+        let repo = Repo::discover(&dir).expect("open git repo");
+        let mut app = App {
+            repo: Some(repo),
+            repo_summary: RepoSummary::default(),
+            in_progress_op: None,
+            scope: DiffScope::WorkingTree,
+            base_scope: DiffScope::WorkingTree,
+            entries: Vec::new(),
+            selected_file: 0,
+            panel_view: PanelViewMode::List,
+            collapsed_dirs: HashSet::new(),
+            panel_rows: Vec::new(),
+            selected_row: 0,
+            sidebar_scroll: 0,
+            commits: Vec::new(),
+            selected_commit: 0,
+            log_scroll: 0,
+            branches: Vec::new(),
+            selected_branch: 0,
+            branches_scroll: 0,
+            stashes: Vec::new(),
+            selected_stash: 0,
+            stashes_scroll: 0,
+            loaded: None,
+            left_lines: Vec::new(),
+            right_lines: Vec::new(),
+            left_tokens: Vec::new(),
+            right_tokens: Vec::new(),
+            hunks: Vec::new(),
+            base_paths: Vec::new(),
+            cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            hunk_stage_states: Vec::new(),
+            current_hunk: 0,
+            diff_cache: HashMap::new(),
+            undo_stack: UndoStack::new(),
+            left_topline: 1,
+            right_topline: 1,
+            left_cursor: 1,
+            right_cursor: 1,
+            active_side: DiffSide::Right,
+            hscroll: 0,
+            scroll_lock: true,
+            focus: Focus::Sidebar,
+            sidebar_open: true,
+            sidebar_tab: SidebarTab::Files,
+            return_tab: None,
+            show_help: false,
+            commit_modal: CommitModal::default(),
+            file_actions_modal: FileActionsModal::default(),
+            choice_modal: ChoiceModal::default(),
+            prompt_modal: PromptModal::default(),
+            pending_confirm: None,
+            merge_view: None,
+            rebase_view: None,
+            rebase_return_tab: None,
+            log_view: LogView::new(),
+            branches_view: BranchesView::new(),
+            stashes_view: StashesView::new(),
+            ops_view: OpsView::new(),
+            reflog_view: ReflogView::new(),
+            pr_view: PrView::new(),
+            pr_review: None,
+            file_filter: String::new(),
+            filter_bar: FilterBar::default(),
+            search: SearchState::default(),
+            pending_kitty_deletes: String::new(),
+            use_kitty: false,
+            wedge_style: WedgeStyle::Unicode,
+            in_tmux: false,
+            colorspace: ImageColorspace::Srgb,
+            cell: CellSize::HIDPI_ESTIMATE,
+            theme: Theme::dark(),
+            status_msg: String::new(),
+            pending_keys: String::new(),
+            pending_file_boundary: None,
+            chunk_anchor: None,
+            should_quit: false,
+            pending_external: None,
+            layout: LayoutRects::default(),
+            visible_ribbons: Vec::new(),
+            gfx_cache: GfxCache::default(),
+            screen: Screen::new(160, 36),
+        };
+        app.refresh_all();
+
+        // 1. Press `6` -> opens full-width PR Browser Workspace!
+        app.handle_key(KeyEvent::from(KeyCode::Char('6')));
+        assert_eq!(app.sidebar_tab, SidebarTab::Prs);
+        let browser_frame = app.render(160, 36);
+        assert!(browser_frame.contains("PULL REQUESTS (gh)"));
+        assert!(browser_frame.contains("#42"));
+        assert!(browser_frame.contains("Guard empty requests in server"));
+        assert!(browser_frame.contains("unit-tests"));
+
+        // 2. Press `Enter` -> enters PR Review Mode without touching `main` or `local_wip.txt`!
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.sidebar_tab, SidebarTab::Files);
+        assert!(app.pr_review.is_some());
+        assert_eq!(git(&["branch", "--show-current"]), "main");
+        assert!(dir.join("local_wip.txt").exists());
+        let review_frame = app.render(160, 36);
+        assert!(review_frame.contains("PR #42 [Full PR]"));
+        assert!(review_frame.contains("Viewed 0/2"));
+
+        // 3. Mark current file viewed with `V` -> syncs to GitHub & jumps to next unviewed file!
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        assert_eq!(app.pr_review.as_ref().unwrap().details.viewed_file_count(), 1);
+
+        // 4. Jump to unresolved thread with `]t` -> lands on `server.rs:L2` & inline pill renders!
+        app.handle_key(KeyEvent::from(KeyCode::Char(']')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('t')));
+        assert_eq!(app.current_entry_path(), Some("server.rs"));
+        assert_eq!(app.right_cursor, 2);
+        let thread_frame = app.render(160, 36);
+        assert!(thread_frame.contains("@corey: \"Should"));
+
+        // 5. Inspect thread drawer (`Enter`), stage a reply (`r` + text + `Ctrl-S`), resolve (`x`), close (`Esc`).
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().modal,
+            Some(PrModal::ThreadDrawer { .. })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('r')));
+        for ch in "Good catch, trimming first!".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.pr_review.as_ref().unwrap().staged.comments.len(), 1);
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(app.pr_review.as_ref().unwrap().details.threads[0].is_resolved);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        // 6. Visual line-range selection (`V`, `j`) + Code Suggestion (`s`, `Ctrl-S`)!
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().modal,
+            Some(PrModal::Composer(_))
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.pr_review.as_ref().unwrap().staged.comments.len(), 2);
+        let sug = &app.pr_review.as_ref().unwrap().staged.comments[1];
+        assert!(sug.is_suggestion);
+        assert_eq!(sug.start_line, Some(2));
+        assert_eq!(sug.line, 3);
+        assert!(sug.body.contains("```suggestion"));
+
+        // 7. Cycle PR diff scopes (`m`): Full PR -> Commit 1/2 -> Since My Last Review -> Full PR.
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().scope_mode,
+            PrDiffScopeMode::SingleCommit(0)
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().scope_mode,
+            PrDiffScopeMode::SinceLastReview(_)
+        ));
+        // Only README.md changed since last review!
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].path, "README.md");
+        app.handle_key(KeyEvent::from(KeyCode::Char('m')));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().scope_mode,
+            PrDiffScopeMode::FullPr
+        ));
+
+        // 8. Open CI Checks (`X`), select failing `unit-tests`, press `Enter` -> loads failed log!
+        app.handle_key(KeyEvent::from(KeyCode::Char('X')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        let log_frame = app.render(160, 36);
+        assert!(log_frame.contains("test_empty_guard ... FAILED"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc)); // back to checks
+        app.handle_key(KeyEvent::from(KeyCode::Esc)); // close checks
+
+        // 9. Open Thread Inbox (`T`) & PR Overview (`P`) cleanly.
+        app.handle_key(KeyEvent::from(KeyCode::Char('T')));
+        let inbox_frame = app.render(160, 36);
+        assert!(inbox_frame.contains("Thread Inbox"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        app.handle_key(KeyEvent::from(KeyCode::Char('P')));
+        let ov_frame = app.render(160, 36);
+        assert!(ov_frame.contains("Overview & Conversation"));
+        assert!(ov_frame.contains("Ready for review!"));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        // 10. Unsent draft guard (`Esc` -> ConfirmExit -> `S` -> SubmitReview -> Alt-v Approve -> Ctrl-S)!
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().modal,
+            Some(PrModal::ConfirmExit { quit_app: false })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('S')));
+        assert!(matches!(
+            app.pr_review.as_ref().unwrap().modal,
+            Some(PrModal::SubmitReview { .. })
+        ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert_eq!(app.pr_review.as_ref().unwrap().staged.event, ReviewEvent::Approve);
+        for ch in "LGTM with one suggestion".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        let submit_frame = app.render(160, 36);
+        assert!(submit_frame.contains("LGTM with one suggestion"));
+        assert!(submit_frame.contains("Staged Inline Comments & Replies (2)"));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.pr_review.as_ref().unwrap().staged.comments.is_empty());
+        assert!(app.status_msg.contains("Submitted PR #42 review"));
+
+        // Verify mock `gh` received every expected mutation + atomic review payload!
+        let log_txt = std::fs::read_to_string(&gh_log).expect("read gh log");
+        assert!(log_txt.contains("MUTATION: markFileAsViewed"));
+        assert!(log_txt.contains("MUTATION: resolveReviewThread"));
+        assert!(log_txt.contains("MUTATION: addPullRequestReviewThreadReply"));
+        assert!(log_txt.contains("SUBMIT_PAYLOAD:"));
+        assert!(log_txt.contains("\"event\":\"APPROVE\""));
+        assert!(log_txt.contains("\"start_line\":2"));
+        assert!(log_txt.contains("LGTM with one suggestion"));
+
+        // Restore env & clean up temp dir.
+        match prev_gh {
+            Some(v) => std::env::set_var("DIFFBANDIT_GH_BIN", v),
+            None => std::env::remove_var("DIFFBANDIT_GH_BIN"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,6 +29,8 @@ pub struct CliArgs {
     pub open_log: bool,
     pub open_ops: bool,
     pub open_reflog: bool,
+    pub open_prs: bool,
+    pub open_pr_number: Option<u64>,
     pub renderer: RendererMode,
     pub wedge_style: WedgeStyle,
     pub colorspace: ColorspacePreference,
@@ -63,6 +65,8 @@ impl Default for CliArgs {
             open_log: false,
             open_ops: false,
             open_reflog: false,
+            open_prs: false,
+            open_pr_number: None,
             renderer,
             wedge_style,
             colorspace: ColorspacePreference::Auto,
@@ -83,6 +87,7 @@ USAGE:
   diffbandit compare [--direct] [BASE] Compare working tree against merge-base (or BASE)
   diffbandit show <REV>                Review a single commit
   diffbandit log                       Open commit/change graph browser
+  diffbandit pr [NUMBER]               Open GitHub PR browser or review PR #NUMBER (via gh)
   diffbandit reflog                    Open Git reflog time machine
   diffbandit ops                       Open Jujutsu operation log (time machine)
   diffbandit <A>..<B> | <A>...<B>      Compare two revisions
@@ -210,6 +215,18 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
         }
         Some("reflog") => {
             cli.open_reflog = true;
+            cli.scope = DiffScope::WorkingTree;
+        }
+        Some("pr") => {
+            if let Some(arg) = positional.get(1) {
+                let cleaned = arg.trim_start_matches('#');
+                let num: u64 = cleaned
+                    .parse()
+                    .map_err(|_| format!("pr expects a pull request number, got {arg:?}"))?;
+                cli.open_pr_number = Some(num);
+            } else {
+                cli.open_prs = true;
+            }
             cli.scope = DiffScope::WorkingTree;
         }
         Some("show") => {

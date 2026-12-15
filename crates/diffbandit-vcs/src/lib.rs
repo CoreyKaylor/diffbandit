@@ -5,6 +5,8 @@
 
 pub mod git;
 pub mod jj;
+pub mod json;
+pub mod pr;
 pub mod undo;
 
 use std::path::{Path, PathBuf};
@@ -12,6 +14,11 @@ use std::path::{Path, PathBuf};
 use diffbandit_diff::staging::{self, HunkStageState};
 use diffbandit_diff::{text, DiffOptions, Hunk};
 
+pub use pr::{
+    PrCheckItem, PrCheckState, PrComment, PrCommit, PrDetails, PrDiffScopeMode, PrDiffSide,
+    PrFileInfo, PrFileViewedState, PrFilter, PrReviewDecision, PrReviewEntry, PrReviewThread,
+    PrSummary, PrTimelineComment, ReviewEvent, StagedComment, StagedReview, SubmitReviewOutcome,
+};
 pub use undo::{UndoEntry, UndoStack, UndoTarget};
 
 /// Active version-control system.
