@@ -305,6 +305,35 @@ impl PrReviewSession {
         })
     }
 
+    /// Return all 1-based line numbers on `(path, side)` that have a visible
+    /// review thread or staged comment (used so unchanged-line folding keeps
+    /// reviewed lines unfolded).
+    pub fn commented_lines_for_file(&self, path: &str, side: PrDiffSide) -> Vec<usize> {
+        let mut out = Vec::new();
+        for t in &self.details.threads {
+            if t.path != path || t.side != side {
+                continue;
+            }
+            if t.is_resolved && self.hide_resolved_threads {
+                continue;
+            }
+            if let Some(line) = t.display_line() {
+                out.push(line);
+            }
+        }
+        for c in &self.staged.comments {
+            if c.path == path && c.side == side {
+                out.push(c.line);
+                if let Some(s) = c.start_line {
+                    out.push(s);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Return all threads and staged comments anchored at `(path, side, line)`.
     pub fn items_at_line(
         &self,

@@ -11,6 +11,82 @@ use diffbandit_gfx::{CellConnectorFrame, MinimapMark, Rgb};
 use crate::screen::{Rect, Screen, Style};
 use crate::theme::Theme;
 
+/// Shared fold command action (`za`, `zo`/`zO`, `zc`/`zC`, `zR`, `zM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldAction {
+    Toggle,
+    Open,
+    Close,
+    OpenAll,
+    CloseAll,
+}
+
+/// Format the fold banner text (matching `diffbandit.nvim`).
+pub fn fold_banner_text(count: usize) -> String {
+    let noun = if count == 1 { "line" } else { "lines" };
+    format!(" ··· {count} unchanged {noun} ···")
+}
+
+/// Paint one collapsed fold banner row across `code_rect`. Ignores `hscroll`
+/// so the summary stays readable even when horizontally scrolled.
+pub fn paint_fold_code_row(
+    screen: &mut Screen,
+    code_rect: Rect,
+    y: u16,
+    count: usize,
+    is_cursor: bool,
+    theme: &Theme,
+) {
+    let bg = if is_cursor {
+        theme.fold_bg.mix(theme.fg, 0.10)
+    } else {
+        theme.fold_bg
+    };
+    let fg = if is_cursor { theme.fg } else { theme.fold_fg };
+    let mut st = Style::default().fg(fg).bg(bg).italic();
+    if is_cursor {
+        st = st.bold();
+    }
+    screen.fill_rect(Rect::new(code_rect.x, y, code_rect.w, 1), st);
+    let label = fold_banner_text(count);
+    screen.put_str(code_rect.x, y, code_rect.w, &label, st);
+}
+
+/// Paint one collapsed fold line-number gutter cell (`···`).
+pub fn paint_fold_num_cell(
+    screen: &mut Screen,
+    num_rect: Rect,
+    y: u16,
+    is_cursor: bool,
+    theme: &Theme,
+) {
+    let bg = if is_cursor {
+        theme.fold_bg.mix(theme.fg, 0.10)
+    } else {
+        theme.fold_bg
+    };
+    let mut st = Style::default()
+        .fg(if is_cursor {
+            theme.warn
+        } else {
+            theme.fold_fg
+        })
+        .bg(bg);
+    if is_cursor {
+        st = st.bold();
+    }
+    let digits = (num_rect.w as usize).saturating_sub(2).max(1);
+    let glyph = if digits >= 3 {
+        "···"
+    } else if digits == 2 {
+        "··"
+    } else {
+        "·"
+    };
+    let text = format!(" {glyph:^digits$} ");
+    screen.put_str(num_rect.x, y, num_rect.w, &text, st);
+}
+
 #[inline]
 fn band_fill(kind: HunkKind, theme: &Theme) -> Rgb {
     match kind {

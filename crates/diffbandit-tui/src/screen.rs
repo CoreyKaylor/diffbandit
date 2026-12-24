@@ -138,6 +138,25 @@ impl Screen {
         }
     }
 
+    /// Recolor cells in `rect` at relative row `rel_row` whose background equals
+    /// `from_bg` to `to_bg` (preserves glyphs, Kitty placeholders, and active
+    /// connector/ribbon fills).
+    pub fn recolor_row_bg(&mut self, rect: Rect, rel_row: u16, from_bg: Rgb, to_bg: Rgb) {
+        if rel_row >= rect.h {
+            return;
+        }
+        let y = rect.y + rel_row;
+        if y >= self.height {
+            return;
+        }
+        for col in rect.x..(rect.x + rect.w).min(self.width) {
+            let idx = (y as usize) * (self.width as usize) + (col as usize);
+            if self.cells[idx].style.bg == Some(from_bg) {
+                self.cells[idx].style.bg = Some(to_bg);
+            }
+        }
+    }
+
     /// Write a UTF-8 string clipped to `max_cols`, returning columns written.
     pub fn put_str(&mut self, x: u16, y: u16, max_cols: u16, text: &str, style: Style) -> u16 {
         if y >= self.height || max_cols == 0 {

@@ -14,6 +14,7 @@
 //!   [`merge::build_regions`] / [`merge::plan_simple_resolutions`] — 3-way
 //!   merge model and IntelliJ "Resolve simple conflicts".
 
+pub mod fold;
 pub mod merge;
 pub mod myers;
 pub mod range;

@@ -35,6 +35,8 @@ pub struct CliArgs {
     pub wedge_style: WedgeStyle,
     pub colorspace: ColorspacePreference,
     pub cell_px: Option<CellSize>,
+    pub fold_unchanged: bool,
+    pub fold_context: usize,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -58,6 +60,17 @@ impl Default for CliArgs {
             Some("1" | "true") => WedgeStyle::CellFill,
             _ => WedgeStyle::Unicode,
         };
+        let fold_unchanged = matches!(
+            std::env::var("DIFFBANDIT_FOLD")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "on")
+        );
+        let fold_context = std::env::var("DIFFBANDIT_FOLD_CONTEXT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(3);
         Self {
             scope: DiffScope::WorkingTree,
             merge_files: None,
@@ -71,6 +84,8 @@ impl Default for CliArgs {
             wedge_style,
             colorspace: ColorspacePreference::Auto,
             cell_px: None,
+            fold_unchanged,
+            fold_context,
             show_help: false,
             show_version: false,
         }
@@ -102,6 +117,8 @@ OPTIONS:
   --cell-wedges      Use Powerline cell-fill diagonal wedges in cell mode
   --p3 | --srgb      Force Kitty image colorspace (default: auto)
   --cell-px WxH      Override measured terminal cell pixel size (e.g. 18x36)
+  --fold             Start in condensed view (fold unchanged lines outside hunks)
+  --fold-context N   Start folded with N context lines around each hunk (default 3)
   -h, --help         Show this help message
   -V, --version      Show version
 
@@ -124,7 +141,8 @@ KEYS (matching diffbandit.nvim):
     >>               Apply left hunk to right working-tree file
     Space            Stage / unstage active hunk (in diff) or file (in panel)
     C / L            Focus commit panel / focus log
-    gzp / gzk        Toggle panel / toggle Kitty ribbons vs cell renderer
+    gzp / gzk / gzf  Toggle panel / Kitty vs cells / fold unchanged lines
+    za/zo/zc/zR/zM   Toggle / open / close folds across panes (when folded)
     s                Toggle scroll-lock ON/OFF
     gf               Open file at cursor/hunk in $EDITOR
     E                Hand off live session to diffbandit.nvim (LSP editing)
@@ -173,6 +191,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             }
             "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
+            "--fold" | "--condensed" => cli.fold_unchanged = true,
+            "--fold-context" | "-U" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--fold-context requires a non-negative integer".to_string())?;
+                let ctx: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --fold-context value: {val}"))?;
+                cli.fold_context = ctx;
+                cli.fold_unchanged = true;
+            }
             "--cell-px" => {
                 let val = it
                     .next()

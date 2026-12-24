@@ -30,13 +30,14 @@ pub struct LineMatchSpan {
 }
 
 /// Snapshot of viewport + cursor state before opening `/` so `Esc` restores cleanly.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchOrigin {
     pub left_topline: usize,
     pub right_topline: usize,
     pub left_cursor: usize,
     pub right_cursor: usize,
     pub active_side_left: bool,
+    pub fold_states: Option<Vec<bool>>,
     pub merge_local_topline: usize,
     pub merge_result_topline: usize,
     pub merge_remote_topline: usize,
@@ -44,6 +45,7 @@ pub struct SearchOrigin {
     pub merge_result_cursor: usize,
     pub merge_remote_cursor: usize,
     pub merge_pane_idx: u8, // 0 = Local, 1 = Result, 2 = Remote
+    pub merge_fold_states: Option<Vec<bool>>,
 }
 
 type LineMatchMap = HashMap<(SearchPane, usize), Vec<(usize, usize, usize)>>;

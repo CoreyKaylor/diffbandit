@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use diffbandit_diff::fold::{self, FoldOptions, FoldRange, FoldTriple, RowEntry, RowMap};
 use diffbandit_diff::merge::{
     ConflictChoice, MergeConflictSlot, MergeDocument, SimpleResolveOptions,
 };
@@ -15,7 +16,9 @@ use diffbandit_gfx::{
     WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
 };
 
-use crate::cell_render::paint_cell_connector;
+use crate::cell_render::{
+    paint_cell_connector, paint_fold_code_row, paint_fold_num_cell, FoldAction,
+};
 use diffbandit_vcs::ConflictBlobs;
 
 use crate::screen::{Rect, Screen, Style};
@@ -65,6 +68,15 @@ pub struct MergeView {
     pub doc: MergeDocument,
     pub left_hunks: Vec<Hunk>,
     pub right_hunks: Vec<Hunk>,
+    pub left_display_hunks: Vec<Hunk>,
+    pub right_display_hunks: Vec<Hunk>,
+    pub fold_unchanged: bool,
+    pub fold_context: usize,
+    pub fold_groups: Vec<FoldTriple>,
+    pub fold_states: Vec<bool>,
+    pub local_row_map: RowMap,
+    pub result_row_map: RowMap,
+    pub remote_row_map: RowMap,
     pub local_tokens: Vec<Vec<TokenKind>>,
     pub result_tokens: Vec<Vec<TokenKind>>,
     pub remote_tokens: Vec<Vec<TokenKind>>,
@@ -124,8 +136,17 @@ impl MergeView {
             remote_label: blobs.remote_label,
             lang,
             doc,
+            left_display_hunks: left_hunks.clone(),
+            right_display_hunks: right_hunks.clone(),
             left_hunks,
             right_hunks,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            local_row_map: RowMap::identity(),
+            result_row_map: RowMap::identity(),
+            remote_row_map: RowMap::identity(),
             local_tokens,
             result_tokens,
             remote_tokens,
@@ -171,26 +192,320 @@ impl MergeView {
         }
     }
 
-    fn sync_derived(&mut self) {
-        self.left_hunks = self.doc.left_diff_hunks();
-        self.right_hunks = self.doc.right_diff_hunks();
-        self.left_base_paths = build_base_paths(&self.left_hunks);
-        self.right_base_paths = build_base_paths(&self.right_hunks);
+    fn fold_options(&self) -> FoldOptions {
+        FoldOptions {
+            context: self.fold_context,
+            min_lines: 3,
+        }
+    }
+
+    fn rebuild_fold_projection(&mut self) {
+        if self.fold_unchanged && !self.fold_groups.is_empty() {
+            self.local_row_map = RowMap::from_closed(
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id).copied().unwrap_or(true))
+                    .map(|g| (g.id, g.local)),
+            );
+            self.result_row_map = RowMap::from_closed(
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id).copied().unwrap_or(true))
+                    .map(|g| (g.id, g.result)),
+            );
+            self.remote_row_map = RowMap::from_closed(
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id).copied().unwrap_or(true))
+                    .map(|g| (g.id, g.remote)),
+            );
+        } else {
+            self.local_row_map = RowMap::identity();
+            self.result_row_map = RowMap::identity();
+            self.remote_row_map = RowMap::identity();
+        }
+        self.left_display_hunks =
+            fold::project_hunks(&self.left_hunks, &self.local_row_map, &self.result_row_map);
+        self.right_display_hunks =
+            fold::project_hunks(&self.right_hunks, &self.result_row_map, &self.remote_row_map);
+        self.left_base_paths = build_base_paths(&self.left_display_hunks);
+        self.right_base_paths = build_base_paths(&self.right_display_hunks);
         self.left_cell_core_w =
             pressure_core_width(&self.left_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
         self.right_cell_core_w =
             pressure_core_width(&self.right_base_paths, MIN_CONNECTOR_CORE_WIDTH, 9, Some(30));
-        self.result_tokens = syntax::highlight_document(&self.doc.result_lines, self.lang);
+        self.clamp_and_normalize();
+        self.invalidate_gfx();
+    }
+
+    fn clamp_and_normalize(&mut self) {
         let lmax = self.doc.local_lines.len().max(1);
         let rmax = self.doc.result_lines.len().max(1);
         let rrmax = self.doc.remote_lines.len().max(1);
-        self.local_cursor = self.local_cursor.clamp(1, lmax);
-        self.result_cursor = self.result_cursor.clamp(1, rmax);
-        self.remote_cursor = self.remote_cursor.clamp(1, rrmax);
-        self.local_topline = self.local_topline.clamp(1, lmax);
-        self.result_topline = self.result_topline.clamp(1, rmax);
-        self.remote_topline = self.remote_topline.clamp(1, rrmax);
-        self.invalidate_gfx();
+        self.local_cursor = self
+            .local_row_map
+            .normalize_line(self.local_cursor.clamp(1, lmax));
+        self.result_cursor = self
+            .result_row_map
+            .normalize_line(self.result_cursor.clamp(1, rmax));
+        self.remote_cursor = self
+            .remote_row_map
+            .normalize_line(self.remote_cursor.clamp(1, rrmax));
+        self.local_topline = self
+            .local_row_map
+            .normalize_line(self.local_topline.clamp(1, lmax));
+        self.result_topline = self
+            .result_row_map
+            .normalize_line(self.result_topline.clamp(1, rmax));
+        self.remote_topline = self
+            .remote_row_map
+            .normalize_line(self.remote_topline.clamp(1, rrmax));
+    }
+
+    fn recompute_folds(&mut self, preserve_open: bool, keep_cursor: bool) {
+        let open_res: Vec<FoldRange> =
+            if preserve_open && self.fold_unchanged && !self.fold_groups.is_empty() {
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id) == Some(&false))
+                    .map(|g| g.result)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+        if !self.fold_unchanged {
+            self.fold_groups.clear();
+            self.fold_states.clear();
+            self.rebuild_fold_projection();
+            return;
+        }
+
+        self.fold_groups = fold::compute_fold_triples(
+            &self.left_hunks,
+            &self.right_hunks,
+            self.doc.local_lines.len(),
+            self.doc.result_lines.len(),
+            self.doc.remote_lines.len(),
+            self.fold_options(),
+        );
+        let keep_res: Vec<usize> = if keep_cursor
+            && self.result_cursor >= 1
+            && self.result_cursor <= self.doc.result_lines.len()
+        {
+            vec![self.result_cursor]
+        } else {
+            Vec::new()
+        };
+        self.fold_states = fold::initial_triple_states(&self.fold_groups, &open_res, &keep_res);
+        self.rebuild_fold_projection();
+    }
+
+    fn active_screen_offset(&self) -> usize {
+        match self.active_pane {
+            MergePane::Local => self
+                .local_row_map
+                .line_to_row(self.local_cursor)
+                .saturating_sub(self.local_row_map.line_to_row(self.local_topline)),
+            MergePane::Result => self
+                .result_row_map
+                .line_to_row(self.result_cursor)
+                .saturating_sub(self.result_row_map.line_to_row(self.result_topline)),
+            MergePane::Remote => self
+                .remote_row_map
+                .line_to_row(self.remote_cursor)
+                .saturating_sub(self.remote_row_map.line_to_row(self.remote_topline)),
+        }
+    }
+
+    fn reanchor_after_fold_change(&mut self, screen_offset: usize) {
+        let rows = self.viewport_rows();
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
+        let l_max_top = l_total.saturating_sub(rows.saturating_sub(1)).max(1);
+        let r_max_top = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
+        let rr_max_top = rr_total.saturating_sub(rows.saturating_sub(1)).max(1);
+
+        let r_cur_row = match self.active_pane {
+            MergePane::Result => self.result_row_map.line_to_row(self.result_cursor),
+            MergePane::Local => {
+                let l_cur_row = self.local_row_map.line_to_row(self.local_cursor);
+                scroll::map_line(&self.left_display_hunks, l_cur_row as f64, true, r_total) as usize
+            }
+            MergePane::Remote => {
+                let rr_cur_row = self.remote_row_map.line_to_row(self.remote_cursor);
+                scroll::map_line(&self.right_display_hunks, rr_cur_row as f64, false, r_total)
+                    as usize
+            }
+        }
+        .clamp(1, r_total);
+
+        let l_cur_row =
+            (scroll::map_line(&self.left_display_hunks, r_cur_row as f64, false, l_total) as usize)
+                .clamp(1, l_total);
+        let rr_cur_row =
+            (scroll::map_line(&self.right_display_hunks, r_cur_row as f64, true, rr_total) as usize)
+                .clamp(1, rr_total);
+
+        self.result_topline = self
+            .result_row_map
+            .row_to_first_line(r_cur_row.saturating_sub(screen_offset).clamp(1, r_max_top));
+        self.local_topline = self
+            .local_row_map
+            .row_to_first_line(l_cur_row.saturating_sub(screen_offset).clamp(1, l_max_top));
+        self.remote_topline = self
+            .remote_row_map
+            .row_to_first_line(rr_cur_row.saturating_sub(screen_offset).clamp(1, rr_max_top));
+    }
+
+    pub fn set_fold(&mut self, enabled: bool, context: usize) -> String {
+        let offset = self.active_screen_offset();
+        self.fold_unchanged = enabled;
+        self.fold_context = context;
+        self.recompute_folds(false, false);
+        self.reanchor_after_fold_change(offset);
+        if self.fold_unchanged {
+            let closed = self.result_row_map.closed_count();
+            if closed > 0 {
+                let noun = if closed == 1 { "region" } else { "regions" };
+                format!(
+                    "Condensed view: ON ({closed} folded {noun}, context {})",
+                    self.fold_context
+                )
+            } else {
+                format!(
+                    "Condensed view: ON (no foldable regions, context {})",
+                    self.fold_context
+                )
+            }
+        } else {
+            "Condensed view: OFF".to_string()
+        }
+    }
+
+    pub fn cursor_is_on_closed_fold(&self) -> bool {
+        if !self.fold_unchanged {
+            return false;
+        }
+        match self.active_pane {
+            MergePane::Local => self.local_row_map.fold_at_line(self.local_cursor).is_some(),
+            MergePane::Result => self
+                .result_row_map
+                .fold_at_line(self.result_cursor)
+                .is_some(),
+            MergePane::Remote => self
+                .remote_row_map
+                .fold_at_line(self.remote_cursor)
+                .is_some(),
+        }
+    }
+
+    pub fn apply_fold_action(&mut self, action: FoldAction) -> Option<String> {
+        if !self.fold_unchanged || self.fold_groups.is_empty() {
+            return None;
+        }
+        let offset = self.active_screen_offset();
+        let mut changed = false;
+        let mut msg = None;
+
+        match action {
+            FoldAction::OpenAll => {
+                for st in &mut self.fold_states {
+                    if *st {
+                        *st = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    msg = Some("Opened all folds".to_string());
+                }
+            }
+            FoldAction::CloseAll => {
+                for st in &mut self.fold_states {
+                    if !*st {
+                        *st = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    msg = Some("Closed all folds".to_string());
+                }
+            }
+            FoldAction::Toggle | FoldAction::Open | FoldAction::Close => {
+                let target_id = self.fold_groups.iter().find_map(|g| {
+                    let hit = match self.active_pane {
+                        MergePane::Local => g.local.contains(self.local_cursor),
+                        MergePane::Result => g.result.contains(self.result_cursor),
+                        MergePane::Remote => g.remote.contains(self.remote_cursor),
+                    };
+                    hit.then_some(g.id)
+                });
+                if let Some(id) = target_id {
+                    let cur = self.fold_states.get(id).copied().unwrap_or(true);
+                    let next = match action {
+                        FoldAction::Toggle => !cur,
+                        FoldAction::Open => false,
+                        FoldAction::Close => true,
+                        _ => cur,
+                    };
+                    if next != cur {
+                        self.fold_states[id] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.rebuild_fold_projection();
+            self.reanchor_after_fold_change(offset);
+        }
+        msg
+    }
+
+    pub fn restore_fold_states(&mut self, states: Vec<bool>) {
+        if self.fold_unchanged && states.len() == self.fold_states.len() {
+            self.fold_states = states;
+            self.rebuild_fold_projection();
+        }
+    }
+
+    fn ensure_pane_line_unfolded(&mut self, pane: MergePane, line: usize) -> bool {
+        if !self.fold_unchanged || self.fold_groups.is_empty() {
+            return false;
+        }
+        let target_id = self.fold_groups.iter().find_map(|g| {
+            let r = match pane {
+                MergePane::Local => g.local,
+                MergePane::Result => g.result,
+                MergePane::Remote => g.remote,
+            };
+            (r.contains(line) && self.fold_states.get(g.id).copied().unwrap_or(true))
+                .then_some(g.id)
+        });
+        if let Some(id) = target_id {
+            self.fold_states[id] = false;
+            self.rebuild_fold_projection();
+            return true;
+        }
+        false
+    }
+
+    fn sync_derived(&mut self) {
+        self.left_hunks = self.doc.left_diff_hunks();
+        self.right_hunks = self.doc.right_diff_hunks();
+        self.result_tokens = syntax::highlight_document(&self.doc.result_lines, self.lang);
+        self.recompute_folds(true, true);
     }
 
     pub fn viewport_rows(&self) -> usize {
@@ -288,29 +603,54 @@ impl MergeView {
 
     fn ensure_cursor_visible(&mut self) {
         let rows = self.viewport_rows();
-        let rmax = self.doc.result_lines.len().max(1);
-        let lmax = self.doc.local_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
         let scrolloff = 5usize.min(rows / 3);
-        let old_top = self.result_topline;
-        let max_top = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        let old_top_row = self.result_row_map.line_to_row(self.result_topline);
+        let cur_row = self.result_row_map.line_to_row(self.result_cursor);
+        let max_top = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
 
-        let mut new_top = old_top.clamp(1, max_top);
-        if self.result_cursor < new_top + scrolloff {
-            new_top = self.result_cursor.saturating_sub(scrolloff).max(1);
-        } else if self.result_cursor + scrolloff >= new_top + rows {
-            new_top = (self.result_cursor + scrolloff + 1)
+        let mut new_top_row = old_top_row.clamp(1, max_top);
+        if cur_row < new_top_row + scrolloff {
+            new_top_row = cur_row.saturating_sub(scrolloff).max(1);
+        } else if cur_row + scrolloff >= new_top_row + rows {
+            new_top_row = (cur_row + scrolloff + 1)
                 .saturating_sub(rows)
                 .clamp(1, max_top);
         }
 
-        if new_top != old_top {
-            self.result_topline = new_top;
-            let dl = scroll::locked_delta(&self.left_hunks, old_top, new_top, false, lmax);
-            let dr = scroll::locked_delta(&self.right_hunks, old_top, new_top, true, rrmax);
-            self.local_topline = (self.local_topline as isize + dl).clamp(1, lmax as isize) as usize;
-            self.remote_topline =
-                (self.remote_topline as isize + dr).clamp(1, rrmax as isize) as usize;
+        if new_top_row != old_top_row {
+            self.result_topline = self.result_row_map.row_to_first_line(new_top_row);
+            let dl = scroll::locked_delta(
+                &self.left_display_hunks,
+                old_top_row,
+                new_top_row,
+                false,
+                l_total,
+            );
+            let dr = scroll::locked_delta(
+                &self.right_display_hunks,
+                old_top_row,
+                new_top_row,
+                true,
+                rr_total,
+            );
+            let l_top_row = self.local_row_map.line_to_row(self.local_topline);
+            let rr_top_row = self.remote_row_map.line_to_row(self.remote_topline);
+            let new_l_row = (l_top_row as isize + dl).clamp(1, l_total as isize) as usize;
+            let new_rr_row = (rr_top_row as isize + dr).clamp(1, rr_total as isize) as usize;
+            self.local_topline = self.local_row_map.row_to_first_line(new_l_row);
+            self.remote_topline = self.remote_row_map.row_to_first_line(new_rr_row);
         }
     }
 
@@ -325,31 +665,54 @@ impl MergeView {
         self.current_slot = idx;
         let ctx = 3usize.min(rows / 4);
         let rmax = self.doc.result_lines.len().max(1);
-        let lmax = self.doc.local_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
-
         let r_line = slot.result_start.clamp(1, rmax);
-        self.result_cursor = r_line;
-        let l_line = scroll::map_line(&self.left_hunks, r_line as f64, false, lmax) as usize;
-        let rr_line = scroll::map_line(&self.right_hunks, r_line as f64, true, rrmax) as usize;
-        self.local_cursor = l_line.clamp(1, lmax);
-        self.remote_cursor = rr_line.clamp(1, rrmax);
+        self.ensure_pane_line_unfolded(MergePane::Result, r_line);
+
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
+
+        self.result_cursor = self.result_row_map.normalize_line(r_line);
+        let r_row = self.result_row_map.line_to_row(self.result_cursor);
+        let l_row =
+            (scroll::map_line(&self.left_display_hunks, r_row as f64, false, l_total) as usize)
+                .clamp(1, l_total);
+        let rr_row =
+            (scroll::map_line(&self.right_display_hunks, r_row as f64, true, rr_total) as usize)
+                .clamp(1, rr_total);
+        self.local_cursor = self.local_row_map.row_to_first_line(l_row);
+        self.remote_cursor = self.remote_row_map.row_to_first_line(rr_row);
 
         // If the target conflict is already comfortably inside the viewport,
         // keep all three toplines steady so navigation feels fluid instead of jumpy!
-        let comfy_top = self.result_topline + 2;
-        let comfy_bot = self.result_topline + rows.saturating_sub(4);
-        if !force_align && r_line >= comfy_top && r_line <= comfy_bot {
+        let cur_top_row = self.result_row_map.line_to_row(self.result_topline);
+        let comfy_top = cur_top_row + 2;
+        let comfy_bot = cur_top_row + rows.saturating_sub(4);
+        if !force_align && r_row >= comfy_top && r_row <= comfy_bot {
             return;
         }
 
-        let max_top = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        self.result_topline = r_line.saturating_sub(ctx).clamp(1, max_top);
-
-        let l_max_top = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        let r_max_top = rrmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        self.local_topline = l_line.saturating_sub(ctx).clamp(1, l_max_top);
-        self.remote_topline = rr_line.saturating_sub(ctx).clamp(1, r_max_top);
+        let max_top = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
+        let l_max_top = l_total.saturating_sub(rows.saturating_sub(1)).max(1);
+        let rr_max_top = rr_total.saturating_sub(rows.saturating_sub(1)).max(1);
+        self.result_topline = self
+            .result_row_map
+            .row_to_first_line(r_row.saturating_sub(ctx).clamp(1, max_top));
+        self.local_topline = self
+            .local_row_map
+            .row_to_first_line(l_row.saturating_sub(ctx).clamp(1, l_max_top));
+        self.remote_topline = self
+            .remote_row_map
+            .row_to_first_line(rr_row.saturating_sub(ctx).clamp(1, rr_max_top));
     }
 
     fn step_side_hunk(&mut self, is_left: bool, forward: bool) -> String {
@@ -756,105 +1119,169 @@ impl MergeView {
     fn ensure_active_cursor_visible(&mut self) {
         let rows = self.viewport_rows();
         let scrolloff = 5usize.min(rows / 3);
-        let lmax = self.doc.local_lines.len().max(1);
-        let rmax = self.doc.result_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
 
         match self.active_pane {
             MergePane::Result => self.ensure_cursor_visible(),
             MergePane::Local => {
-                let max_top = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
-                let old_top = self.local_topline.clamp(1, max_top);
-                let mut new_top = old_top;
-                if self.local_cursor < new_top + scrolloff {
-                    new_top = self.local_cursor.saturating_sub(scrolloff).max(1);
-                } else if self.local_cursor + scrolloff >= new_top + rows {
-                    new_top = (self.local_cursor + scrolloff + 1)
+                let max_top = l_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let old_top_row = self.local_row_map.line_to_row(self.local_topline).clamp(1, max_top);
+                let cur_row = self.local_row_map.line_to_row(self.local_cursor);
+                let mut new_top_row = old_top_row;
+                if cur_row < new_top_row + scrolloff {
+                    new_top_row = cur_row.saturating_sub(scrolloff).max(1);
+                } else if cur_row + scrolloff >= new_top_row + rows {
+                    new_top_row = (cur_row + scrolloff + 1)
                         .saturating_sub(rows)
                         .clamp(1, max_top);
                 }
-                if new_top != old_top {
-                    self.local_topline = new_top;
-                    let dr = scroll::locked_delta(&self.left_hunks, old_top, new_top, true, rmax);
-                    let old_r = self.result_topline;
-                    let new_r = (old_r as isize + dr).clamp(1, rmax as isize) as usize;
-                    self.result_topline = new_r;
-                    let drr = scroll::locked_delta(&self.right_hunks, old_r, new_r, true, rrmax);
-                    self.remote_topline =
-                        (self.remote_topline as isize + drr).clamp(1, rrmax as isize) as usize;
+                if new_top_row != old_top_row {
+                    self.local_topline = self.local_row_map.row_to_first_line(new_top_row);
+                    let dr = scroll::locked_delta(
+                        &self.left_display_hunks,
+                        old_top_row,
+                        new_top_row,
+                        true,
+                        r_total,
+                    );
+                    let old_r_row = self.result_row_map.line_to_row(self.result_topline);
+                    let new_r_row = (old_r_row as isize + dr).clamp(1, r_total as isize) as usize;
+                    self.result_topline = self.result_row_map.row_to_first_line(new_r_row);
+                    let drr = scroll::locked_delta(
+                        &self.right_display_hunks,
+                        old_r_row,
+                        new_r_row,
+                        true,
+                        rr_total,
+                    );
+                    let old_rr_row = self.remote_row_map.line_to_row(self.remote_topline);
+                    let new_rr_row =
+                        (old_rr_row as isize + drr).clamp(1, rr_total as isize) as usize;
+                    self.remote_topline = self.remote_row_map.row_to_first_line(new_rr_row);
                 }
             }
             MergePane::Remote => {
-                let max_top = rrmax.saturating_sub(rows.saturating_sub(1)).max(1);
-                let old_top = self.remote_topline.clamp(1, max_top);
-                let mut new_top = old_top;
-                if self.remote_cursor < new_top + scrolloff {
-                    new_top = self.remote_cursor.saturating_sub(scrolloff).max(1);
-                } else if self.remote_cursor + scrolloff >= new_top + rows {
-                    new_top = (self.remote_cursor + scrolloff + 1)
+                let max_top = rr_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let old_top_row = self
+                    .remote_row_map
+                    .line_to_row(self.remote_topline)
+                    .clamp(1, max_top);
+                let cur_row = self.remote_row_map.line_to_row(self.remote_cursor);
+                let mut new_top_row = old_top_row;
+                if cur_row < new_top_row + scrolloff {
+                    new_top_row = cur_row.saturating_sub(scrolloff).max(1);
+                } else if cur_row + scrolloff >= new_top_row + rows {
+                    new_top_row = (cur_row + scrolloff + 1)
                         .saturating_sub(rows)
                         .clamp(1, max_top);
                 }
-                if new_top != old_top {
-                    self.remote_topline = new_top;
-                    let dr = scroll::locked_delta(&self.right_hunks, old_top, new_top, false, rmax);
-                    let old_r = self.result_topline;
-                    let new_r = (old_r as isize + dr).clamp(1, rmax as isize) as usize;
-                    self.result_topline = new_r;
-                    let dl = scroll::locked_delta(&self.left_hunks, old_r, new_r, false, lmax);
-                    self.local_topline =
-                        (self.local_topline as isize + dl).clamp(1, lmax as isize) as usize;
+                if new_top_row != old_top_row {
+                    self.remote_topline = self.remote_row_map.row_to_first_line(new_top_row);
+                    let dr = scroll::locked_delta(
+                        &self.right_display_hunks,
+                        old_top_row,
+                        new_top_row,
+                        false,
+                        r_total,
+                    );
+                    let old_r_row = self.result_row_map.line_to_row(self.result_topline);
+                    let new_r_row = (old_r_row as isize + dr).clamp(1, r_total as isize) as usize;
+                    self.result_topline = self.result_row_map.row_to_first_line(new_r_row);
+                    let dl = scroll::locked_delta(
+                        &self.left_display_hunks,
+                        old_r_row,
+                        new_r_row,
+                        false,
+                        l_total,
+                    );
+                    let old_l_row = self.local_row_map.line_to_row(self.local_topline);
+                    let new_l_row = (old_l_row as isize + dl).clamp(1, l_total as isize) as usize;
+                    self.local_topline = self.local_row_map.row_to_first_line(new_l_row);
                 }
             }
         }
     }
 
-    /// Move the active pane's cursor smoothly by `delta` lines with scrolloff.
+    /// Move the active pane's cursor smoothly by `delta` display rows with scrolloff.
     pub fn move_cursor(&mut self, delta: isize) {
-        let lmax = self.doc.local_lines.len().max(1);
-        let rmax = self.doc.result_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
         match self.active_pane {
             MergePane::Local => {
-                self.local_cursor =
-                    (self.local_cursor as isize + delta).clamp(1, lmax as isize) as usize;
+                let cur_row = self.local_row_map.line_to_row(self.local_cursor);
+                let next_row = (cur_row as isize + delta).clamp(1, l_total as isize) as usize;
+                self.local_cursor = self.local_row_map.row_to_first_line(next_row);
                 self.ensure_active_cursor_visible();
-                self.result_cursor =
-                    scroll::map_line(&self.left_hunks, self.local_cursor as f64, true, rmax)
-                        as usize;
+                let mapped_r =
+                    (scroll::map_line(&self.left_display_hunks, next_row as f64, true, r_total)
+                        as usize)
+                        .clamp(1, r_total);
+                self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
                 self.sync_slot_from_cursor();
             }
             MergePane::Result => {
-                self.result_cursor =
-                    (self.result_cursor as isize + delta).clamp(1, rmax as isize) as usize;
+                let cur_row = self.result_row_map.line_to_row(self.result_cursor);
+                let next_row = (cur_row as isize + delta).clamp(1, r_total as isize) as usize;
+                self.result_cursor = self.result_row_map.row_to_first_line(next_row);
                 self.ensure_cursor_visible();
                 self.sync_slot_from_cursor();
             }
             MergePane::Remote => {
-                self.remote_cursor =
-                    (self.remote_cursor as isize + delta).clamp(1, rrmax as isize) as usize;
+                let cur_row = self.remote_row_map.line_to_row(self.remote_cursor);
+                let next_row = (cur_row as isize + delta).clamp(1, rr_total as isize) as usize;
+                self.remote_cursor = self.remote_row_map.row_to_first_line(next_row);
                 self.ensure_active_cursor_visible();
-                self.result_cursor =
-                    scroll::map_line(&self.right_hunks, self.remote_cursor as f64, false, rmax)
-                        as usize;
+                let mapped_r =
+                    (scroll::map_line(&self.right_display_hunks, next_row as f64, false, r_total)
+                        as usize)
+                        .clamp(1, r_total);
+                self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
                 self.sync_slot_from_cursor();
             }
         }
     }
 
     /// Click a line in any of the 3 panes (or click a bezier ribbon in either gutter)
-    /// to focus that pane and place the cursor directly on that line/hunk.
+    /// to focus that pane and place the cursor directly on that line/fold/hunk.
     pub fn click_at(&mut self, col: u16, row: u16) -> bool {
         let lmax = self.doc.local_lines.len().max(1);
         let rmax = self.doc.result_lines.len().max(1);
         let rrmax = self.doc.remote_lines.len().max(1);
+        let l_total = self.local_row_map.total_rows(lmax).max(1);
+        let r_total = self.result_row_map.total_rows(rmax).max(1);
+        let rr_total = self.remote_row_map.total_rows(rrmax).max(1);
 
         if self.layout.local_code.contains(col, row) || self.layout.local_nums.contains(col, row) {
             self.active_pane = MergePane::Local;
-            let clicked = self.local_topline + (row - self.layout.local_code.y) as usize;
-            self.local_cursor = clicked.clamp(1, lmax);
-            self.result_cursor =
-                scroll::map_line(&self.left_hunks, self.local_cursor as f64, true, rmax) as usize;
+            let top_row = self.local_row_map.line_to_row(self.local_topline);
+            let clicked_row = (top_row + (row - self.layout.local_code.y) as usize).clamp(1, l_total);
+            self.local_cursor = self.local_row_map.row_to_first_line(clicked_row);
+            let mapped_r =
+                (scroll::map_line(&self.left_display_hunks, clicked_row as f64, true, r_total)
+                    as usize)
+                    .clamp(1, r_total);
+            self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
             self.sync_slot_from_cursor();
             return true;
         }
@@ -863,19 +1290,25 @@ impl MergeView {
             || self.layout.result_right_nums.contains(col, row)
         {
             self.active_pane = MergePane::Result;
-            let clicked = self.result_topline + (row - self.layout.result_code.y) as usize;
-            self.result_cursor = clicked.clamp(1, rmax);
+            let top_row = self.result_row_map.line_to_row(self.result_topline);
+            let clicked_row =
+                (top_row + (row - self.layout.result_code.y) as usize).clamp(1, r_total);
+            self.result_cursor = self.result_row_map.row_to_first_line(clicked_row);
             self.sync_slot_from_cursor();
             return true;
         }
         if self.layout.remote_code.contains(col, row) || self.layout.remote_nums.contains(col, row)
         {
             self.active_pane = MergePane::Remote;
-            let clicked = self.remote_topline + (row - self.layout.remote_code.y) as usize;
-            self.remote_cursor = clicked.clamp(1, rrmax);
-            self.result_cursor =
-                scroll::map_line(&self.right_hunks, self.remote_cursor as f64, false, rmax)
-                    as usize;
+            let top_row = self.remote_row_map.line_to_row(self.remote_topline);
+            let clicked_row =
+                (top_row + (row - self.layout.remote_code.y) as usize).clamp(1, rr_total);
+            self.remote_cursor = self.remote_row_map.row_to_first_line(clicked_row);
+            let mapped_r =
+                (scroll::map_line(&self.right_display_hunks, clicked_row as f64, false, r_total)
+                    as usize)
+                    .clamp(1, r_total);
+            self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
             self.sync_slot_from_cursor();
             return true;
         }
@@ -889,8 +1322,12 @@ impl MergeView {
             {
                 if let Some(h) = self.left_hunks.get(rib.chunk.saturating_sub(1)) {
                     self.active_pane = MergePane::Local;
-                    self.local_cursor = h.left.start.clamp(1, lmax);
-                    self.result_cursor = h.right.start.clamp(1, rmax);
+                    self.local_cursor = self
+                        .local_row_map
+                        .normalize_line(h.left.start.clamp(1, lmax));
+                    self.result_cursor = self
+                        .result_row_map
+                        .normalize_line(h.right.start.clamp(1, rmax));
                     self.sync_slot_from_cursor();
                     return true;
                 }
@@ -906,8 +1343,12 @@ impl MergeView {
             {
                 if let Some(h) = self.right_hunks.get(rib.chunk.saturating_sub(1)) {
                     self.active_pane = MergePane::Remote;
-                    self.remote_cursor = h.right.start.clamp(1, rrmax);
-                    self.result_cursor = h.left.start.clamp(1, rmax);
+                    self.remote_cursor = self
+                        .remote_row_map
+                        .normalize_line(h.right.start.clamp(1, rrmax));
+                    self.result_cursor = self
+                        .result_row_map
+                        .normalize_line(h.left.start.clamp(1, rmax));
                     self.sync_slot_from_cursor();
                     return true;
                 }
@@ -918,21 +1359,49 @@ impl MergeView {
 
     pub fn scroll(&mut self, delta: isize) {
         let rows = self.viewport_rows();
-        let rmax = self.doc.result_lines.len().max(1);
-        let lmax = self.doc.local_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
-        let max_top = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
+        let max_top = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
 
-        let old_top = self.result_topline;
-        let new_top = (old_top as isize + delta).clamp(1, max_top as isize) as usize;
-        self.result_topline = new_top;
-        self.result_cursor = (self.result_cursor as isize + delta).clamp(1, rmax as isize) as usize;
+        let old_top_row = self.result_row_map.line_to_row(self.result_topline);
+        let new_top_row = (old_top_row as isize + delta).clamp(1, max_top as isize) as usize;
+        let old_cur_row = self.result_row_map.line_to_row(self.result_cursor);
+        let new_cur_row = (old_cur_row as isize + delta).clamp(1, r_total as isize) as usize;
+        self.result_topline = self.result_row_map.row_to_first_line(new_top_row);
+        self.result_cursor = self.result_row_map.row_to_first_line(new_cur_row);
 
-        let dl = scroll::locked_delta(&self.left_hunks, old_top, new_top, false, lmax);
-        let dr = scroll::locked_delta(&self.right_hunks, old_top, new_top, true, rrmax);
-        self.local_topline = (self.local_topline as isize + dl).clamp(1, lmax as isize) as usize;
-        self.remote_topline =
-            (self.remote_topline as isize + dr).clamp(1, rrmax as isize) as usize;
+        let dl = scroll::locked_delta(
+            &self.left_display_hunks,
+            old_top_row,
+            new_top_row,
+            false,
+            l_total,
+        );
+        let dr = scroll::locked_delta(
+            &self.right_display_hunks,
+            old_top_row,
+            new_top_row,
+            true,
+            rr_total,
+        );
+        let old_l_row = self.local_row_map.line_to_row(self.local_topline);
+        let old_rr_row = self.remote_row_map.line_to_row(self.remote_topline);
+        self.local_topline = self
+            .local_row_map
+            .row_to_first_line((old_l_row as isize + dl).clamp(1, l_total as isize) as usize);
+        self.remote_topline = self
+            .remote_row_map
+            .row_to_first_line((old_rr_row as isize + dr).clamp(1, rr_total as isize) as usize);
         self.sync_slot_from_cursor();
     }
 
@@ -940,18 +1409,37 @@ impl MergeView {
         self.local_topline = 1;
         self.result_topline = 1;
         self.remote_topline = 1;
+        self.local_cursor = 1;
         self.result_cursor = 1;
+        self.remote_cursor = 1;
     }
 
     pub fn align_bottom(&mut self) {
         let rows = self.viewport_rows();
-        let lmax = self.doc.local_lines.len().max(1);
-        let rmax = self.doc.result_lines.len().max(1);
-        let rrmax = self.doc.remote_lines.len().max(1);
-        self.result_cursor = rmax;
-        self.local_topline = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        self.result_topline = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        self.remote_topline = rrmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        let l_total = self
+            .local_row_map
+            .total_rows(self.doc.local_lines.len())
+            .max(1);
+        let r_total = self
+            .result_row_map
+            .total_rows(self.doc.result_lines.len())
+            .max(1);
+        let rr_total = self
+            .remote_row_map
+            .total_rows(self.doc.remote_lines.len())
+            .max(1);
+        self.local_cursor = self.local_row_map.row_to_first_line(l_total);
+        self.result_cursor = self.result_row_map.row_to_first_line(r_total);
+        self.remote_cursor = self.remote_row_map.row_to_first_line(rr_total);
+        self.local_topline = self
+            .local_row_map
+            .row_to_first_line(l_total.saturating_sub(rows.saturating_sub(1)).max(1));
+        self.result_topline = self
+            .result_row_map
+            .row_to_first_line(r_total.saturating_sub(rows.saturating_sub(1)).max(1));
+        self.remote_topline = self
+            .remote_row_map
+            .row_to_first_line(rr_total.saturating_sub(rows.saturating_sub(1)).max(1));
     }
 
     pub fn jump_to_match(&mut self, m: SearchMatch) {
@@ -961,25 +1449,39 @@ impl MergeView {
         match m.pane {
             SearchPane::MergeLocal => {
                 self.active_pane = MergePane::Local;
-                self.local_cursor = m.line.clamp(1, lmax);
-                self.result_cursor =
-                    scroll::map_line(&self.left_hunks, self.local_cursor as f64, true, rmax)
-                        as usize;
+                let target = m.line.clamp(1, lmax);
+                self.ensure_pane_line_unfolded(MergePane::Local, target);
+                self.local_cursor = target;
+                let l_row = self.local_row_map.line_to_row(target);
+                let r_total = self.result_row_map.total_rows(rmax).max(1);
+                let mapped_r =
+                    (scroll::map_line(&self.left_display_hunks, l_row as f64, true, r_total)
+                        as usize)
+                        .clamp(1, r_total);
+                self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
                 self.sync_slot_from_cursor();
                 self.ensure_active_cursor_visible();
             }
             SearchPane::MergeRemote => {
                 self.active_pane = MergePane::Remote;
-                self.remote_cursor = m.line.clamp(1, rrmax);
-                self.result_cursor =
-                    scroll::map_line(&self.right_hunks, self.remote_cursor as f64, false, rmax)
-                        as usize;
+                let target = m.line.clamp(1, rrmax);
+                self.ensure_pane_line_unfolded(MergePane::Remote, target);
+                self.remote_cursor = target;
+                let rr_row = self.remote_row_map.line_to_row(target);
+                let r_total = self.result_row_map.total_rows(rmax).max(1);
+                let mapped_r =
+                    (scroll::map_line(&self.right_display_hunks, rr_row as f64, false, r_total)
+                        as usize)
+                        .clamp(1, r_total);
+                self.result_cursor = self.result_row_map.row_to_first_line(mapped_r);
                 self.sync_slot_from_cursor();
                 self.ensure_active_cursor_visible();
             }
             _ => {
                 self.active_pane = MergePane::Result;
-                self.result_cursor = m.line.clamp(1, rmax);
+                let target = m.line.clamp(1, rmax);
+                self.ensure_pane_line_unfolded(MergePane::Result, target);
+                self.result_cursor = target;
                 self.sync_slot_from_cursor();
                 self.ensure_cursor_visible();
             }
@@ -1146,6 +1648,7 @@ impl MergeView {
             &self.doc.local_lines,
             &self.local_tokens,
             self.local_topline,
+            &self.local_row_map,
             &self.left_hunks,
             true,
             (self.active_pane == MergePane::Local).then_some(self.local_cursor),
@@ -1162,6 +1665,7 @@ impl MergeView {
             &self.doc.remote_lines,
             &self.remote_tokens,
             self.remote_topline,
+            &self.remote_row_map,
             &self.right_hunks,
             false,
             (self.active_pane == MergePane::Remote).then_some(self.remote_cursor),
@@ -1205,22 +1709,25 @@ impl MergeView {
         });
 
         // Render dual bezier connectors (`LOCAL -> RESULT` and `RESULT -> REMOTE`).
+        let local_top_row = self.local_row_map.line_to_row(self.local_topline);
+        let result_top_row = self.result_row_map.line_to_row(self.result_topline);
+        let remote_top_row = self.remote_row_map.line_to_row(self.remote_topline);
         let left_vp = Viewport {
-            left_topline: self.local_topline as f64,
-            right_topline: self.result_topline as f64,
+            left_topline: local_top_row as f64,
+            right_topline: result_top_row as f64,
             rows,
             active_chunk: active_left_chunk,
             mirror: false,
         };
         let right_vp = Viewport {
-            left_topline: self.result_topline as f64,
-            right_topline: self.remote_topline as f64,
+            left_topline: result_top_row as f64,
+            right_topline: remote_top_row as f64,
             rows,
             active_chunk: active_right_chunk,
             mirror: false,
         };
-        let left_ribbons = ribbons_from_hunks(&self.left_hunks, left_vp);
-        let mut right_ribbons = ribbons_from_hunks(&self.right_hunks, right_vp);
+        let left_ribbons = ribbons_from_hunks(&self.left_display_hunks, left_vp);
+        let mut right_ribbons = ribbons_from_hunks(&self.right_display_hunks, right_vp);
         // Mirror Add <-> Delete on the right connector so LOCAL -> RESULT and
         // RESULT <- REMOTE use identical symmetrical colors (matching diffbandit.nvim).
         for r in &mut right_ribbons {
@@ -1257,7 +1764,7 @@ impl MergeView {
         } else {
             let left_core = (self.layout.left_gutter.w as usize).saturating_sub(2).max(1);
             let mut left_spec =
-                CellConnectorSpec::new(self.local_topline, self.result_topline, rows, left_core);
+                CellConnectorSpec::new(local_top_row, result_top_row, rows, left_core);
             left_spec.active_chunk = active_left_chunk;
             left_spec.wedge_style = wedge_style;
             let left_frame = render_cell_connector_from_paths(&self.left_base_paths, &left_spec);
@@ -1267,13 +1774,47 @@ impl MergeView {
                 .saturating_sub(2)
                 .max(1);
             let mut right_spec =
-                CellConnectorSpec::new(self.result_topline, self.remote_topline, rows, right_core);
+                CellConnectorSpec::new(result_top_row, remote_top_row, rows, right_core);
             right_spec.active_chunk = active_right_chunk;
             right_spec.mirror_colors = true;
             right_spec.wedge_style = wedge_style;
             let right_frame =
                 render_cell_connector_from_paths(&self.right_base_paths, &right_spec);
             paint_cell_connector(screen, self.layout.right_gutter, &right_frame, theme);
+        }
+
+        // Seamless fold band across both gutters on aligned closed fold rows.
+        if !self.result_row_map.is_identity() {
+            for row in 0..rows {
+                let res_fold = matches!(
+                    self.result_row_map.row_to_entry(result_top_row + row),
+                    RowEntry::Fold { .. }
+                );
+                if res_fold {
+                    if matches!(
+                        self.local_row_map.row_to_entry(local_top_row + row),
+                        RowEntry::Fold { .. }
+                    ) {
+                        screen.recolor_row_bg(
+                            self.layout.left_gutter,
+                            row as u16,
+                            theme.bg,
+                            theme.fold_bg,
+                        );
+                    }
+                    if matches!(
+                        self.remote_row_map.row_to_entry(remote_top_row + row),
+                        RowEntry::Fold { .. }
+                    ) {
+                        screen.recolor_row_bg(
+                            self.layout.right_gutter,
+                            row as u16,
+                            theme.bg,
+                            theme.fold_bg,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1287,6 +1828,7 @@ impl MergeView {
         lines: &[String],
         tokens: &[Vec<TokenKind>],
         topline: usize,
+        row_map: &RowMap,
         hunks: &[Hunk],
         use_left_side: bool,
         cursor_line: Option<usize>,
@@ -1294,9 +1836,23 @@ impl MergeView {
         search: &SearchState,
         theme: &Theme,
     ) {
+        let top_row = row_map.line_to_row(topline);
         for row in 0..(code_rect.h as usize) {
-            let line_num = topline + row;
             let y = code_rect.y + row as u16;
+            let line_num = match row_map.row_to_entry(top_row + row) {
+                RowEntry::Fold { start, count, .. } => {
+                    let is_cursor = cursor_line == Some(start);
+                    if let Some(nr) = right_num_rect {
+                        paint_fold_num_cell(screen, nr, y, is_cursor, theme);
+                    }
+                    if let Some(nr) = left_num_rect {
+                        paint_fold_num_cell(screen, nr, y, is_cursor, theme);
+                    }
+                    paint_fold_code_row(screen, code_rect, y, count, is_cursor, theme);
+                    continue;
+                }
+                RowEntry::Line(ln) => ln,
+            };
             let Some(line) = lines.get(line_num - 1) else {
                 screen.fill_rect(
                     Rect::new(code_rect.x, y, code_rect.w, 1),
@@ -1424,10 +1980,21 @@ impl MergeView {
         let code_rect = self.layout.result_code;
         let lnum = self.layout.result_left_nums;
         let rnum = self.layout.result_right_nums;
+        let top_row = self.result_row_map.line_to_row(self.result_topline);
 
         for row in 0..(code_rect.h as usize) {
-            let line_num = self.result_topline + row;
             let y = code_rect.y + row as u16;
+            let line_num = match self.result_row_map.row_to_entry(top_row + row) {
+                RowEntry::Fold { start, count, .. } => {
+                    let is_cursor =
+                        self.active_pane == MergePane::Result && start == self.result_cursor;
+                    paint_fold_num_cell(screen, lnum, y, is_cursor, theme);
+                    paint_fold_num_cell(screen, rnum, y, is_cursor, theme);
+                    paint_fold_code_row(screen, code_rect, y, count, is_cursor, theme);
+                    continue;
+                }
+                RowEntry::Line(ln) => ln,
+            };
             let Some(line) = self.doc.result_lines.get(line_num - 1) else {
                 screen.fill_rect(
                     Rect::new(code_rect.x, y, code_rect.w, 1),

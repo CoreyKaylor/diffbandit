@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use diffbandit_diff::fold::{self, FoldOptions, FoldPair, FoldRange, RowEntry, RowMap};
 use diffbandit_diff::staging::HunkStageState;
 use diffbandit_diff::{compute_hunks, text, DiffOptions, Hunk, HunkKind};
 use diffbandit_gfx::kitty::{self, TransmitOptions};
@@ -27,7 +28,9 @@ use diffbandit_vcs::{
 };
 
 use crate::branches_view::{BranchFocus, BranchesView};
-use crate::cell_render::{paint_cell_connector, paint_cell_minimap};
+use crate::cell_render::{
+    paint_cell_connector, paint_cell_minimap, paint_fold_code_row, paint_fold_num_cell, FoldAction,
+};
 use crate::cli::CliArgs;
 use crate::fuzzy::FilterBar;
 use crate::log_view::{LogFocus, LogView};
@@ -114,7 +117,13 @@ enum BoundaryDir {
 #[derive(Debug, Clone)]
 pub enum ExternalAction {
     OpenEditor { path: PathBuf, line: usize },
-    OpenNvimDiff { root: PathBuf, scope: DiffScope, file: Option<String>, line: usize },
+    OpenNvimDiff {
+        root: PathBuf,
+        scope: DiffScope,
+        file: Option<String>,
+        line: usize,
+        fold_context: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,8 +295,16 @@ pub struct App {
     pub left_tokens: Vec<Vec<TokenKind>>,
     pub right_tokens: Vec<Vec<TokenKind>>,
     pub hunks: Vec<Hunk>,
+    pub display_hunks: Vec<Hunk>,
     base_paths: Vec<BasePath>,
     cell_core_width: usize,
+    pub fold_unchanged: bool,
+    pub fold_context: usize,
+    pub fold_groups: Vec<FoldPair>,
+    pub fold_states: Vec<bool>,
+    pub left_row_map: RowMap,
+    pub right_row_map: RowMap,
+    fold_version: u64,
     pub hunk_stage_states: Vec<HunkStageState>,
     pub current_hunk: usize, // 1-based (0 = none)
     diff_cache: HashMap<String, CachedFileDiff>,
@@ -404,8 +421,16 @@ impl App {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: cli.fold_unchanged,
+            fold_context: cli.fold_context,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -478,7 +503,10 @@ impl App {
                 remote_label: format!("REMOTE ({})", mf.remote.display()),
                 is_binary: bb || lb || rb,
             };
-            let mv = MergeView::from_conflict(blobs, Some(mf.output));
+            let mut mv = MergeView::from_conflict(blobs, Some(mf.output));
+            if app.fold_unchanged {
+                mv.set_fold(true, app.fold_context);
+            }
             app.status_msg = format!(
                 "3-way merge: {} conflicts (>> local, << remote, gb both, gm simple, w save)",
                 mv.doc.unresolved_count()
@@ -945,6 +973,12 @@ impl App {
             self.left_tokens.clear();
             self.right_tokens.clear();
             self.hunks.clear();
+            self.display_hunks.clear();
+            self.fold_groups.clear();
+            self.fold_states.clear();
+            self.left_row_map = RowMap::identity();
+            self.right_row_map = RowMap::identity();
+            self.fold_version = self.fold_version.wrapping_add(1);
             self.base_paths.clear();
             self.cell_core_width = MIN_CONNECTOR_CORE_WIDTH;
             self.hunk_stage_states.clear();
@@ -972,7 +1006,10 @@ impl App {
                 .as_ref()
                 .map(|r| (r.load_conflict(&entry), r.root.join(&entry.path)));
             if let Some((Ok(blobs), out_path)) = loaded_conflict {
-                let mv = MergeView::from_conflict(blobs, Some(out_path));
+                let mut mv = MergeView::from_conflict(blobs, Some(out_path));
+                if self.fold_unchanged {
+                    mv.set_fold(true, self.fold_context);
+                }
                 self.status_msg = format!(
                     "3-way merge {}: {} unresolved (>> local, << remote, gb both, gm simple, w save)",
                     entry.path,
@@ -985,6 +1022,12 @@ impl App {
                 self.left_tokens.clear();
                 self.right_tokens.clear();
                 self.hunks.clear();
+                self.display_hunks.clear();
+                self.fold_groups.clear();
+                self.fold_states.clear();
+                self.left_row_map = RowMap::identity();
+                self.right_row_map = RowMap::identity();
+                self.fold_version = self.fold_version.wrapping_add(1);
                 self.base_paths.clear();
                 self.cell_core_width = MIN_CONNECTOR_CORE_WIDTH;
                 self.hunk_stage_states.clear();
@@ -1101,9 +1144,6 @@ impl App {
                 self.left_tokens = item.left_tokens;
                 self.right_tokens = item.right_tokens;
                 self.hunks = item.hunks;
-                self.base_paths = build_base_paths(&self.hunks);
-                self.cell_core_width =
-                    pressure_core_width(&self.base_paths, MIN_CONNECTOR_CORE_WIDTH, 16, Some(32));
                 self.hunk_stage_states = item.staged_states;
                 self.loaded = Some(item.loaded);
 
@@ -1113,6 +1153,8 @@ impl App {
                 } else {
                     DiffSide::Right
                 };
+
+                self.recompute_folds(preserve_scroll, preserve_scroll);
 
                 if !preserve_scroll {
                     self.hscroll = 0;
@@ -1145,13 +1187,278 @@ impl App {
         }
     }
 
+    fn fold_options(&self) -> FoldOptions {
+        FoldOptions {
+            context: self.fold_context,
+            min_lines: 3,
+        }
+    }
+
+    fn pr_keep_unfolded_lines(&self) -> (Vec<usize>, Vec<usize>) {
+        if let (Some(ref pr), Some(path)) = (&self.pr_review, self.current_entry_path()) {
+            (
+                pr.commented_lines_for_file(path, PrDiffSide::Left),
+                pr.commented_lines_for_file(path, PrDiffSide::Right),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    fn capture_open_fold_intervals(&self) -> (Vec<FoldRange>, Vec<FoldRange>) {
+        let mut open_l = Vec::new();
+        let mut open_r = Vec::new();
+        for g in &self.fold_groups {
+            if self.fold_states.get(g.id) == Some(&false) {
+                open_l.push(g.left);
+                open_r.push(g.right);
+            }
+        }
+        (open_l, open_r)
+    }
+
+    fn rebuild_fold_projection(&mut self) {
+        if self.fold_unchanged && !self.fold_groups.is_empty() {
+            self.left_row_map = RowMap::from_closed(
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id).copied().unwrap_or(true))
+                    .map(|g| (g.id, g.left)),
+            );
+            self.right_row_map = RowMap::from_closed(
+                self.fold_groups
+                    .iter()
+                    .filter(|g| self.fold_states.get(g.id).copied().unwrap_or(true))
+                    .map(|g| (g.id, g.right)),
+            );
+        } else {
+            self.left_row_map = RowMap::identity();
+            self.right_row_map = RowMap::identity();
+        }
+        self.display_hunks =
+            fold::project_hunks(&self.hunks, &self.left_row_map, &self.right_row_map);
+        self.base_paths = build_base_paths(&self.display_hunks);
+        self.cell_core_width =
+            pressure_core_width(&self.base_paths, MIN_CONNECTOR_CORE_WIDTH, 16, Some(32));
+        self.fold_version = self.fold_version.wrapping_add(1);
+        self.clamp_cursors_and_toplines();
+        self.invalidate_gfx();
+    }
+
+    fn recompute_folds(&mut self, preserve_open: bool, keep_cursor: bool) {
+        let (open_l, open_r) = if preserve_open && self.fold_unchanged && !self.fold_groups.is_empty()
+        {
+            self.capture_open_fold_intervals()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if !self.fold_unchanged {
+            self.fold_groups.clear();
+            self.fold_states.clear();
+            self.rebuild_fold_projection();
+            return;
+        }
+
+        self.fold_groups = fold::compute_fold_pairs(
+            &self.hunks,
+            self.left_lines.len(),
+            self.right_lines.len(),
+            self.fold_options(),
+        );
+        let (mut keep_l, mut keep_r) = self.pr_keep_unfolded_lines();
+        if keep_cursor {
+            if self.left_cursor >= 1 && self.left_cursor <= self.left_lines.len() {
+                keep_l.push(self.left_cursor);
+            }
+            if self.right_cursor >= 1 && self.right_cursor <= self.right_lines.len() {
+                keep_r.push(self.right_cursor);
+            }
+        }
+        self.fold_states =
+            fold::initial_pair_states(&self.fold_groups, &open_l, &open_r, &keep_l, &keep_r);
+        self.rebuild_fold_projection();
+    }
+
+    fn cursor_is_on_closed_fold(&self) -> bool {
+        if !self.fold_unchanged {
+            return false;
+        }
+        match self.active_side {
+            DiffSide::Left => self.left_row_map.fold_at_line(self.left_cursor).is_some(),
+            DiffSide::Right => self.right_row_map.fold_at_line(self.right_cursor).is_some(),
+        }
+    }
+
+    fn reanchor_after_fold_change(&mut self, is_left: bool, screen_offset: usize) {
+        let rows = self.viewport_rows();
+        if is_left {
+            let total_rows = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+            let max_top_row = total_rows.saturating_sub(rows.saturating_sub(1)).max(1);
+            let cur_row = self.left_row_map.line_to_row(self.left_cursor);
+            let top_row = cur_row.saturating_sub(screen_offset).clamp(1, max_top_row);
+            self.left_topline = self.left_row_map.row_to_first_line(top_row);
+        } else {
+            let total_rows = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+            let max_top_row = total_rows.saturating_sub(rows.saturating_sub(1)).max(1);
+            let cur_row = self.right_row_map.line_to_row(self.right_cursor);
+            let top_row = cur_row.saturating_sub(screen_offset).clamp(1, max_top_row);
+            self.right_topline = self.right_row_map.row_to_first_line(top_row);
+        }
+        if self.scroll_lock {
+            self.snap_other_pane();
+        }
+    }
+
+    fn toggle_fold_unchanged(&mut self) {
+        self.fold_unchanged = !self.fold_unchanged;
+        if let Some(ref mut mv) = self.merge_view {
+            self.status_msg = mv.set_fold(self.fold_unchanged, self.fold_context);
+            return;
+        }
+
+        let is_left = self.active_side == DiffSide::Left;
+        let screen_offset = if is_left {
+            self.left_row_map
+                .line_to_row(self.left_cursor)
+                .saturating_sub(self.left_row_map.line_to_row(self.left_topline))
+        } else {
+            self.right_row_map
+                .line_to_row(self.right_cursor)
+                .saturating_sub(self.right_row_map.line_to_row(self.right_topline))
+        };
+
+        self.recompute_folds(false, false);
+        self.reanchor_after_fold_change(is_left, screen_offset);
+
+        if self.fold_unchanged {
+            let closed = self.left_row_map.closed_count();
+            if closed > 0 {
+                let noun = if closed == 1 { "region" } else { "regions" };
+                self.status_msg = format!(
+                    "Condensed view: ON ({closed} folded {noun}, context {})",
+                    self.fold_context
+                );
+            } else {
+                self.status_msg = format!(
+                    "Condensed view: ON (no foldable regions, context {})",
+                    self.fold_context
+                );
+            }
+        } else {
+            self.status_msg = "Condensed view: OFF".to_string();
+        }
+    }
+
+    fn apply_fold_action(&mut self, action: FoldAction) {
+        if let Some(ref mut mv) = self.merge_view {
+            if let Some(msg) = mv.apply_fold_action(action) {
+                self.status_msg = msg;
+            }
+            return;
+        }
+        if !self.fold_unchanged || self.fold_groups.is_empty() {
+            return;
+        }
+        let is_left = self.active_side == DiffSide::Left;
+        let cur_line = if is_left {
+            self.left_cursor
+        } else {
+            self.right_cursor
+        };
+        let screen_offset = if is_left {
+            self.left_row_map
+                .line_to_row(self.left_cursor)
+                .saturating_sub(self.left_row_map.line_to_row(self.left_topline))
+        } else {
+            self.right_row_map
+                .line_to_row(self.right_cursor)
+                .saturating_sub(self.right_row_map.line_to_row(self.right_topline))
+        };
+
+        let mut changed = false;
+        match action {
+            FoldAction::OpenAll => {
+                for st in &mut self.fold_states {
+                    if *st {
+                        *st = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.status_msg = "Opened all folds".to_string();
+                }
+            }
+            FoldAction::CloseAll => {
+                for st in &mut self.fold_states {
+                    if !*st {
+                        *st = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.status_msg = "Closed all folds".to_string();
+                }
+            }
+            FoldAction::Toggle | FoldAction::Open | FoldAction::Close => {
+                let target_id = self.fold_groups.iter().find_map(|g| {
+                    let r = if is_left { g.left } else { g.right };
+                    r.contains(cur_line).then_some(g.id)
+                });
+                if let Some(id) = target_id {
+                    let cur = self.fold_states.get(id).copied().unwrap_or(true);
+                    let next = match action {
+                        FoldAction::Toggle => !cur,
+                        FoldAction::Open => false,
+                        FoldAction::Close => true,
+                        _ => cur,
+                    };
+                    if next != cur {
+                        self.fold_states[id] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.rebuild_fold_projection();
+            self.reanchor_after_fold_change(is_left, screen_offset);
+        }
+    }
+
+    fn ensure_line_unfolded(&mut self, is_left: bool, line: usize) -> bool {
+        if !self.fold_unchanged || self.fold_groups.is_empty() {
+            return false;
+        }
+        let target_id = self.fold_groups.iter().find_map(|g| {
+            let r = if is_left { g.left } else { g.right };
+            (r.contains(line) && self.fold_states.get(g.id).copied().unwrap_or(true))
+                .then_some(g.id)
+        });
+        if let Some(id) = target_id {
+            self.fold_states[id] = false;
+            self.rebuild_fold_projection();
+            return true;
+        }
+        false
+    }
+
     fn clamp_cursors_and_toplines(&mut self) {
         let lmax = self.left_lines.len().max(1);
         let rmax = self.right_lines.len().max(1);
-        self.left_topline = self.left_topline.clamp(1, lmax);
-        self.right_topline = self.right_topline.clamp(1, rmax);
-        self.left_cursor = self.left_cursor.clamp(1, lmax);
-        self.right_cursor = self.right_cursor.clamp(1, rmax);
+        self.left_topline = self
+            .left_row_map
+            .normalize_line(self.left_topline.clamp(1, lmax));
+        self.right_topline = self
+            .right_row_map
+            .normalize_line(self.right_topline.clamp(1, rmax));
+        self.left_cursor = self
+            .left_row_map
+            .normalize_line(self.left_cursor.clamp(1, lmax));
+        self.right_cursor = self
+            .right_row_map
+            .normalize_line(self.right_cursor.clamp(1, rmax));
     }
 
     fn select_commit(&mut self, index: usize) {
@@ -1620,6 +1927,11 @@ impl App {
     }
 
     fn open_pr_comment_composer(&mut self, is_suggestion: bool) {
+        if self.cursor_is_on_closed_fold() {
+            self.status_msg =
+                "Expand folded lines (Enter / za) before commenting on a line".to_string();
+            return;
+        }
         let Some(path) = self.current_entry_path().map(String::from) else {
             return;
         };
@@ -1724,37 +2036,69 @@ impl App {
             PrDiffSide::Right => DiffSide::Right,
         };
         let target = line.max(1);
+        let is_left = side == PrDiffSide::Left;
+        self.ensure_line_unfolded(is_left, target);
+        let rows = self.viewport_rows();
+        let half = (rows / 2).max(1);
         match side {
             PrDiffSide::Left => {
                 let max_l = self.left_lines.len().max(1);
-                self.left_cursor = target.min(max_l);
-                let half = (self.viewport_rows() / 2).max(1);
-                self.left_topline = self.left_cursor.saturating_sub(half).max(1);
+                let l_total = self.left_row_map.total_rows(max_l).max(1);
+                let r_total = self.right_row_map.total_rows(self.right_lines.len().max(1)).max(1);
+                self.left_cursor = self.left_row_map.normalize_line(target.min(max_l));
+                let cur_row = self.left_row_map.line_to_row(self.left_cursor);
+                let max_top_row = l_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let top_row = cur_row.saturating_sub(half).clamp(1, max_top_row);
+                self.left_topline = self.left_row_map.row_to_first_line(top_row);
                 if self.scroll_lock {
-                    let mapped = scroll::map_line(
-                        &self.hunks,
-                        self.left_topline as f64,
+                    let mapped_row = scroll::map_line(
+                        &self.display_hunks,
+                        top_row as f64,
                         true,
-                        self.right_lines.len().max(1),
+                        r_total,
                     ) as usize;
-                    self.right_topline = mapped.max(1);
-                    self.right_cursor = self.right_topline.min(self.right_lines.len().max(1));
+                    let mapped_cur_row = scroll::map_line(
+                        &self.display_hunks,
+                        cur_row as f64,
+                        true,
+                        r_total,
+                    ) as usize;
+                    self.right_topline = self
+                        .right_row_map
+                        .row_to_first_line(mapped_row.clamp(1, r_total));
+                    self.right_cursor = self
+                        .right_row_map
+                        .row_to_first_line(mapped_cur_row.clamp(1, r_total));
                 }
             }
             PrDiffSide::Right => {
                 let max_r = self.right_lines.len().max(1);
-                self.right_cursor = target.min(max_r);
-                let half = (self.viewport_rows() / 2).max(1);
-                self.right_topline = self.right_cursor.saturating_sub(half).max(1);
+                let r_total = self.right_row_map.total_rows(max_r).max(1);
+                let l_total = self.left_row_map.total_rows(self.left_lines.len().max(1)).max(1);
+                self.right_cursor = self.right_row_map.normalize_line(target.min(max_r));
+                let cur_row = self.right_row_map.line_to_row(self.right_cursor);
+                let max_top_row = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let top_row = cur_row.saturating_sub(half).clamp(1, max_top_row);
+                self.right_topline = self.right_row_map.row_to_first_line(top_row);
                 if self.scroll_lock {
-                    let mapped = scroll::map_line(
-                        &self.hunks,
-                        self.right_topline as f64,
+                    let mapped_row = scroll::map_line(
+                        &self.display_hunks,
+                        top_row as f64,
                         false,
-                        self.left_lines.len().max(1),
+                        l_total,
                     ) as usize;
-                    self.left_topline = mapped.max(1);
-                    self.left_cursor = self.left_topline.min(self.left_lines.len().max(1));
+                    let mapped_cur_row = scroll::map_line(
+                        &self.display_hunks,
+                        cur_row as f64,
+                        false,
+                        l_total,
+                    ) as usize;
+                    self.left_topline = self
+                        .left_row_map
+                        .row_to_first_line(mapped_row.clamp(1, l_total));
+                    self.left_cursor = self
+                        .left_row_map
+                        .row_to_first_line(mapped_cur_row.clamp(1, l_total));
                 }
             }
         }
@@ -3176,15 +3520,25 @@ impl App {
     }
 
     fn jump_to_current_hunk(&mut self) {
-        let Some(h) = self.hunks.get(self.current_hunk.saturating_sub(1)) else {
+        let Some(idx) = self.current_hunk.checked_sub(1) else {
             return;
         };
+        let Some(h) = self.hunks.get(idx) else {
+            return;
+        };
+        let dh = self.display_hunks.get(idx).unwrap_or(h);
         let rows = self.viewport_rows();
-        let (lt, rt) = scroll::align_for_hunk(h, rows, self.left_lines.len(), self.right_lines.len());
-        self.left_topline = lt;
-        self.right_topline = rt;
-        self.left_cursor = h.left.start.clamp(1, self.left_lines.len().max(1));
-        self.right_cursor = h.right.start.clamp(1, self.right_lines.len().max(1));
+        let l_total = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+        let r_total = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+        let (lt_row, rt_row) = scroll::align_for_hunk(dh, rows, l_total, r_total);
+        self.left_topline = self.left_row_map.row_to_first_line(lt_row);
+        self.right_topline = self.right_row_map.row_to_first_line(rt_row);
+        self.left_cursor = self
+            .left_row_map
+            .normalize_line(h.left.start.clamp(1, self.left_lines.len().max(1)));
+        self.right_cursor = self
+            .right_row_map
+            .normalize_line(h.right.start.clamp(1, self.right_lines.len().max(1)));
         self.chunk_anchor = Some((self.left_cursor, self.right_cursor));
     }
 
@@ -3391,89 +3745,129 @@ impl App {
 
     fn align_bottom(&mut self) {
         let rows = self.viewport_rows();
-        let lmax = self.left_lines.len().max(1);
-        let rmax = self.right_lines.len().max(1);
-        self.left_cursor = lmax;
-        self.right_cursor = rmax;
-        self.left_topline = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
-        self.right_topline = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
+        let l_total = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+        let r_total = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+        self.left_cursor = self.left_row_map.row_to_first_line(l_total);
+        self.right_cursor = self.right_row_map.row_to_first_line(r_total);
+        self.left_topline = self
+            .left_row_map
+            .row_to_first_line(l_total.saturating_sub(rows.saturating_sub(1)).max(1));
+        self.right_topline = self
+            .right_row_map
+            .row_to_first_line(r_total.saturating_sub(rows.saturating_sub(1)).max(1));
         self.update_active_hunk_from_cursor();
     }
 
     /// `]s`: snap the opposite pane so it aligns with the active pane's cursor line.
     fn snap_other_pane(&mut self) {
         let is_left = self.active_side == DiffSide::Left;
-        let (src_cursor, src_top, dst_max) = if is_left {
-            (self.left_cursor, self.left_topline, self.right_lines.len().max(1))
+        let l_total = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+        let r_total = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+        let (src_cur_row, src_top_row, dst_max) = if is_left {
+            (
+                self.left_row_map.line_to_row(self.left_cursor),
+                self.left_row_map.line_to_row(self.left_topline),
+                r_total,
+            )
         } else {
-            (self.right_cursor, self.right_topline, self.left_lines.len().max(1))
+            (
+                self.right_row_map.line_to_row(self.right_cursor),
+                self.right_row_map.line_to_row(self.right_topline),
+                l_total,
+            )
         };
-        let screen_row = src_cursor.saturating_sub(src_top);
-        let mapped = scroll::map_line(&self.hunks, src_cursor as f64, is_left, dst_max) as usize;
-        let new_other_top = mapped.saturating_sub(screen_row).clamp(1, dst_max);
+        let screen_row = src_cur_row.saturating_sub(src_top_row);
+        let mapped_row =
+            scroll::map_line(&self.display_hunks, src_cur_row as f64, is_left, dst_max) as usize;
+        let new_other_top_row = mapped_row.saturating_sub(screen_row).clamp(1, dst_max);
         if is_left {
-            self.right_cursor = mapped;
-            self.right_topline = new_other_top;
+            self.right_cursor = self
+                .right_row_map
+                .row_to_first_line(mapped_row.clamp(1, dst_max));
+            self.right_topline = self.right_row_map.row_to_first_line(new_other_top_row);
         } else {
-            self.left_cursor = mapped;
-            self.left_topline = new_other_top;
+            self.left_cursor = self
+                .left_row_map
+                .row_to_first_line(mapped_row.clamp(1, dst_max));
+            self.left_topline = self.left_row_map.row_to_first_line(new_other_top_row);
         }
     }
 
-    /// Move the cursor inside the active diff pane by `delta` lines (j = +1 down,
-    /// k = -1 up), scrolling the viewport with `SCROLLOFF` and syncing the
-    /// opposite pane when `scroll_lock` is enabled.
+    /// Move the cursor inside the active diff pane by `delta` display rows
+    /// (j = +1 down, k = -1 up), scrolling the viewport with `SCROLLOFF` and
+    /// syncing the opposite pane when `scroll_lock` is enabled.
     fn move_diff_cursor(&mut self, delta: isize) {
         let is_left = self.active_side == DiffSide::Left;
         let rows = self.viewport_rows();
-        let (cur, top, max_l) = if is_left {
-            (self.left_cursor, self.left_topline, self.left_lines.len().max(1))
+        let l_total = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+        let r_total = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+        let (cur_row, top_row, max_r) = if is_left {
+            (
+                self.left_row_map.line_to_row(self.left_cursor),
+                self.left_row_map.line_to_row(self.left_topline),
+                l_total,
+            )
         } else {
-            (self.right_cursor, self.right_topline, self.right_lines.len().max(1))
+            (
+                self.right_row_map.line_to_row(self.right_cursor),
+                self.right_row_map.line_to_row(self.right_topline),
+                r_total,
+            )
         };
 
-        let next_cur = (cur as isize + delta).clamp(1, max_l as isize) as usize;
+        let next_cur_row = (cur_row as isize + delta).clamp(1, max_r as isize) as usize;
         let eff_off = SCROLLOFF.min(rows / 2);
-        let mut next_top = top;
-        if next_cur < next_top + eff_off {
-            next_top = next_cur.saturating_sub(eff_off).max(1);
-        } else if next_cur + eff_off >= next_top + rows {
-            let max_top = max_l.saturating_sub(rows.saturating_sub(1)).max(1);
-            next_top = (next_cur + eff_off + 1).saturating_sub(rows).clamp(1, max_top);
+        let mut next_top_row = top_row;
+        if next_cur_row < next_top_row + eff_off {
+            next_top_row = next_cur_row.saturating_sub(eff_off).max(1);
+        } else if next_cur_row + eff_off >= next_top_row + rows {
+            let max_top = max_r.saturating_sub(rows.saturating_sub(1)).max(1);
+            next_top_row = (next_cur_row + eff_off + 1)
+                .saturating_sub(rows)
+                .clamp(1, max_top);
         }
 
-        let top_changed = next_top != top;
+        let top_changed = next_top_row != top_row;
         if is_left {
-            self.left_cursor = next_cur;
-            self.left_topline = next_top;
+            self.left_cursor = self.left_row_map.row_to_first_line(next_cur_row);
+            self.left_topline = self.left_row_map.row_to_first_line(next_top_row);
         } else {
-            self.right_cursor = next_cur;
-            self.right_topline = next_top;
+            self.right_cursor = self.right_row_map.row_to_first_line(next_cur_row);
+            self.right_topline = self.right_row_map.row_to_first_line(next_top_row);
         }
 
         if self.scroll_lock {
-            let other_max = if is_left {
-                self.right_lines.len().max(1)
-            } else {
-                self.left_lines.len().max(1)
-            };
-            let mapped_cur =
-                scroll::map_line(&self.hunks, next_cur as f64, is_left, other_max) as usize;
+            let other_max = if is_left { r_total } else { l_total };
+            let mapped_cur_row =
+                scroll::map_line(&self.display_hunks, next_cur_row as f64, is_left, other_max)
+                    as usize;
             if is_left {
-                self.right_cursor = mapped_cur;
+                self.right_cursor = self
+                    .right_row_map
+                    .row_to_first_line(mapped_cur_row.clamp(1, other_max));
             } else {
-                self.left_cursor = mapped_cur;
+                self.left_cursor = self
+                    .left_row_map
+                    .row_to_first_line(mapped_cur_row.clamp(1, other_max));
             }
             if top_changed {
-                let delta_other = scroll::locked_delta(&self.hunks, top, next_top, is_left, other_max);
+                let delta_other = scroll::locked_delta(
+                    &self.display_hunks,
+                    top_row,
+                    next_top_row,
+                    is_left,
+                    other_max,
+                );
                 if is_left {
-                    self.right_topline =
-                        (self.right_topline as isize + delta_other).clamp(1, other_max as isize)
-                            as usize;
+                    let old_other_row = self.right_row_map.line_to_row(self.right_topline);
+                    let new_other_row =
+                        (old_other_row as isize + delta_other).clamp(1, other_max as isize) as usize;
+                    self.right_topline = self.right_row_map.row_to_first_line(new_other_row);
                 } else {
-                    self.left_topline =
-                        (self.left_topline as isize + delta_other).clamp(1, other_max as isize)
-                            as usize;
+                    let old_other_row = self.left_row_map.line_to_row(self.left_topline);
+                    let new_other_row =
+                        (old_other_row as isize + delta_other).clamp(1, other_max as isize) as usize;
+                    self.left_topline = self.left_row_map.row_to_first_line(new_other_row);
                 }
             }
         }
@@ -3481,54 +3875,70 @@ impl App {
         self.update_active_hunk_from_cursor();
     }
 
-    /// Scroll a diff viewport directly (used by mouse wheel, `Ctrl-d`/`Ctrl-u`,
-    /// `PageDown`/`PageUp`, and panel `J`/`K`).
+    /// Scroll a diff viewport directly in display-row space (used by mouse wheel,
+    /// `Ctrl-d`/`Ctrl-u`, `PageDown`/`PageUp`, and panel `J`/`K`).
     fn scroll_side(&mut self, delta: isize, is_left: bool) {
         let rows = self.viewport_rows();
-        let (primary, other, primary_max, other_max) = if is_left {
+        let l_total = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+        let r_total = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+        let (primary_row, other_row, primary_max, other_max) = if is_left {
             (
-                self.left_topline,
-                self.right_topline,
-                self.left_lines.len().max(1),
-                self.right_lines.len().max(1),
+                self.left_row_map.line_to_row(self.left_topline),
+                self.right_row_map.line_to_row(self.right_topline),
+                l_total,
+                r_total,
             )
         } else {
             (
-                self.right_topline,
-                self.left_topline,
-                self.right_lines.len().max(1),
-                self.left_lines.len().max(1),
+                self.right_row_map.line_to_row(self.right_topline),
+                self.left_row_map.line_to_row(self.left_topline),
+                r_total,
+                l_total,
             )
         };
-        let next = (primary as isize + delta).clamp(1, primary_max as isize) as usize;
-        let actual_delta = next as isize - primary as isize;
-        let next_other = if self.scroll_lock {
-            let delta_other = scroll::locked_delta(&self.hunks, primary, next, is_left, other_max);
-            (other as isize + delta_other).clamp(1, other_max as isize) as usize
+        let next_row = (primary_row as isize + delta).clamp(1, primary_max as isize) as usize;
+        let actual_delta = next_row as isize - primary_row as isize;
+        let next_other_row = if self.scroll_lock {
+            let delta_other =
+                scroll::locked_delta(&self.display_hunks, primary_row, next_row, is_left, other_max);
+            (other_row as isize + delta_other).clamp(1, other_max as isize) as usize
         } else {
-            other
+            other_row
         };
 
         if is_left {
-            self.left_topline = next;
-            self.left_cursor = (self.left_cursor as isize + actual_delta)
-                .clamp(next as isize, (next + rows.saturating_sub(1)).min(primary_max) as isize)
-                as usize;
-            self.right_topline = next_other;
+            let cur_row = self.left_row_map.line_to_row(self.left_cursor);
+            let next_cur_row = (cur_row as isize + actual_delta).clamp(
+                next_row as isize,
+                (next_row + rows.saturating_sub(1)).min(primary_max) as isize,
+            ) as usize;
+            self.left_topline = self.left_row_map.row_to_first_line(next_row);
+            self.left_cursor = self.left_row_map.row_to_first_line(next_cur_row);
+            self.right_topline = self.right_row_map.row_to_first_line(next_other_row);
             if self.scroll_lock {
-                self.right_cursor =
-                    scroll::map_line(&self.hunks, self.left_cursor as f64, true, other_max) as usize;
+                let mapped_row =
+                    scroll::map_line(&self.display_hunks, next_cur_row as f64, true, other_max)
+                        as usize;
+                self.right_cursor = self
+                    .right_row_map
+                    .row_to_first_line(mapped_row.clamp(1, other_max));
             }
         } else {
-            self.right_topline = next;
-            self.right_cursor = (self.right_cursor as isize + actual_delta)
-                .clamp(next as isize, (next + rows.saturating_sub(1)).min(primary_max) as isize)
-                as usize;
-            self.left_topline = next_other;
+            let cur_row = self.right_row_map.line_to_row(self.right_cursor);
+            let next_cur_row = (cur_row as isize + actual_delta).clamp(
+                next_row as isize,
+                (next_row + rows.saturating_sub(1)).min(primary_max) as isize,
+            ) as usize;
+            self.right_topline = self.right_row_map.row_to_first_line(next_row);
+            self.right_cursor = self.right_row_map.row_to_first_line(next_cur_row);
+            self.left_topline = self.left_row_map.row_to_first_line(next_other_row);
             if self.scroll_lock {
-                self.left_cursor =
-                    scroll::map_line(&self.hunks, self.right_cursor as f64, false, other_max)
+                let mapped_row =
+                    scroll::map_line(&self.display_hunks, next_cur_row as f64, false, other_max)
                         as usize;
+                self.left_cursor = self
+                    .left_row_map
+                    .row_to_first_line(mapped_row.clamp(1, other_max));
             }
         }
         self.update_active_hunk_from_cursor();
@@ -3815,6 +4225,7 @@ impl App {
             left_cursor: self.left_cursor,
             right_cursor: self.right_cursor,
             active_side_left: self.active_side == DiffSide::Left,
+            fold_states: self.fold_unchanged.then(|| self.fold_states.clone()),
             ..Default::default()
         };
         if let Some(ref mv) = self.merge_view {
@@ -3829,6 +4240,7 @@ impl App {
                 MergePane::Result => 1,
                 MergePane::Remote => 2,
             };
+            origin.merge_fold_states = mv.fold_unchanged.then(|| mv.fold_states.clone());
         }
         self.search.origin = Some(origin);
         self.search.input_open = true;
@@ -3889,48 +4301,64 @@ impl App {
         match m.pane {
             SearchPane::Left => {
                 self.active_side = DiffSide::Left;
-                self.left_cursor = m.line.clamp(1, lmax);
-                let old_top = self.left_topline;
-                let max_top = lmax.saturating_sub(rows.saturating_sub(1)).max(1);
-                let mut new_top = old_top.clamp(1, max_top);
-                if self.left_cursor < new_top + scrolloff
-                    || self.left_cursor + scrolloff >= new_top + rows
-                {
-                    new_top = self
-                        .left_cursor
-                        .saturating_sub(rows / 3)
-                        .clamp(1, max_top);
+                let target = m.line.clamp(1, lmax);
+                self.ensure_line_unfolded(true, target);
+                self.left_cursor = target;
+                let l_total = self.left_row_map.total_rows(lmax).max(1);
+                let r_total = self.right_row_map.total_rows(rmax).max(1);
+                let cur_row = self.left_row_map.line_to_row(self.left_cursor);
+                let old_top_row = self.left_row_map.line_to_row(self.left_topline);
+                let max_top_row = l_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let mut new_top_row = old_top_row.clamp(1, max_top_row);
+                if cur_row < new_top_row + scrolloff || cur_row + scrolloff >= new_top_row + rows {
+                    new_top_row = cur_row.saturating_sub(rows / 3).clamp(1, max_top_row);
                 }
-                if new_top != old_top {
-                    self.left_topline = new_top;
+                if new_top_row != old_top_row {
+                    self.left_topline = self.left_row_map.row_to_first_line(new_top_row);
                     if self.scroll_lock {
-                        let d = scroll::locked_delta(&self.hunks, old_top, new_top, true, rmax);
-                        self.right_topline =
-                            (self.right_topline as isize + d).clamp(1, rmax as isize) as usize;
+                        let d = scroll::locked_delta(
+                            &self.display_hunks,
+                            old_top_row,
+                            new_top_row,
+                            true,
+                            r_total,
+                        );
+                        let old_other_row = self.right_row_map.line_to_row(self.right_topline);
+                        let new_other_row =
+                            (old_other_row as isize + d).clamp(1, r_total as isize) as usize;
+                        self.right_topline = self.right_row_map.row_to_first_line(new_other_row);
                     }
                 }
                 self.update_active_hunk_from_cursor();
             }
             _ => {
                 self.active_side = DiffSide::Right;
-                self.right_cursor = m.line.clamp(1, rmax);
-                let old_top = self.right_topline;
-                let max_top = rmax.saturating_sub(rows.saturating_sub(1)).max(1);
-                let mut new_top = old_top.clamp(1, max_top);
-                if self.right_cursor < new_top + scrolloff
-                    || self.right_cursor + scrolloff >= new_top + rows
-                {
-                    new_top = self
-                        .right_cursor
-                        .saturating_sub(rows / 3)
-                        .clamp(1, max_top);
+                let target = m.line.clamp(1, rmax);
+                self.ensure_line_unfolded(false, target);
+                self.right_cursor = target;
+                let l_total = self.left_row_map.total_rows(lmax).max(1);
+                let r_total = self.right_row_map.total_rows(rmax).max(1);
+                let cur_row = self.right_row_map.line_to_row(self.right_cursor);
+                let old_top_row = self.right_row_map.line_to_row(self.right_topline);
+                let max_top_row = r_total.saturating_sub(rows.saturating_sub(1)).max(1);
+                let mut new_top_row = old_top_row.clamp(1, max_top_row);
+                if cur_row < new_top_row + scrolloff || cur_row + scrolloff >= new_top_row + rows {
+                    new_top_row = cur_row.saturating_sub(rows / 3).clamp(1, max_top_row);
                 }
-                if new_top != old_top {
-                    self.right_topline = new_top;
+                if new_top_row != old_top_row {
+                    self.right_topline = self.right_row_map.row_to_first_line(new_top_row);
                     if self.scroll_lock {
-                        let d = scroll::locked_delta(&self.hunks, old_top, new_top, false, lmax);
-                        self.left_topline =
-                            (self.left_topline as isize + d).clamp(1, lmax as isize) as usize;
+                        let d = scroll::locked_delta(
+                            &self.display_hunks,
+                            old_top_row,
+                            new_top_row,
+                            false,
+                            l_total,
+                        );
+                        let old_other_row = self.left_row_map.line_to_row(self.left_topline);
+                        let new_other_row =
+                            (old_other_row as isize + d).clamp(1, l_total as isize) as usize;
+                        self.left_topline = self.left_row_map.row_to_first_line(new_other_row);
                     }
                 }
                 self.update_active_hunk_from_cursor();
@@ -3941,6 +4369,9 @@ impl App {
     fn cancel_search(&mut self) {
         if let Some(origin) = self.search.origin.take() {
             if let Some(ref mut mv) = self.merge_view {
+                if let Some(states) = origin.merge_fold_states {
+                    mv.restore_fold_states(states);
+                }
                 mv.local_topline = origin.merge_local_topline.max(1);
                 mv.result_topline = origin.merge_result_topline.max(1);
                 mv.remote_topline = origin.merge_remote_topline.max(1);
@@ -3953,6 +4384,12 @@ impl App {
                     _ => MergePane::Result,
                 };
             } else {
+                if let Some(states) = origin.fold_states {
+                    if self.fold_unchanged && states.len() == self.fold_states.len() {
+                        self.fold_states = states;
+                        self.rebuild_fold_projection();
+                    }
+                }
                 self.left_topline = origin.left_topline.max(1);
                 self.right_topline = origin.right_topline.max(1);
                 self.left_cursor = origin.left_cursor.max(1);
@@ -3962,6 +4399,7 @@ impl App {
                 } else {
                     DiffSide::Right
                 };
+                self.clamp_cursors_and_toplines();
             }
         }
         self.search.clear();
@@ -4088,6 +4526,7 @@ impl App {
                 scope: self.scope.clone(),
                 file,
                 line,
+                fold_context: self.fold_unchanged.then_some(self.fold_context),
             });
             return;
         }
@@ -4460,6 +4899,32 @@ impl App {
                     "za" => {
                         if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files {
                             self.toggle_dir_under_cursor();
+                        } else if self.focus == Focus::Diff {
+                            self.apply_fold_action(FoldAction::Toggle);
+                        }
+                        return;
+                    }
+                    "zo" | "zO" => {
+                        if self.focus == Focus::Diff {
+                            self.apply_fold_action(FoldAction::Open);
+                        }
+                        return;
+                    }
+                    "zc" | "zC" => {
+                        if self.focus == Focus::Diff {
+                            self.apply_fold_action(FoldAction::Close);
+                        }
+                        return;
+                    }
+                    "zR" => {
+                        if self.focus == Focus::Diff {
+                            self.apply_fold_action(FoldAction::OpenAll);
+                        }
+                        return;
+                    }
+                    "zM" => {
+                        if self.focus == Focus::Diff {
+                            self.apply_fold_action(FoldAction::CloseAll);
                         }
                         return;
                     }
@@ -4541,6 +5006,10 @@ impl App {
                             "Renderer: Unicode cell fallback".to_string()
                         };
                         self.invalidate_gfx();
+                        return;
+                    }
+                    "gzf" => {
+                        self.toggle_fold_unchanged();
                         return;
                     }
                     ">>" => {
@@ -4752,6 +5221,10 @@ impl App {
                 KeyCode::Char('V') => {
                     if self.focus == Focus::Sidebar {
                         self.toggle_pr_file_viewed(true);
+                    } else if self.cursor_is_on_closed_fold() {
+                        self.status_msg =
+                            "Expand folded lines (Enter / za) before starting a visual selection"
+                                .to_string();
                     } else {
                         let side = self.active_pr_side();
                         let line = self.active_pr_cursor_line();
@@ -4783,6 +5256,10 @@ impl App {
                     return;
                 }
                 KeyCode::Enter if self.focus == Focus::Diff => {
+                    if self.cursor_is_on_closed_fold() {
+                        self.apply_fold_action(FoldAction::Open);
+                        return;
+                    }
                     if !self.open_pr_thread_drawer_at_cursor() {
                         self.status_msg = "No thread on this line — press c to stage a comment or s for a suggestion".to_string();
                     }
@@ -4848,6 +5325,9 @@ impl App {
                         } else {
                             "Showing all threads inline".to_string()
                         };
+                    }
+                    if self.fold_unchanged {
+                        self.recompute_folds(true, true);
                     }
                     return;
                 }
@@ -5183,6 +5663,16 @@ impl App {
                     mv.align_bottom();
                 } else {
                     self.align_bottom();
+                }
+            }
+            KeyCode::Enter if self.focus == Focus::Diff => {
+                if self
+                    .merge_view
+                    .as_ref()
+                    .is_some_and(MergeView::cursor_is_on_closed_fold)
+                    || self.cursor_is_on_closed_fold()
+                {
+                    self.apply_fold_action(FoldAction::Open);
                 }
             }
             KeyCode::Enter if self.focus == Focus::Sidebar => match self.sidebar_tab {
@@ -6285,28 +6775,32 @@ impl App {
                     }
                     return;
                 }
-                // Click/drag left pixel minimap
+                // Click/drag left pixel minimap (display-row space)
                 if self.layout.left_minimap.contains(col, row) {
                     let rel_row = (row - self.layout.left_minimap.y) as u32;
                     let py = rel_row * self.cell.h + self.cell.h / 2;
                     let height_px = (self.layout.left_minimap.h as u32) * self.cell.h;
-                    let target = line_for_pixel_y(py, height_px, self.left_lines.len());
+                    let total_rows = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+                    let target_row = line_for_pixel_y(py, height_px, total_rows);
                     let half = self.viewport_rows() / 3;
-                    let delta = target.saturating_sub(half).max(1) as isize - self.left_topline as isize;
+                    let top_row = self.left_row_map.line_to_row(self.left_topline);
+                    let delta = target_row.saturating_sub(half).max(1) as isize - top_row as isize;
                     self.scroll_side(delta, true);
-                    self.left_cursor = target;
+                    self.left_cursor = self.left_row_map.row_to_first_line(target_row);
                     return;
                 }
-                // Click/drag right pixel minimap
+                // Click/drag right pixel minimap (display-row space)
                 if self.layout.right_minimap.contains(col, row) {
                     let rel_row = (row - self.layout.right_minimap.y) as u32;
                     let py = rel_row * self.cell.h + self.cell.h / 2;
                     let height_px = (self.layout.right_minimap.h as u32) * self.cell.h;
-                    let target = line_for_pixel_y(py, height_px, self.right_lines.len());
+                    let total_rows = self.right_row_map.total_rows(self.right_lines.len()).max(1);
+                    let target_row = line_for_pixel_y(py, height_px, total_rows);
                     let half = self.viewport_rows() / 3;
-                    let delta = target.saturating_sub(half).max(1) as isize - self.right_topline as isize;
+                    let top_row = self.right_row_map.line_to_row(self.right_topline);
+                    let delta = target_row.saturating_sub(half).max(1) as isize - top_row as isize;
                     self.scroll_side(delta, false);
-                    self.right_cursor = target;
+                    self.right_cursor = self.right_row_map.row_to_first_line(target_row);
                     return;
                 }
                 if ev.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -6363,25 +6857,32 @@ impl App {
                         }
                         return;
                     }
-                    // Click left code pane -> focus left & set cursor line
+                    // Click left code pane -> focus left & set cursor (single-click selects fold banner)
                     if self.layout.left_code.contains(col, row)
                         || self.layout.left_nums.contains(col, row)
                     {
                         self.focus = Focus::Diff;
                         self.active_side = DiffSide::Left;
-                        let clicked = self.left_topline + (row - self.layout.left_code.y) as usize;
-                        self.left_cursor = clicked.clamp(1, self.left_lines.len().max(1));
+                        let total_rows = self.left_row_map.total_rows(self.left_lines.len()).max(1);
+                        let top_row = self.left_row_map.line_to_row(self.left_topline);
+                        let clicked_row =
+                            (top_row + (row - self.layout.left_code.y) as usize).clamp(1, total_rows);
+                        self.left_cursor = self.left_row_map.row_to_first_line(clicked_row);
                         self.update_active_hunk_from_cursor();
                         return;
                     }
-                    // Click right code pane -> focus right & set cursor line
+                    // Click right code pane -> focus right & set cursor (single-click selects fold banner)
                     if self.layout.right_code.contains(col, row)
                         || self.layout.right_nums.contains(col, row)
                     {
                         self.focus = Focus::Diff;
                         self.active_side = DiffSide::Right;
-                        let clicked = self.right_topline + (row - self.layout.right_code.y) as usize;
-                        self.right_cursor = clicked.clamp(1, self.right_lines.len().max(1));
+                        let total_rows =
+                            self.right_row_map.total_rows(self.right_lines.len()).max(1);
+                        let top_row = self.right_row_map.line_to_row(self.right_topline);
+                        let clicked_row = (top_row + (row - self.layout.right_code.y) as usize)
+                            .clamp(1, total_rows);
+                        self.right_cursor = self.right_row_map.row_to_first_line(clicked_row);
                         self.update_active_hunk_from_cursor();
                     }
                 }
@@ -6796,6 +7297,11 @@ impl App {
         } else {
             format!(" {} ", counts_parts.join(" "))
         };
+        let fold_stat = if self.fold_unchanged {
+            format!(" fold:{} ", self.fold_context)
+        } else {
+            String::new()
+        };
         let lock_stat = if self.scroll_lock { " lock:ON " } else { " lock:OFF " };
         let gfx_stat = if self.use_kitty { " kitty " } else { " cells " };
 
@@ -6903,13 +7409,26 @@ impl App {
                 Style::default().fg(counts_fg).bg(self.theme.bg_bar),
             );
         }
-        let right_info = format!("{lock_stat}{gfx_stat}");
+        let right_info = format!("{fold_stat}{lock_stat}{gfx_stat}");
         let rx = bar.w.saturating_sub(right_info.len() as u16);
         if rx > x {
-            self.screen.put_str(
-                rx,
+            let mut cur_x = rx;
+            if !fold_stat.is_empty() {
+                cur_x += self.screen.put_str(
+                    cur_x,
+                    0,
+                    bar.w.saturating_sub(cur_x),
+                    &fold_stat,
+                    Style::default()
+                        .fg(self.theme.accent_alt)
+                        .bg(self.theme.bg_bar)
+                        .bold(),
+                );
+            }
+            cur_x += self.screen.put_str(
+                cur_x,
                 0,
-                bar.w.saturating_sub(rx),
+                bar.w.saturating_sub(cur_x),
                 lock_stat,
                 Style::default()
                     .fg(if self.scroll_lock {
@@ -6920,9 +7439,9 @@ impl App {
                     .bg(self.theme.bg_bar),
             );
             self.screen.put_str(
-                rx + lock_stat.len() as u16,
+                cur_x,
                 0,
-                bar.w,
+                bar.w.saturating_sub(cur_x),
                 gfx_stat,
                 Style::default().fg(self.theme.accent).bg(self.theme.bg_bar),
             );
@@ -7607,14 +8126,16 @@ impl App {
         }
 
         let active_chunk = (self.current_hunk > 0).then_some(self.current_hunk);
+        let left_top_row = self.left_row_map.line_to_row(self.left_topline);
+        let right_top_row = self.right_row_map.line_to_row(self.right_topline);
         let view = Viewport {
-            left_topline: self.left_topline as f64,
-            right_topline: self.right_topline as f64,
+            left_topline: left_top_row as f64,
+            right_topline: right_top_row as f64,
             rows,
             active_chunk,
             mirror: false,
         };
-        self.visible_ribbons = ribbons_from_hunks(&self.hunks, view);
+        self.visible_ribbons = ribbons_from_hunks(&self.display_hunks, view);
 
         // Render both document panes + line number strips.
         self.render_code_pane(true);
@@ -7634,6 +8155,29 @@ impl App {
             self.render_cell_gutter(rows, active_chunk);
             self.render_cell_minimaps(rows, active_chunk);
         }
+
+        // Seamless fold band across the center gutter on rows where both sides
+        // display an aligned closed fold banner (preserves crossing ribbons).
+        if !self.left_row_map.is_identity() || !self.right_row_map.is_identity() {
+            for row in 0..rows {
+                let l_is_fold = matches!(
+                    self.left_row_map.row_to_entry(left_top_row + row),
+                    RowEntry::Fold { .. }
+                );
+                let r_is_fold = matches!(
+                    self.right_row_map.row_to_entry(right_top_row + row),
+                    RowEntry::Fold { .. }
+                );
+                if l_is_fold && r_is_fold {
+                    self.screen.recolor_row_bg(
+                        self.layout.gutter,
+                        row as u16,
+                        self.theme.bg,
+                        self.theme.fold_bg,
+                    );
+                }
+            }
+        }
     }
 
     fn render_code_pane(&mut self, is_left: bool) {
@@ -7647,11 +8191,17 @@ impl App {
         } else {
             self.layout.right_nums
         };
+        let row_map = if is_left {
+            &self.left_row_map
+        } else {
+            &self.right_row_map
+        };
         let topline = if is_left {
             self.left_topline
         } else {
             self.right_topline
         };
+        let top_row = row_map.line_to_row(topline);
         let cursor_line = if is_left {
             self.left_cursor
         } else {
@@ -7672,8 +8222,24 @@ impl App {
         };
 
         for row in 0..(code_rect.h as usize) {
-            let line_num = topline + row;
             let y = code_rect.y + row as u16;
+            let disp_row = top_row + row;
+            let line_num = match row_map.row_to_entry(disp_row) {
+                RowEntry::Fold { start, count, .. } => {
+                    let is_cursor_row = pane_focused && cursor_line == start;
+                    paint_fold_num_cell(&mut self.screen, num_rect, y, is_cursor_row, &self.theme);
+                    paint_fold_code_row(
+                        &mut self.screen,
+                        code_rect,
+                        y,
+                        count,
+                        is_cursor_row,
+                        &self.theme,
+                    );
+                    continue;
+                }
+                RowEntry::Line(ln) => ln,
+            };
             let Some(line) = lines.get(line_num - 1) else {
                 self.screen.fill_rect(
                     Rect::new(code_rect.x, y, code_rect.w, 1),
@@ -8032,22 +8598,22 @@ impl App {
                 continue;
             }
             let total = if is_left {
-                self.left_lines.len()
+                self.left_row_map.total_rows(self.left_lines.len())
             } else {
-                self.right_lines.len()
+                self.right_row_map.total_rows(self.right_lines.len())
             };
             let top = if is_left {
-                self.left_topline
+                self.left_row_map.line_to_row(self.left_topline)
             } else {
-                self.right_topline
+                self.right_row_map.line_to_row(self.right_topline)
             };
             let cursor = if is_left {
-                Some(self.left_cursor)
+                Some(self.left_row_map.line_to_row(self.left_cursor))
             } else {
-                Some(self.right_cursor)
+                Some(self.right_row_map.line_to_row(self.right_cursor))
             };
             let key = format!(
-                "{}:{}x{}@{}x{}:{}:{}:{}:{:?}:{:?}",
+                "{}:{}x{}@{}x{}:{}:{}:{}:{:?}:{:?}:f{}",
                 self.selected_file,
                 rect.w,
                 rect.h,
@@ -8057,7 +8623,8 @@ impl App {
                 top,
                 rows,
                 cursor,
-                active_chunk
+                active_chunk,
+                self.fold_version
             );
             let cache_slot = if is_left {
                 &mut self.gfx_cache.left_mm_key
@@ -8070,7 +8637,7 @@ impl App {
                 } else {
                     MinimapSide::Right
                 };
-                let marks = marks_from_hunks(&self.hunks, side, active_chunk);
+                let marks = marks_from_hunks(&self.display_hunks, side, active_chunk);
                 let img = render_minimap(
                     &marks,
                     &MinimapSpec {
@@ -8115,7 +8682,9 @@ impl App {
     fn render_cell_gutter(&mut self, rows: usize, active_chunk: Option<usize>) {
         let g = self.layout.gutter;
         let core_w = (g.w as usize).saturating_sub(2).max(1);
-        let mut spec = CellConnectorSpec::new(self.left_topline, self.right_topline, rows, core_w);
+        let left_top_row = self.left_row_map.line_to_row(self.left_topline);
+        let right_top_row = self.right_row_map.line_to_row(self.right_topline);
+        let mut spec = CellConnectorSpec::new(left_top_row, right_top_row, rows, core_w);
         spec.active_chunk = active_chunk;
         spec.wedge_style = self.wedge_style;
         let frame = render_cell_connector_from_paths(&self.base_paths, &spec);
@@ -8131,26 +8700,26 @@ impl App {
                 continue;
             }
             let total = if is_left {
-                self.left_lines.len().max(1)
+                self.left_row_map.total_rows(self.left_lines.len()).max(1)
             } else {
-                self.right_lines.len().max(1)
+                self.right_row_map.total_rows(self.right_lines.len()).max(1)
             };
             let top = if is_left {
-                self.left_topline
+                self.left_row_map.line_to_row(self.left_topline)
             } else {
-                self.right_topline
+                self.right_row_map.line_to_row(self.right_topline)
             };
             let cursor = if is_left {
-                Some(self.left_cursor)
+                Some(self.left_row_map.line_to_row(self.left_cursor))
             } else {
-                Some(self.right_cursor)
+                Some(self.right_row_map.line_to_row(self.right_cursor))
             };
             let side = if is_left {
                 MinimapSide::Left
             } else {
                 MinimapSide::Right
             };
-            let marks = marks_from_hunks(&self.hunks, side, active_chunk);
+            let marks = marks_from_hunks(&self.display_hunks, side, active_chunk);
             paint_cell_minimap(
                 &mut self.screen,
                 rect,
@@ -9984,8 +10553,8 @@ impl App {
     }
 
     fn render_help_modal(&mut self) {
-        let w = 72u16.min(self.screen.width.saturating_sub(2));
-        let h = 24u16.min(self.screen.height.saturating_sub(2));
+        let w = 74u16.min(self.screen.width.saturating_sub(2));
+        let h = 30u16.min(self.screen.height.saturating_sub(2));
         let x = (self.screen.width.saturating_sub(w)) / 2;
         let y = (self.screen.height.saturating_sub(h)) / 2;
         let rect = Rect::new(x, y, w, h);
@@ -10018,7 +10587,8 @@ impl App {
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
             ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
-            ("gzp / gzk", "Toggle panel visibility │ toggle Kitty vs cells"),
+            ("gzp / gzk / gzf", "Toggle panel │ Kitty vs cells │ fold unchanged lines"),
+            ("za/zo/zc/zR/zM", "Diff/Merge: toggle/open/close folds (Enter opens fold)"),
             ("Space / >> / u", "Stage/unstage file or hunk │ apply left hunk │ undo"),
             ("a", "Panel: file actions (discard, delete untracked, ignore)"),
             ("cc", "Commit staged changes (Ctrl-A toggles amend + prefill)"),
@@ -10078,11 +10648,12 @@ pub fn run_external(action: &ExternalAction) -> Result<String, String> {
             scope,
             file,
             line,
+            fold_context,
         } => {
             let nvim = std::env::var("DIFFBANDIT_NVIM").unwrap_or_else(|_| "nvim".to_string());
             let mut cmd = Command::new(&nvim);
             cmd.current_dir(root);
-            let lua_cmd = match scope {
+            let mut lua_cmd = match scope {
                 DiffScope::Files { left, right } => format!(
                     "lua require('diffbandit').files({:?}, {:?})",
                     left.display().to_string(),
@@ -10109,6 +10680,9 @@ pub fn run_external(action: &ExternalAction) -> Result<String, String> {
                     }
                 }
             };
+            if let Some(ctx) = fold_context {
+                lua_cmd.push_str(&format!(" | DiffBandit fold {ctx}"));
+            }
             let status = cmd
                 .arg("-c")
                 .arg(lua_cmd)
@@ -10437,8 +11011,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -10731,8 +11313,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -11185,8 +11775,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -11401,8 +11999,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -11608,8 +12214,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -11804,8 +12418,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -12068,8 +12690,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -12252,8 +12882,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -12428,8 +13066,16 @@ mod tests {
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -12780,8 +13426,16 @@ echo '{{}}'
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
+            display_hunks: Vec::new(),
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
+            fold_unchanged: false,
+            fold_context: 3,
+            fold_groups: Vec::new(),
+            fold_states: Vec::new(),
+            left_row_map: RowMap::identity(),
+            right_row_map: RowMap::identity(),
+            fold_version: 0,
             hunk_stage_states: Vec::new(),
             current_hunk: 0,
             diff_cache: HashMap::new(),
@@ -12978,6 +13632,340 @@ echo '{{}}'
             Some(v) => std::env::set_var("DIFFBANDIT_GH_BIN", v),
             None => std::env::remove_var("DIFFBANDIT_GH_BIN"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn condensed_view_2way_toggle_fold_keys_mouse_search_and_kitty_cells() {
+        // 1. CLI parsing for --fold and --fold-context.
+        let cli_fold = parse_args(["--fold".to_string()]).expect("parse --fold");
+        assert!(cli_fold.fold_unchanged);
+        assert_eq!(cli_fold.fold_context, 3);
+
+        let cli_ctx =
+            parse_args(["--fold-context".to_string(), "2".to_string()]).expect("parse --fold-context");
+        assert!(cli_ctx.fold_unchanged);
+        assert_eq!(cli_ctx.fold_context, 2);
+
+        // 2. Build a 50-line file pair with changes at line 5 and line 45.
+        let dir = std::env::temp_dir().join("diffbandit_tui_fold_2way_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left_path = dir.join("left.rs");
+        let right_path = dir.join("right.rs");
+
+        let mut left_lines: Vec<String> = (1..=50)
+            .map(|i| {
+                if i == 25 {
+                    "let hidden_needle = 42;".to_string()
+                } else {
+                    format!("fn line_{i}() {{}}")
+                }
+            })
+            .collect();
+        let mut right_lines = left_lines.clone();
+        left_lines[4] = "fn changed_top_old() {}".to_string();
+        right_lines[4] = "fn changed_top_new() {}".to_string();
+        left_lines[44] = "fn changed_bot_old() {}".to_string();
+        right_lines[44] = "fn changed_bot_new() {}".to_string();
+
+        std::fs::write(&left_path, format!("{}\n", left_lines.join("\n"))).unwrap();
+        std::fs::write(&right_path, format!("{}\n", right_lines.join("\n"))).unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left_path.display().to_string(),
+            right_path.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), true, false, None).unwrap();
+        let _ = app.render(140, 32);
+        assert!(!app.fold_unchanged);
+        assert_eq!(app.hunks.len(), 2);
+        assert_eq!(app.left_row_map.total_rows(50), 50);
+
+        // 3. Toggle condensed view ON with `gzf`.
+        for ch in "gzf".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.fold_unchanged);
+        // Interior gap lines 6..=44 (39 lines), trimmed by 3 top + 3 bottom => 9..=41 (33 lines).
+        // Trailing gap lines 46..=50 (5 lines), trimmed by 3 top => 49..=50 (2 lines < min_lines 3).
+        // Leading gap lines 1..=4 (4 lines), trimmed by 3 bottom => 1..=1 (1 line < min_lines 3).
+        assert_eq!(app.fold_groups.len(), 1);
+        assert_eq!(app.fold_groups[0].left, FoldRange::new(9, 41));
+        assert_eq!(app.fold_groups[0].count, 33);
+        assert_eq!(app.left_row_map.total_rows(50), 18); // 50 - 32 hidden = 18 rows
+        assert_eq!(app.right_row_map.total_rows(50), 18);
+
+        // Render in Kitty mode and verify top bar badge & fold banner.
+        let kitty_frame = app.render(140, 32);
+        assert!(kitty_frame.contains("fold:3"));
+        assert!(kitty_frame.contains("33 unchanged lines"));
+
+        // Switch to cell mode (`gzk`) and verify clean cell rendering too.
+        for ch in "gzk".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        let cell_frame = app.render(140, 32);
+        assert!(cell_frame.contains("33 unchanged lines"));
+
+        // 4. Cursor movement steps display-row by display-row across the fold banner.
+        app.align_top();
+        // Move cursor to line 8 (row 8, right above fold [9..=41] at row 9).
+        for _ in 0..7 {
+            app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        }
+        assert_eq!(app.right_cursor, 8);
+        // Next `j` lands on the fold banner (start = 9).
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.right_cursor, 9);
+        assert!(app.cursor_is_on_closed_fold());
+        // Next `j` jumps straight past the hidden lines to line 42!
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.right_cursor, 42);
+        assert!(!app.cursor_is_on_closed_fold());
+
+        // 5. Single-click on the fold banner selects it without expanding; Enter expands it!
+        let _ = app.render(140, 32);
+        let top_row = app.right_row_map.line_to_row(app.right_topline);
+        let fold_disp_row = app.right_row_map.line_to_row(9);
+        let click_y = app.layout.right_code.y + (fold_disp_row - top_row) as u16;
+        let click_x = app.layout.right_code.x + 2;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: click_x,
+            row: click_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.right_cursor, 9);
+        assert!(app.cursor_is_on_closed_fold(), "single click selects without expanding");
+
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(!app.cursor_is_on_closed_fold(), "Enter expands closed fold");
+        assert_eq!(app.left_row_map.closed_count(), 0);
+        assert_eq!(app.right_row_map.closed_count(), 0);
+
+        // `zc` closes it again, `zR` opens all, `zM` closes all, `za` toggles.
+        for ch in "zc".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_row_map.closed_count(), 1);
+        for ch in "zR".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_row_map.closed_count(), 0);
+        for ch in "zM".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_row_map.closed_count(), 1);
+        for ch in "za".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_row_map.closed_count(), 0);
+        for ch in "za".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_row_map.closed_count(), 1);
+
+        // 6. Search for a token inside the closed fold auto-opens it; Esc restores it closed!
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "hidden_needle".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_cursor, 25);
+        assert_eq!(
+            app.right_row_map.closed_count(),
+            0,
+            "search auto-opens containing fold"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(
+            app.right_row_map.closed_count(),
+            1,
+            "Esc cancels search and restores closed fold state"
+        );
+
+        // 7. `E` handoff preserves fold_context for diffbandit.nvim.
+        app.handle_key(KeyEvent::from(KeyCode::Char('E')));
+        match app.pending_external.take() {
+            Some(ExternalAction::OpenNvimDiff { fold_context, .. }) => {
+                assert_eq!(fold_context, Some(3));
+            }
+            other => panic!("expected OpenNvimDiff with fold_context, got {other:?}"),
+        }
+
+        // 8. `gzf` toggles condensed view OFF.
+        for ch in "gzf".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!app.fold_unchanged);
+        assert_eq!(app.left_row_map.total_rows(50), 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn condensed_view_3way_merge_toggle_actions_and_conflict_resolution() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_fold_3way_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let base_lines: Vec<String> = (1..=35)
+            .map(|i| {
+                if i == 18 {
+                    "let merge_hidden = 7;".to_string()
+                } else {
+                    format!("fn m_{i}() {{}}")
+                }
+            })
+            .collect();
+        let mut local_lines = base_lines.clone();
+        let mut remote_lines = base_lines.clone();
+        local_lines[1] = "fn conflict_1_local() {}".to_string();
+        remote_lines[1] = "fn conflict_1_remote() {}".to_string();
+        local_lines[33] = "fn conflict_2_local() {}".to_string();
+        remote_lines[33] = "fn conflict_2_remote() {}".to_string();
+
+        let base_p = dir.join("base.rs");
+        let local_p = dir.join("local.rs");
+        let remote_p = dir.join("remote.rs");
+        let out_p = dir.join("out.rs");
+        std::fs::write(&base_p, format!("{}\n", base_lines.join("\n"))).unwrap();
+        std::fs::write(&local_p, format!("{}\n", local_lines.join("\n"))).unwrap();
+        std::fs::write(&remote_p, format!("{}\n", remote_lines.join("\n"))).unwrap();
+        std::fs::write(&out_p, format!("{}\n", base_lines.join("\n"))).unwrap();
+
+        let cli = parse_args([
+            "merge".to_string(),
+            base_p.display().to_string(),
+            local_p.display().to_string(),
+            remote_p.display().to_string(),
+            out_p.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), true, false, None).unwrap();
+        let _ = app.render(160, 32);
+        assert!(app.merge_view.is_some());
+
+        // Toggle condensed view ON with `gzf`.
+        for ch in "gzf".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.fold_unchanged);
+        {
+            let mv = app.merge_view.as_ref().unwrap();
+            assert!(mv.fold_unchanged);
+            assert_eq!(mv.fold_groups.len(), 1);
+            // Unchanged between line 2 and line 34 => lines 3..=33, trimmed 3 top & 3 bot => 6..=30 (25 lines).
+            assert_eq!(mv.fold_groups[0].result, FoldRange::new(6, 30));
+            assert_eq!(mv.local_row_map.closed_count(), 1);
+            assert_eq!(mv.result_row_map.closed_count(), 1);
+            assert_eq!(mv.remote_row_map.closed_count(), 1);
+        }
+
+        let frame = app.render(160, 32);
+        assert!(frame.contains("25 unchanged lines"));
+
+        // Search inside folded merge region auto-opens across all 3 panes; Esc re-closes.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        for ch in "merge_hidden".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.merge_view.as_ref().unwrap().result_cursor, 18);
+        assert_eq!(app.merge_view.as_ref().unwrap().result_row_map.closed_count(), 0);
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.merge_view.as_ref().unwrap().result_row_map.closed_count(), 1);
+
+        // Manually open all folds (`zR`), then resolve conflict #1 (`>>`):
+        // manually opened fold must remain open after live merge re-diff!
+        for ch in "zR".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.merge_view.as_ref().unwrap().result_row_map.closed_count(), 0);
+        app.merge_view.as_mut().unwrap().result_cursor = 2;
+        for ch in ">>".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.merge_view.as_ref().unwrap().result_row_map.closed_count(),
+            0,
+            "manually opened fold stays open after resolving a conflict"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn condensed_view_pr_review_keeps_commented_lines_unfolded_and_guards_banners() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_fold_pr_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left_p = dir.join("app.rs");
+        let right_p = dir.join("app_new.rs");
+
+        // 70 lines with changes at lines 3, 35, and 68 -> two large foldable gaps:
+        // Gap 0: 7..=31 (comment on line 20 -> MUST stay unfolded!)
+        // Gap 1: 39..=64 (no comments -> collapses!)
+        let mut left_lines: Vec<String> = (1..=70).map(|i| format!("let v_{i} = {i};")).collect();
+        let mut right_lines = left_lines.clone();
+        left_lines[2] = "let h1 = 1;".to_string();
+        right_lines[2] = "let h1 = 10;".to_string();
+        left_lines[34] = "let h2 = 2;".to_string();
+        right_lines[34] = "let h2 = 20;".to_string();
+        left_lines[67] = "let h3 = 3;".to_string();
+        right_lines[67] = "let h3 = 30;".to_string();
+
+        std::fs::write(&left_p, format!("{}\n", left_lines.join("\n"))).unwrap();
+        std::fs::write(&right_p, format!("{}\n", right_lines.join("\n"))).unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            left_p.display().to_string(),
+            right_p.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        let entry_path = app.entries[0].path.clone();
+
+        // Attach a minimal PR review session with a thread on unchanged line 20 (RIGHT).
+        let mut details = diffbandit_vcs::PrDetails::default();
+        details.summary.number = 7;
+        details.threads.push(diffbandit_vcs::pr::PrReviewThread {
+            id: "t1".to_string(),
+            path: entry_path,
+            line: Some(20),
+            original_line: Some(20),
+            start_line: None,
+            original_start_line: None,
+            diff_hunk: String::new(),
+            side: PrDiffSide::Right,
+            is_resolved: false,
+            is_outdated: false,
+            comments: Vec::new(),
+        });
+        app.pr_review = Some(PrReviewSession::new(details, true));
+
+        // Enable condensed view (`gzf`).
+        for ch in "gzf".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.fold_groups.len(), 2);
+        // Fold 0 covers line 20 -> stays open (`false`); Fold 1 has no comments -> closed (`true`).
+        assert!(!app.fold_states[0], "fold containing PR thread stays open");
+        assert!(app.fold_states[1], "uncommented fold collapses");
+        assert_eq!(app.right_row_map.closed_count(), 1);
+
+        // Place cursor on closed fold 1 banner (`start = 39`) and verify `c` and `V` are guarded.
+        app.right_cursor = app.fold_groups[1].right.start;
+        assert!(app.cursor_is_on_closed_fold());
+        app.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(app.pr_review.as_ref().unwrap().modal.is_none());
+        assert!(app.status_msg.contains("Expand folded lines"));
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        assert!(app.pr_review.as_ref().unwrap().visual_anchor.is_none());
+        assert!(app.status_msg.contains("Expand folded lines"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
