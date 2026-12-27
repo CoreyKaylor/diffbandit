@@ -6,6 +6,7 @@ mod cell_render;
 mod cli;
 mod detect;
 mod fuzzy;
+mod image_view;
 mod log_view;
 mod merge_view;
 mod ops_view;

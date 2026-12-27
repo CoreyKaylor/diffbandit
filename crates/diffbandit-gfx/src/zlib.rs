@@ -465,3 +465,292 @@ pub fn encode_png(image: &RgbaImage) -> Vec<u8> {
     push_png_chunk(&mut png, b"IEND", &[]);
     png
 }
+
+// ---------------------------------------------------------------------------
+// Pure-Rust RFC 1950 / RFC 1951 zlib inflater (stored, fixed, dynamic Huffman)
+// ---------------------------------------------------------------------------
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure(&mut self, n: u32) {
+        while self.bits < n && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        self.ensure(n);
+        if self.bits < n {
+            return None;
+        }
+        let v = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Some(v)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bits & 7;
+        self.buf >>= drop;
+        self.bits -= drop;
+    }
+
+    fn read_u16_le(&mut self) -> Option<u16> {
+        self.align_byte();
+        let lo = self.read_bits(8)? as u16;
+        let hi = self.read_bits(8)? as u16;
+        Some(lo | (hi << 8))
+    }
+
+    fn read_exact_bytes(&mut self, len: usize, out: &mut Vec<u8>) -> Option<()> {
+        self.align_byte();
+        let mut remaining = len;
+        while remaining > 0 && self.bits >= 8 {
+            out.push((self.buf & 0xff) as u8);
+            self.buf >>= 8;
+            self.bits -= 8;
+            remaining -= 1;
+        }
+        if remaining > 0 {
+            if self.pos + remaining > self.data.len() {
+                return None;
+            }
+            out.extend_from_slice(&self.data[self.pos..self.pos + remaining]);
+            self.pos += remaining;
+        }
+        Some(())
+    }
+}
+
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn from_lengths(lengths: &[u8]) -> Option<Self> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len as usize >= 16 {
+                return None;
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut offsets = [0u16; 16];
+        let mut total = 0u16;
+        for bits in 1..16 {
+            offsets[bits] = total;
+            total = total.checked_add(counts[bits])?;
+        }
+        let mut symbols = vec![0u16; total as usize];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let idx = offsets[len as usize] as usize;
+                symbols[idx] = sym as u16;
+                offsets[len as usize] += 1;
+            }
+        }
+        Some(Self { counts, symbols })
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader<'_>) -> Option<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for bits in 1..16 {
+            code |= br.read_bits(1)? as i32;
+            let count = self.counts[bits] as i32;
+            if code - count < first {
+                return self.symbols.get((index + (code - first)) as usize).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+fn fixed_huffman() -> (Huffman, Huffman) {
+    let mut lit = [0u8; 288];
+    for v in &mut lit[0..=143] {
+        *v = 8;
+    }
+    for v in &mut lit[144..=255] {
+        *v = 9;
+    }
+    for v in &mut lit[256..=279] {
+        *v = 7;
+    }
+    for v in &mut lit[280..=287] {
+        *v = 8;
+    }
+    let dist = [5u8; 32];
+    (
+        Huffman::from_lengths(&lit).unwrap(),
+        Huffman::from_lengths(&dist).unwrap(),
+    )
+}
+
+fn read_dynamic_huffman(br: &mut BitReader<'_>) -> Option<(Huffman, Huffman)> {
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 30 {
+        return None;
+    }
+    let mut cl_lens = [0u8; 19];
+    for i in 0..hclen {
+        cl_lens[CL_ORDER[i]] = br.read_bits(3)? as u8;
+    }
+    let cl_tree = Huffman::from_lengths(&cl_lens)?;
+    let total = hlit + hdist;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let sym = cl_tree.decode(br)?;
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let prev = *lengths.last()?;
+                let rep = br.read_bits(2)? as usize + 3;
+                for _ in 0..rep {
+                    if lengths.len() >= total {
+                        return None;
+                    }
+                    lengths.push(prev);
+                }
+            }
+            17 => {
+                let rep = br.read_bits(3)? as usize + 3;
+                for _ in 0..rep {
+                    if lengths.len() >= total {
+                        return None;
+                    }
+                    lengths.push(0);
+                }
+            }
+            18 => {
+                let rep = br.read_bits(7)? as usize + 11;
+                for _ in 0..rep {
+                    if lengths.len() >= total {
+                        return None;
+                    }
+                    lengths.push(0);
+                }
+            }
+            _ => return None,
+        }
+    }
+    let lit_tree = Huffman::from_lengths(&lengths[..hlit])?;
+    let dist_tree = Huffman::from_lengths(&lengths[hlit..])?;
+    Some((lit_tree, dist_tree))
+}
+
+/// Decompress an RFC 1950 zlib stream into raw bytes.
+pub fn decompress_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 6 {
+        return None;
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0f) != 8 {
+        return None;
+    }
+    if (((cmf as u16) << 8) | (flg as u16)) % 31 != 0 {
+        return None;
+    }
+    let mut start = 2usize;
+    if (flg & 0x20) != 0 {
+        start += 4; // FDICT
+    }
+    if start >= data.len() {
+        return None;
+    }
+
+    let mut br = BitReader::new(&data[start..]);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4));
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = br.read_u16_le()? as usize;
+                let nlen = br.read_u16_le()?;
+                if (len as u16) != !nlen {
+                    return None;
+                }
+                br.read_exact_bytes(len, &mut out)?;
+            }
+            1 | 2 => {
+                let (lit_tree, dist_tree) = if btype == 1 {
+                    fixed_huffman()
+                } else {
+                    read_dynamic_huffman(&mut br)?
+                };
+                loop {
+                    let sym = lit_tree.decode(&mut br)?;
+                    if sym < 256 {
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let li = (sym as usize).checked_sub(257)?;
+                        if li >= LEN_BASE.len() {
+                            return None;
+                        }
+                        let length =
+                            LEN_BASE[li] as usize + br.read_bits(LEN_EXTRA[li] as u32)? as usize;
+                        let di = dist_tree.decode(&mut br)? as usize;
+                        if di >= DIST_BASE.len() {
+                            return None;
+                        }
+                        let dist =
+                            DIST_BASE[di] as usize + br.read_bits(DIST_EXTRA[di] as u32)? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return None;
+                        }
+                        out.reserve(length);
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Some(out)
+}

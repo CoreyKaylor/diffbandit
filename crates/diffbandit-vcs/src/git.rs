@@ -8,7 +8,8 @@ use diffbandit_diff::{staging, DiffOptions, Hunk};
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, BranchInfo, CommitDetails, CommitFileStat, CommitInfo,
+    is_binary_bytes, is_svg_or_image_path, read_file_lossy, read_file_with_bytes, BranchInfo,
+    CommitDetails, CommitFileStat, CommitInfo,
     ConflictBlobs, DiffScope, FileBlobs, FileEntry, FileStatus, LoadedDiff, RepoSummary,
     StageState, StashInfo,
 };
@@ -263,32 +264,44 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
 }
 
 fn read_git_object(root: &Path, spec: &str) -> (String, bool) {
+    let (text, is_bin, _) = read_git_object_with_bytes(root, spec, false);
+    (text, is_bin)
+}
+
+fn read_git_object_with_bytes(
+    root: &Path,
+    spec: &str,
+    keep_bytes: bool,
+) -> (String, bool, Option<Vec<u8>>) {
     match run_git(root, &["show", spec]) {
         Ok(bytes) => {
             if is_binary_bytes(&bytes) {
-                (format!("[binary blob: {} bytes]\n", bytes.len()), true)
+                (format!("[binary blob: {} bytes]\n", bytes.len()), true, Some(bytes))
             } else {
-                (String::from_utf8_lossy(&bytes).into_owned(), false)
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                (text, false, keep_bytes.then_some(bytes))
             }
         }
-        Err(_) => (String::new(), false),
+        Err(_) => (String::new(), false, None),
     }
 }
 
 pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<LoadedDiff, String> {
     let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+    let keep_l = is_svg_or_image_path(Path::new(left_path));
+    let keep_r = is_svg_or_image_path(Path::new(&entry.path));
     match scope {
         DiffScope::WorkingTree => {
-            let (left_text, lb) = if entry.status == FileStatus::Untracked {
-                (String::new(), false)
+            let (left_text, lb, left_bytes) = if entry.status == FileStatus::Untracked {
+                (String::new(), false, None)
             } else {
-                read_git_object(root, &format!("HEAD:{left_path}"))
+                read_git_object_with_bytes(root, &format!("HEAD:{left_path}"), keep_l)
             };
             let full = root.join(&entry.path);
-            let (right_text, rb) = if entry.status == FileStatus::Deleted {
-                (String::new(), false)
+            let (right_text, rb, right_bytes) = if entry.status == FileStatus::Deleted {
+                (String::new(), false, None)
             } else {
-                read_file_lossy(&full)
+                read_file_with_bytes(&full)
             };
             Ok(LoadedDiff {
                 left_text,
@@ -301,11 +314,15 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("worktree  {}", entry.path),
                 editable_path: full.exists().then_some(full),
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Staged => {
-            let (left_text, lb) = read_git_object(root, &format!("HEAD:{left_path}"));
-            let (right_text, rb) = read_git_object(root, &format!(":{}", entry.path));
+            let (left_text, lb, left_bytes) =
+                read_git_object_with_bytes(root, &format!("HEAD:{left_path}"), keep_l);
+            let (right_text, rb, right_bytes) =
+                read_git_object_with_bytes(root, &format!(":{}", entry.path), keep_r);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -313,6 +330,8 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("index  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Compare { base, direct } => {
@@ -320,13 +339,13 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
             let short = run_git_str(root, &["rev-parse", "--short", &rev])
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| rev.clone());
-            let (left_text, lb) = if entry.status == FileStatus::Untracked {
-                (String::new(), false)
+            let (left_text, lb, left_bytes) = if entry.status == FileStatus::Untracked {
+                (String::new(), false, None)
             } else {
-                read_git_object(root, &format!("{rev}:{left_path}"))
+                read_git_object_with_bytes(root, &format!("{rev}:{left_path}"), keep_l)
             };
             let full = root.join(&entry.path);
-            let (right_text, rb) = read_file_lossy(&full);
+            let (right_text, rb, right_bytes) = read_file_with_bytes(&full);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -334,6 +353,8 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("worktree  {}", entry.path),
                 editable_path: full.exists().then_some(full),
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Range {
@@ -348,8 +369,10 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
             } else {
                 left.clone()
             };
-            let (left_text, lb) = read_git_object(root, &format!("{left_rev}:{left_path}"));
-            let (right_text, rb) = read_git_object(root, &format!("{right}:{}", entry.path));
+            let (left_text, lb, left_bytes) =
+                read_git_object_with_bytes(root, &format!("{left_rev}:{left_path}"), keep_l);
+            let (right_text, rb, right_bytes) =
+                read_git_object_with_bytes(root, &format!("{right}:{}", entry.path), keep_r);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -357,6 +380,8 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("{right}  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Commit(rev) => {
@@ -367,12 +392,13 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
             };
             let parent = format!("{rev}^");
             let has_parent = run_git(root, &["rev-parse", "--verify", "--quiet", &parent]).is_ok();
-            let (left_text, lb) = if has_parent {
-                read_git_object(root, &format!("{parent}:{left_path}"))
+            let (left_text, lb, left_bytes) = if has_parent {
+                read_git_object_with_bytes(root, &format!("{parent}:{left_path}"), keep_l)
             } else {
-                (String::new(), false)
+                (String::new(), false, None)
             };
-            let (right_text, rb) = read_git_object(root, &format!("{rev}:{}", entry.path));
+            let (right_text, rb, right_bytes) =
+                read_git_object_with_bytes(root, &format!("{rev}:{}", entry.path), keep_r);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -384,6 +410,8 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("{short}  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Files { .. } => Err("file scope handled at repo level".to_string()),

@@ -170,6 +170,8 @@ pub struct LoadedDiff {
     pub right_label: String,
     pub editable_path: Option<PathBuf>,
     pub is_binary: bool,
+    pub left_bytes: Option<Vec<u8>>,
+    pub right_bytes: Option<Vec<u8>>,
 }
 
 /// One commit in the repository DAG / log.
@@ -1583,21 +1585,39 @@ pub fn is_binary_bytes(bytes: &[u8]) -> bool {
 }
 
 pub fn read_file_lossy(path: &Path) -> (String, bool) {
+    let (text, is_bin, _) = read_file_with_bytes(path);
+    (text, is_bin)
+}
+
+pub fn read_file_with_bytes(path: &Path) -> (String, bool, Option<Vec<u8>>) {
     match std::fs::read(path) {
         Ok(bytes) => {
             if is_binary_bytes(&bytes) {
-                (format!("[binary file: {} bytes]\n", bytes.len()), true)
+                (format!("[binary file: {} bytes]\n", bytes.len()), true, Some(bytes))
             } else {
-                (String::from_utf8_lossy(&bytes).into_owned(), false)
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let keep = is_svg_or_image_path(path);
+                (text, false, keep.then_some(bytes))
             }
         }
-        Err(_) => (String::new(), false),
+        Err(_) => (String::new(), false, None),
     }
 }
 
+pub fn is_svg_or_image_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("png" | "jpg" | "jpeg" | "jpe" | "webp" | "gif" | "bmp" | "ico" | "tif" | "tiff" | "qoi" | "tga" | "avif" | "svg")
+    )
+}
+
 pub fn load_file_pair(left: &Path, right: &Path) -> Result<LoadedDiff, String> {
-    let (left_text, lb) = read_file_lossy(left);
-    let (right_text, rb) = read_file_lossy(right);
+    let (left_text, lb, left_bytes) = read_file_with_bytes(left);
+    let (right_text, rb, right_bytes) = read_file_with_bytes(right);
     Ok(LoadedDiff {
         left_text,
         right_text,
@@ -1605,6 +1625,8 @@ pub fn load_file_pair(left: &Path, right: &Path) -> Result<LoadedDiff, String> {
         right_label: right.display().to_string(),
         editable_path: right.exists().then(|| right.to_path_buf()),
         is_binary: lb || rb,
+        left_bytes,
+        right_bytes,
     })
 }
 

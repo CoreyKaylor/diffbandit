@@ -33,6 +33,7 @@ use crate::cell_render::{
 };
 use crate::cli::CliArgs;
 use crate::fuzzy::FilterBar;
+use crate::image_view::{ImageDiffState, ID_IMAGE_DIFF};
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::ops_view::{OpsFocus, OpsView};
@@ -363,6 +364,7 @@ pub struct App {
     pub layout: LayoutRects,
     pub visible_ribbons: Vec<Ribbon>,
     gfx_cache: GfxCache,
+    pub image_view: ImageDiffState,
     screen: Screen,
 }
 
@@ -485,6 +487,7 @@ impl App {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(80, 24),
         };
 
@@ -554,14 +557,20 @@ impl App {
         }
         self.log_view.invalidate_gfx();
         self.branches_view.invalidate_gfx();
+        self.image_view.invalidate();
     }
 
     /// Kitty escape sequences to delete all active virtual images cleanly.
     pub fn kitty_cleanup_seq(&mut self) -> String {
         let mut out = String::new();
-        if self.gfx_cache.transmitted_any || self.gfx_cache.logo_transmitted {
+        if self.gfx_cache.transmitted_any
+            || self.gfx_cache.logo_transmitted
+            || self.image_view.placed_grid.is_some()
+        {
             self.gfx_cache.transmitted_any = false;
             self.gfx_cache.logo_transmitted = false;
+            self.image_view.placed_grid = None;
+            self.image_view.invalidate();
             self.gfx_cache.ribbon_key.clear();
             self.gfx_cache.left_mm_key.clear();
             self.gfx_cache.right_mm_key.clear();
@@ -570,6 +579,7 @@ impl App {
                 kitty::delete(ID_MM_LEFT),
                 kitty::delete(ID_MM_RIGHT),
                 kitty::delete(ID_TITLE_LOGO),
+                kitty::delete(ID_IMAGE_DIFF),
             ];
             if self.in_tmux {
                 out.push_str(&kitty::wrap_tmux_all(&cmds));
@@ -766,7 +776,7 @@ impl App {
     }
 
     fn clear_2way_kitty(&mut self) {
-        if self.gfx_cache.transmitted_any {
+        if self.gfx_cache.transmitted_any || self.image_view.placed_grid.is_some() {
             self.gfx_cache.transmitted_any = false;
             self.gfx_cache.ribbon_key.clear();
             self.gfx_cache.left_mm_key.clear();
@@ -775,7 +785,10 @@ impl App {
                 kitty::delete(ID_RIBBONS),
                 kitty::delete(ID_MM_LEFT),
                 kitty::delete(ID_MM_RIGHT),
+                kitty::delete(ID_IMAGE_DIFF),
             ];
+            self.image_view.invalidate();
+            self.image_view.placed_grid = None;
             if self.in_tmux {
                 self.pending_kitty_deletes
                     .push_str(&kitty::wrap_tmux_all(&cmds));
@@ -967,6 +980,10 @@ impl App {
         let Some(entry) = self.entries.get(self.selected_file).cloned() else {
             self.search.clear();
             self.clear_merge_view();
+            if self.image_view.active || self.image_view.placed_grid.is_some() {
+                self.clear_2way_kitty();
+            }
+            self.image_view.clear();
             self.loaded = None;
             self.left_lines.clear();
             self.right_lines.clear();
@@ -1093,6 +1110,8 @@ impl App {
                                         right_label: format!("{} ({short_r})", entry.path),
                                         editable_path: None,
                                         is_binary: false,
+                                        left_bytes: None,
+                                        right_bytes: None,
                                     })
                                 }
                             } else {
@@ -1146,6 +1165,12 @@ impl App {
                 self.hunks = item.hunks;
                 self.hunk_stage_states = item.staged_states;
                 self.loaded = Some(item.loaded);
+                let was_img = self.image_view.active || self.image_view.placed_grid.is_some();
+                self.image_view
+                    .load_from_loaded(&entry.path, self.loaded.as_ref(), self.use_kitty);
+                if self.image_view.active || was_img {
+                    self.clear_2way_kitty();
+                }
 
                 // Default to right pane unless right is empty (deleted file).
                 self.active_side = if self.right_lines.is_empty() && !self.left_lines.is_empty() {
@@ -3636,6 +3661,10 @@ impl App {
     }
 
     fn next_hunk(&mut self) {
+        if self.use_kitty && self.image_view.active {
+            self.status_msg = self.image_view.step_region(1);
+            return;
+        }
         if self.hunks.is_empty() {
             self.confirm_file_boundary(BoundaryDir::Next);
             return;
@@ -3660,6 +3689,10 @@ impl App {
     }
 
     fn prev_hunk(&mut self) {
+        if self.use_kitty && self.image_view.active {
+            self.status_msg = self.image_view.step_region(-1);
+            return;
+        }
         if self.hunks.is_empty() {
             self.confirm_file_boundary(BoundaryDir::Prev);
             return;
@@ -5366,6 +5399,30 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        if self.use_kitty
+            && self.merge_view.is_none()
+            && self.sidebar_tab == SidebarTab::Files
+            && (self.image_view.active || self.image_view.has_images())
+        {
+            if let Some(msg) = self
+                .image_view
+                .handle_key(key, self.focus == Focus::Sidebar)
+            {
+                if !self.image_view.active {
+                    let del = kitty::delete(ID_IMAGE_DIFF);
+                    if self.in_tmux {
+                        self.pending_kitty_deletes
+                            .push_str(&kitty::wrap_tmux_passthrough(&del));
+                    } else {
+                        self.pending_kitty_deletes.push_str(&del);
+                    }
+                    self.image_view.placed_grid = None;
+                }
+                self.status_msg = msg;
+                return;
             }
         }
 
@@ -8122,6 +8179,28 @@ impl App {
 
         let rows = self.layout.left_code.h as usize;
         if rows == 0 {
+            return;
+        }
+
+        if self.use_kitty && self.image_view.active {
+            let x0 = self.layout.left_minimap.x.min(self.layout.left_code.x);
+            let x1 = (self.layout.right_minimap.x + self.layout.right_minimap.w)
+                .max(self.layout.right_code.x + self.layout.right_code.w);
+            let area = Rect::new(
+                x0,
+                self.layout.left_code.y,
+                x1.saturating_sub(x0),
+                self.layout.left_code.h,
+            );
+            self.image_view.render(
+                &mut self.screen,
+                area,
+                self.cell,
+                self.colorspace,
+                &self.theme,
+                self.in_tmux,
+                kitty_prefix,
+            );
             return;
         }
 
@@ -11071,6 +11150,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(120, 30),
         };
         app.refresh_all();
@@ -11373,6 +11453,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 30),
         };
         app.refresh_all();
@@ -11835,6 +11916,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(120, 30),
         };
         app.refresh_all();
@@ -12059,6 +12141,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 32),
         };
         app.refresh_all();
@@ -12274,6 +12357,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 32),
         };
         app.refresh_all();
@@ -12478,6 +12562,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 32),
         };
         app.refresh_all();
@@ -12750,6 +12835,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 30),
         };
         app.refresh_all();
@@ -12942,6 +13028,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(140, 32),
         };
         app.refresh_all();
@@ -13126,6 +13213,7 @@ mod tests {
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(150, 32),
         };
         app.refresh_all();
@@ -13486,6 +13574,7 @@ echo '{{}}'
             layout: LayoutRects::default(),
             visible_ribbons: Vec::new(),
             gfx_cache: GfxCache::default(),
+            image_view: ImageDiffState::new(),
             screen: Screen::new(160, 36),
         };
         app.refresh_all();

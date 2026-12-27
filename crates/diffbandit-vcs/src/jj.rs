@@ -22,7 +22,8 @@ use diffbandit_diff::{DiffOptions, Hunk};
 
 use crate::undo::{UndoEntry, UndoTarget};
 use crate::{
-    is_binary_bytes, read_file_lossy, BranchDetails, BranchInfo, CommitDetails, CommitFileStat,
+    is_binary_bytes, is_svg_or_image_path, read_file_lossy, read_file_with_bytes, BranchDetails,
+    BranchInfo, CommitDetails, CommitFileStat,
     CommitInfo, ConflictBlobs, DiffScope, FileBlobs, FileEntry, FileStatus, JjRebaseMode,
     LoadedDiff, OpLogDetails, OpLogEntry, OperationOutcome, RepoSummary, StageState,
 };
@@ -366,16 +367,23 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
 }
 
 fn jj_file_show(root: &Path, rev: &str, path: &str) -> (String, bool) {
+    let (text, is_bin, _) = jj_file_show_with_bytes(root, rev, path);
+    (text, is_bin)
+}
+
+fn jj_file_show_with_bytes(root: &Path, rev: &str, path: &str) -> (String, bool, Option<Vec<u8>>) {
     let fs = fileset(path);
+    let keep = is_svg_or_image_path(Path::new(path));
     match run_jj_read(root, &["file", "show", "-r", rev, "--", &fs]) {
         Ok(bytes) => {
             if is_binary_bytes(&bytes) {
-                (format!("[binary file: {} bytes]\n", bytes.len()), true)
+                (format!("[binary file: {} bytes]\n", bytes.len()), true, Some(bytes))
             } else {
-                (String::from_utf8_lossy(&bytes).into_owned(), false)
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                (text, false, keep.then_some(bytes))
             }
         }
-        Err(_) => (String::new(), false),
+        Err(_) => (String::new(), false, None),
     }
 }
 
@@ -388,12 +396,12 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 "@-"
             };
             let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
-            let (left_text, lb) = jj_file_show(root, base_rev, left_path);
+            let (left_text, lb, left_bytes) = jj_file_show_with_bytes(root, base_rev, left_path);
             let full = root.join(&entry.path);
-            let (right_text, rb) = if entry.status == FileStatus::Deleted {
-                (String::new(), false)
+            let (right_text, rb, right_bytes) = if entry.status == FileStatus::Deleted {
+                (String::new(), false, None)
             } else {
-                read_file_lossy(&full)
+                read_file_with_bytes(&full)
             };
             Ok(LoadedDiff {
                 left_text,
@@ -402,12 +410,14 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("@  {}", entry.path),
                 editable_path: full.exists().then_some(full),
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Staged => {
             let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
-            let (left_text, lb) = jj_file_show(root, "@--", left_path);
-            let (right_text, rb) = jj_file_show(root, "@-", &entry.path);
+            let (left_text, lb, left_bytes) = jj_file_show_with_bytes(root, "@--", left_path);
+            let (right_text, rb, right_bytes) = jj_file_show_with_bytes(root, "@-", &entry.path);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -415,17 +425,19 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("@-  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Compare { base, .. } => {
             let from = base.as_deref().unwrap_or("trunk()");
             let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
-            let (left_text, lb) = jj_file_show(root, from, left_path);
+            let (left_text, lb, left_bytes) = jj_file_show_with_bytes(root, from, left_path);
             let full = root.join(&entry.path);
-            let (right_text, rb) = if entry.status == FileStatus::Deleted {
-                (String::new(), false)
+            let (right_text, rb, right_bytes) = if entry.status == FileStatus::Deleted {
+                (String::new(), false, None)
             } else {
-                read_file_lossy(&full)
+                read_file_with_bytes(&full)
             };
             Ok(LoadedDiff {
                 left_text,
@@ -434,12 +446,14 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("@  {}", entry.path),
                 editable_path: full.exists().then_some(full),
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Range { left, right, .. } => {
             let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
-            let (left_text, lb) = jj_file_show(root, left, left_path);
-            let (right_text, rb) = jj_file_show(root, right, &entry.path);
+            let (left_text, lb, left_bytes) = jj_file_show_with_bytes(root, left, left_path);
+            let (right_text, rb, right_bytes) = jj_file_show_with_bytes(root, right, &entry.path);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -447,13 +461,15 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("{right}  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Commit(rev) => {
             let parent = format!("{rev}-");
             let left_path = entry.old_path.as_deref().unwrap_or(&entry.path);
-            let (left_text, lb) = jj_file_show(root, &parent, left_path);
-            let (right_text, rb) = jj_file_show(root, rev, &entry.path);
+            let (left_text, lb, left_bytes) = jj_file_show_with_bytes(root, &parent, left_path);
+            let (right_text, rb, right_bytes) = jj_file_show_with_bytes(root, rev, &entry.path);
             Ok(LoadedDiff {
                 left_text,
                 right_text,
@@ -461,6 +477,8 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_label: format!("{rev}  {}", entry.path),
                 editable_path: None,
                 is_binary: lb || rb,
+                left_bytes,
+                right_bytes,
             })
         }
         DiffScope::Files { .. } => Err("file scope handled at repo level".to_string()),

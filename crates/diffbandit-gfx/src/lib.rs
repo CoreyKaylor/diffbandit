@@ -7,6 +7,7 @@ pub mod cell_connector;
 pub mod color;
 pub mod curves;
 pub mod graph;
+pub mod image_diff;
 pub mod kitty;
 pub mod minimap;
 pub mod raster;
@@ -29,6 +30,12 @@ pub use curves::{
 pub use graph::{
     compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, GraphCommit,
     GraphLayout, GraphPalette, GraphRenderSpec, GraphRow,
+};
+pub use image_diff::{
+    analyze_image_diff, compose_image_diff, compose_image_diff_kitty, decode_bmp,
+    decode_image_bytes, decode_image_file, decode_png, detect_format_bytes, detect_format_path,
+    is_image_path, sample_aligned, DecodedImage, ImageAnchor, ImageBackdrop, ImageComposeSpec,
+    ImageDiffAnalysis, ImageDiffMode, ImageDiffRegion, ImageDiffSpec, ImageFormat,
 };
 pub use minimap::{
     line_for_pixel_y, marks_from_hunks, render_minimap, MinimapMark, MinimapPalette, MinimapSide,

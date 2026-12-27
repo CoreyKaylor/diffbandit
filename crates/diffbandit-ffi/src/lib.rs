@@ -14,6 +14,11 @@ use diffbandit_diff::{
     changed_spans, compute_hunks, compute_hunks_from_lines, DiffOptions, EolFlags, Hunk, HunkKind,
     HunkSide,
 };
+use diffbandit_gfx::image_diff::{
+    analyze_image_diff, compose_image_diff, compose_image_diff_kitty, decode_image_bytes,
+    decode_image_file, DecodedImage, ImageAnchor, ImageBackdrop, ImageComposeSpec,
+    ImageDiffAnalysis, ImageDiffMode, ImageDiffSpec, ImageFormat,
+};
 use diffbandit_gfx::kitty;
 use diffbandit_gfx::{
     compute_graph_layout, line_for_pixel_y, pressure_core_width_for_hunks, render_graph_cells,
@@ -26,7 +31,7 @@ thread_local! {
     static RGBA_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-pub const DB_ABI_VERSION: u32 = 2;
+pub const DB_ABI_VERSION: u32 = 3;
 
 pub const DB_HUNK_ADD: u32 = 0;
 pub const DB_HUNK_DELETE: u32 = 1;
@@ -1316,6 +1321,423 @@ pub unsafe extern "C" fn db_pressure_core_width(
     .unwrap_or(min_width.max(3))
 }
 
+// ============================================================================
+// ABI v3: Visual Image Diffing (Kitty Graphics)
+// ============================================================================
+
+pub struct DbImage {
+    inner: DecodedImage,
+}
+
+pub struct DbImageDiffResult {
+    inner: ImageDiffAnalysis,
+    flat_regions: Vec<DbImageRect>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub orig_width: u32,
+    pub orig_height: u32,
+    pub format: u32,
+    pub has_alpha: u8,
+    pub _pad: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbRgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbImageRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub changed_pixels: u32,
+    pub max_delta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbImageDiffSummary {
+    pub changed_pixels: u64,
+    pub total_pixels: u64,
+    pub changed_ratio: f64,
+    pub mae: f64,
+    pub psnr: f64,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub size_mismatch: u8,
+    pub identical: u8,
+    pub _pad: [u8; 2],
+    pub regions: *const DbImageRect,
+    pub regions_len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbImageDiffSpec {
+    pub threshold: f32,
+    pub ignore_antialiasing: u8,
+    pub anchor: u8,
+    pub cluster_radius_px: u16,
+    pub max_regions: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbImageComposeSpec {
+    pub cols: u32,
+    pub rows: u32,
+    pub cell_w: u32,
+    pub cell_h: u32,
+    pub mode: u32,
+    pub split_pos: f32,
+    pub swipe_vertical: u8,
+    pub flicker_side: u8,
+    pub diff_style: u8,
+    pub backdrop: u8,
+    pub onion_alpha: f32,
+    pub subtract_gain: f32,
+    pub anchor: u8,
+    pub show_boxes: u8,
+    pub show_loupe: u8,
+    pub display_p3: u8,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub active_region: u32,
+    pub loupe_x: u32,
+    pub loupe_y: u32,
+    pub theme_bg: DbRgb,
+    pub divider_color: DbRgb,
+    pub add_color: DbRgb,
+    pub delete_color: DbRgb,
+    pub change_color: DbRgb,
+    pub active_box_color: DbRgb,
+    pub inactive_box_color: DbRgb,
+    pub loupe_color: DbRgb,
+}
+
+fn convert_compose_spec(s: &DbImageComposeSpec) -> ImageComposeSpec {
+    ImageComposeSpec {
+        cols: s.cols,
+        rows: s.rows,
+        cell_w: s.cell_w,
+        cell_h: s.cell_h,
+        mode: ImageDiffMode::from_u32(s.mode),
+        split_pos: s.split_pos,
+        swipe_vertical: s.swipe_vertical != 0,
+        flicker_side: s.flicker_side,
+        heatmap: s.diff_style != 0,
+        backdrop: ImageBackdrop::from_u8(s.backdrop),
+        onion_alpha: s.onion_alpha,
+        subtract_gain: s.subtract_gain,
+        anchor: ImageAnchor::from_u8(s.anchor),
+        show_boxes: s.show_boxes != 0,
+        show_loupe: s.show_loupe != 0,
+        display_p3: s.display_p3 != 0,
+        zoom: s.zoom,
+        pan_x: s.pan_x,
+        pan_y: s.pan_y,
+        active_region: if s.active_region == u32::MAX {
+            None
+        } else {
+            Some(s.active_region as usize)
+        },
+        loupe_x: s.loupe_x,
+        loupe_y: s.loupe_y,
+        theme_bg: s.theme_bg.into(),
+        divider_color: s.divider_color.into(),
+        add_color: s.add_color.into(),
+        delete_color: s.delete_color.into(),
+        change_color: s.change_color.into(),
+        active_box_color: s.active_box_color.into(),
+        inactive_box_color: s.inactive_box_color.into(),
+        loupe_color: s.loupe_color.into(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_decode_bytes(
+    ptr: *const u8,
+    len: usize,
+    format_hint: u32,
+    max_dim: u32,
+) -> *mut DbImage {
+    catch_unwind(|| {
+        if ptr.is_null() || len == 0 {
+            return ptr::null_mut();
+        }
+        let bytes = slice::from_raw_parts(ptr, len);
+        let Some(img) = decode_image_bytes(bytes, ImageFormat::from_u32(format_hint), max_dim) else {
+            return ptr::null_mut();
+        };
+        Box::into_raw(Box::new(DbImage { inner: img }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_decode_file(
+    path_ptr: *const u8,
+    path_len: usize,
+    max_dim: u32,
+) -> *mut DbImage {
+    catch_unwind(|| {
+        let Some(path_str) = bytes_to_str(path_ptr, path_len) else {
+            return ptr::null_mut();
+        };
+        let Some(img) = decode_image_file(std::path::Path::new(path_str), max_dim) else {
+            return ptr::null_mut();
+        };
+        Box::into_raw(Box::new(DbImage { inner: img }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_from_rgba(
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    orig_width: u32,
+    orig_height: u32,
+    format_code: u32,
+    has_alpha: bool,
+) -> *mut DbImage {
+    catch_unwind(|| {
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if rgba_ptr.is_null() || expected == 0 || rgba_len < expected {
+            return ptr::null_mut();
+        }
+        let pixels = slice::from_raw_parts(rgba_ptr, expected).to_vec();
+        Box::into_raw(Box::new(DbImage {
+            inner: DecodedImage {
+                width,
+                height,
+                orig_width: orig_width.max(width),
+                orig_height: orig_height.max(height),
+                format: ImageFormat::from_u32(format_code),
+                has_alpha,
+                pixels,
+            },
+        }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_info(img: *const DbImage) -> DbImageInfo {
+    catch_unwind(|| {
+        if img.is_null() {
+            return DbImageInfo {
+                width: 0,
+                height: 0,
+                orig_width: 0,
+                orig_height: 0,
+                format: 0,
+                has_alpha: 0,
+                _pad: [0; 3],
+            };
+        }
+        let i = &(*img).inner;
+        DbImageInfo {
+            width: i.width,
+            height: i.height,
+            orig_width: i.orig_width,
+            orig_height: i.orig_height,
+            format: i.format as u32,
+            has_alpha: u8::from(i.has_alpha),
+            _pad: [0; 3],
+        }
+    })
+    .unwrap_or(DbImageInfo {
+        width: 0,
+        height: 0,
+        orig_width: 0,
+        orig_height: 0,
+        format: 0,
+        has_alpha: 0,
+        _pad: [0; 3],
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_pixel_at(img: *const DbImage, x: u32, y: u32) -> DbRgba {
+    catch_unwind(|| {
+        if img.is_null() {
+            return DbRgba { r: 0, g: 0, b: 0, a: 0 };
+        }
+        let p = (*img).inner.pixel_at(x, y);
+        DbRgba { r: p[0], g: p[1], b: p[2], a: p[3] }
+    })
+    .unwrap_or(DbRgba { r: 0, g: 0, b: 0, a: 0 })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_free(img: *mut DbImage) {
+    if !img.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(img));
+        });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_analyze_diff(
+    left: *const DbImage,
+    right: *const DbImage,
+    spec: *const DbImageDiffSpec,
+) -> *mut DbImageDiffResult {
+    catch_unwind(|| {
+        let l = if left.is_null() { None } else { Some(&(*left).inner) };
+        let r = if right.is_null() { None } else { Some(&(*right).inner) };
+        let ds = if spec.is_null() {
+            ImageDiffSpec::default()
+        } else {
+            let s = &*spec;
+            ImageDiffSpec {
+                threshold: s.threshold,
+                ignore_antialiasing: s.ignore_antialiasing != 0,
+                anchor: ImageAnchor::from_u8(s.anchor),
+                cluster_radius_px: s.cluster_radius_px,
+                max_regions: s.max_regions,
+            }
+        };
+        let inner = analyze_image_diff(l, r, &ds);
+        let flat_regions: Vec<DbImageRect> = inner
+            .regions
+            .iter()
+            .map(|rg| DbImageRect {
+                x: rg.x,
+                y: rg.y,
+                w: rg.w,
+                h: rg.h,
+                changed_pixels: rg.changed_pixels,
+                max_delta: rg.max_delta,
+            })
+            .collect();
+        Box::into_raw(Box::new(DbImageDiffResult { inner, flat_regions }))
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_diff_summary(diff: *const DbImageDiffResult) -> DbImageDiffSummary {
+    catch_unwind(|| {
+        if diff.is_null() {
+            return DbImageDiffSummary {
+                changed_pixels: 0,
+                total_pixels: 0,
+                changed_ratio: 0.0,
+                mae: 0.0,
+                psnr: -1.0,
+                canvas_w: 0,
+                canvas_h: 0,
+                size_mismatch: 0,
+                identical: 1,
+                _pad: [0; 2],
+                regions: ptr::null(),
+                regions_len: 0,
+            };
+        }
+        let d = &*diff;
+        DbImageDiffSummary {
+            changed_pixels: d.inner.changed_pixels,
+            total_pixels: d.inner.total_pixels,
+            changed_ratio: d.inner.changed_ratio,
+            mae: d.inner.mae,
+            psnr: d.inner.psnr,
+            canvas_w: d.inner.canvas_w,
+            canvas_h: d.inner.canvas_h,
+            size_mismatch: u8::from(d.inner.size_mismatch),
+            identical: u8::from(d.inner.identical),
+            _pad: [0; 2],
+            regions: d.flat_regions.as_ptr(),
+            regions_len: d.flat_regions.len(),
+        }
+    })
+    .unwrap_or(DbImageDiffSummary {
+        changed_pixels: 0,
+        total_pixels: 0,
+        changed_ratio: 0.0,
+        mae: 0.0,
+        psnr: -1.0,
+        canvas_w: 0,
+        canvas_h: 0,
+        size_mismatch: 0,
+        identical: 1,
+        _pad: [0; 2],
+        regions: ptr::null(),
+        regions_len: 0,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_diff_free(diff: *mut DbImageDiffResult) {
+    if !diff.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(diff));
+        });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_compose_rgba(
+    left: *const DbImage,
+    right: *const DbImage,
+    diff: *const DbImageDiffResult,
+    spec: *const DbImageComposeSpec,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let l = if left.is_null() { None } else { Some(&(*left).inner) };
+        let r = if right.is_null() { None } else { Some(&(*right).inner) };
+        let d = if diff.is_null() { None } else { Some(&(*diff).inner) };
+        let cs = convert_compose_spec(&*spec);
+        let img = compose_image_diff(l, r, d, &cs);
+        pack_bytes(img.pixels, img.width, img.height)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn db_image_compose_kitty(
+    left: *const DbImage,
+    right: *const DbImage,
+    diff: *const DbImageDiffResult,
+    spec: *const DbImageComposeSpec,
+    image_id: u32,
+    compress: bool,
+    tmux_wrap: bool,
+) -> *mut DbBytesResult {
+    catch_unwind(|| {
+        if spec.is_null() {
+            return ptr::null_mut();
+        }
+        let l = if left.is_null() { None } else { Some(&(*left).inner) };
+        let r = if right.is_null() { None } else { Some(&(*right).inner) };
+        let d = if diff.is_null() { None } else { Some(&(*diff).inner) };
+        let cs = convert_compose_spec(&*spec);
+        let (wire, w, h) = compose_image_diff_kitty(l, r, d, &cs, image_id, compress, tmux_wrap);
+        pack_bytes(wire.into_bytes(), w, h)
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1523,6 +1945,109 @@ mod tests {
             }];
             let w = db_pressure_core_width(sh.as_ptr(), sh.len(), 3, 24, 20);
             assert!((5..=24).contains(&w));
+        }
+    }
+
+    #[test]
+    fn abi_v3_image_diff_roundtrip() {
+        assert_eq!(db_abi_version(), 3);
+        let w = 24u32;
+        let h = 16u32;
+        let mut rgba_a = vec![0u8; (w * h * 4) as usize];
+        let mut rgba_b = vec![0u8; (w * h * 4) as usize];
+        for px in rgba_a.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 30, 50, 255]);
+        }
+        for px in rgba_b.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 30, 50, 255]);
+        }
+        for y in 4..12 {
+            for x in 6..18 {
+                let o = ((y * w + x) * 4) as usize;
+                rgba_b[o..o + 4].copy_from_slice(&[240, 80, 120, 255]);
+            }
+        }
+        let png_b = diffbandit_gfx::zlib::encode_png(&diffbandit_gfx::raster::RgbaImage {
+            width: w,
+            height: h,
+            pixels: rgba_b,
+        });
+
+        unsafe {
+            let img_a = db_image_from_rgba(rgba_a.as_ptr(), rgba_a.len(), w, h, w, h, 1, false);
+            let img_b = db_image_decode_bytes(png_b.as_ptr(), png_b.len(), 0, 0);
+            assert!(!img_a.is_null());
+            assert!(!img_b.is_null());
+
+            let info = db_image_info(img_b);
+            assert_eq!(info.width, w);
+            assert_eq!(info.height, h);
+
+            let px = db_image_pixel_at(img_b, 8, 6);
+            assert_eq!([px.r, px.g, px.b, px.a], [240, 80, 120, 255]);
+
+            let dspec = DbImageDiffSpec {
+                threshold: 0.05,
+                ignore_antialiasing: 1,
+                anchor: 0,
+                cluster_radius_px: 8,
+                max_regions: 32,
+            };
+            let diff = db_image_analyze_diff(img_a, img_b, &dspec);
+            assert!(!diff.is_null());
+
+            let summary = db_image_diff_summary(diff);
+            assert_eq!(summary.identical, 0);
+            assert!(summary.changed_pixels >= 80);
+            assert!(summary.regions_len >= 1);
+
+            let cspec = DbImageComposeSpec {
+                cols: 12,
+                rows: 6,
+                cell_w: 8,
+                cell_h: 16,
+                mode: 1, // Swipe
+                split_pos: 0.5,
+                swipe_vertical: 0,
+                flicker_side: 0,
+                diff_style: 0,
+                backdrop: 0,
+                onion_alpha: 0.5,
+                subtract_gain: 4.0,
+                anchor: 0,
+                show_boxes: 1,
+                show_loupe: 0,
+                display_p3: 0,
+                zoom: 0.0,
+                pan_x: 0.5,
+                pan_y: 0.5,
+                active_region: 0,
+                loupe_x: 0,
+                loupe_y: 0,
+                theme_bg: DbRgb { r: 24, g: 24, b: 36, _pad: 0 },
+                divider_color: DbRgb { r: 100, g: 110, b: 130, _pad: 0 },
+                add_color: DbRgb { r: 50, g: 200, b: 100, _pad: 0 },
+                delete_color: DbRgb { r: 220, g: 70, b: 90, _pad: 0 },
+                change_color: DbRgb { r: 244, g: 63, b: 148, _pad: 0 },
+                active_box_color: DbRgb { r: 250, g: 200, b: 50, _pad: 0 },
+                inactive_box_color: DbRgb { r: 220, g: 70, b: 90, _pad: 0 },
+                loupe_color: DbRgb { r: 250, g: 200, b: 50, _pad: 0 },
+            };
+            let rgba_out = db_image_compose_rgba(img_a, img_b, diff, &cspec);
+            assert!(!rgba_out.is_null());
+            assert_eq!((*rgba_out).width_px, 96);
+            assert_eq!((*rgba_out).height_px, 96);
+            db_bytes_result_free(rgba_out);
+
+            let kitty_out = db_image_compose_kitty(img_a, img_b, diff, &cspec, 0x444219, true, false);
+            assert!(!kitty_out.is_null());
+            let wire = std::str::from_utf8(slice::from_raw_parts((*kitty_out).ptr, (*kitty_out).len)).unwrap();
+            assert!(wire.contains("U=1"));
+            db_bytes_result_free(kitty_out);
+
+            db_image_diff_free(diff);
+            db_image_free(img_a);
+            db_image_free(img_b);
         }
     }
 }
