@@ -1,4 +1,4 @@
-/* DiffBandit C ABI header (ABI version 2)
+/* DiffBandit C ABI header (ABI version 3)
  * Licensed under the Apache License, Version 2.0.
  */
 #ifndef DIFFBANDIT_H
@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define DB_ABI_VERSION 2u
+#define DB_ABI_VERSION 3u
 
 /* HunkKind numeric codes */
 #define DB_HUNK_ADD    0u
@@ -354,6 +354,147 @@ uint32_t db_pressure_core_width(
     uint32_t min_width,
     uint32_t max_width,
     uint32_t viewport_rows
+);
+
+/* --- Visual Image Diffing (ABI v3) --- */
+
+typedef struct DbImage DbImage;
+typedef struct DbImageDiffResult DbImageDiffResult;
+
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t orig_width;
+    uint32_t orig_height;
+    uint32_t format;
+    uint8_t has_alpha;
+    uint8_t _pad[3];
+} DbImageInfo;
+
+typedef struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+    uint8_t a;
+} DbRgba;
+
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t w;
+    uint32_t h;
+    uint32_t changed_pixels;
+    float max_delta;
+} DbImageRect;
+
+typedef struct {
+    uint64_t changed_pixels;
+    uint64_t total_pixels;
+    double changed_ratio;
+    double mae;
+    double psnr;
+    uint32_t canvas_w;
+    uint32_t canvas_h;
+    uint8_t size_mismatch;
+    uint8_t identical;
+    uint8_t _pad[2];
+    const DbImageRect *regions;
+    size_t regions_len;
+} DbImageDiffSummary;
+
+typedef struct {
+    float threshold;
+    uint8_t ignore_antialiasing;
+    uint8_t anchor;
+    uint16_t cluster_radius_px;
+    uint32_t max_regions;
+} DbImageDiffSpec;
+
+typedef struct {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t cell_w;
+    uint32_t cell_h;
+    uint32_t mode;
+    float split_pos;
+    uint8_t swipe_vertical;
+    uint8_t flicker_side;
+    uint8_t diff_style;
+    uint8_t backdrop;
+    float onion_alpha;
+    float subtract_gain;
+    uint8_t anchor;
+    uint8_t show_boxes;
+    uint8_t show_loupe;
+    uint8_t display_p3;
+    float zoom;
+    float pan_x;
+    float pan_y;
+    uint32_t active_region;
+    uint32_t loupe_x;
+    uint32_t loupe_y;
+    DbRgb theme_bg;
+    DbRgb divider_color;
+    DbRgb add_color;
+    DbRgb delete_color;
+    DbRgb change_color;
+    DbRgb active_box_color;
+    DbRgb inactive_box_color;
+    DbRgb loupe_color;
+} DbImageComposeSpec;
+
+DbImage *db_image_decode_bytes(
+    const uint8_t *ptr,
+    size_t len,
+    uint32_t format_hint,
+    uint32_t max_dim
+);
+
+DbImage *db_image_decode_file(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    uint32_t max_dim
+);
+
+DbImage *db_image_from_rgba(
+    const uint8_t *rgba_ptr,
+    size_t rgba_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t orig_width,
+    uint32_t orig_height,
+    uint32_t format_code,
+    bool has_alpha
+);
+
+DbImageInfo db_image_info(const DbImage *img);
+DbRgba db_image_pixel_at(const DbImage *img, uint32_t x, uint32_t y);
+void db_image_free(DbImage *img);
+
+DbImageDiffResult *db_image_analyze_diff(
+    const DbImage *left,
+    const DbImage *right,
+    const DbImageDiffSpec *spec
+);
+
+DbImageDiffSummary db_image_diff_summary(const DbImageDiffResult *diff);
+void db_image_diff_free(DbImageDiffResult *diff);
+
+DbBytesResult *db_image_compose_rgba(
+    const DbImage *left,
+    const DbImage *right,
+    const DbImageDiffResult *diff,
+    const DbImageComposeSpec *spec
+);
+
+DbBytesResult *db_image_compose_kitty(
+    const DbImage *left,
+    const DbImage *right,
+    const DbImageDiffResult *diff,
+    const DbImageComposeSpec *spec,
+    uint32_t image_id,
+    bool compress,
+    bool tmux_wrap
 );
 
 #ifdef __cplusplus

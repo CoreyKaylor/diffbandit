@@ -507,7 +507,7 @@ impl ImageDiffState {
         let mut cw = cell.w.max(1);
         let mut ch = cell.h.max(1);
         let px_area = (img_w as u64) * (cw as u64) * (img_h as u64) * (ch as u64);
-        if px_area > MAX_IMAGE_PX && px_area > 0 {
+        if px_area > MAX_IMAGE_PX {
             let scale = (MAX_IMAGE_PX as f64 / px_area as f64).sqrt();
             cw = ((cw as f64 * scale).floor() as u32).max(1);
             ch = ((ch as f64 * scale).floor() as u32).max(1);

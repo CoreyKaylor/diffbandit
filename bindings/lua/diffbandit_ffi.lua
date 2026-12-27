@@ -1,4 +1,4 @@
--- LuaJIT FFI binding for `libdiffbandit_ffi` (ABI version 2).
+-- LuaJIT FFI binding for `libdiffbandit_ffi` (ABI version 2/3).
 -- Exposes the exact same table shapes as `diffbandit.diff`,
 -- `diffbandit.merge.simple_resolve.resolve_text`, and `diffbandit.native`.
 
@@ -419,7 +419,7 @@ end
 function M.load(lib_path)
   local lib = ffi.load(lib_path)
   local abi = tonumber(lib.db_abi_version())
-  assert(abi == 2, "unsupported diffbandit_ffi ABI version: " .. tostring(abi))
+  assert(abi == 2 or abi == 3, "unsupported diffbandit_ffi ABI version: " .. tostring(abi))
 
   local api = { abi_version = abi }
 

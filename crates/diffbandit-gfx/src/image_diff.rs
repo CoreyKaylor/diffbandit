@@ -577,7 +577,7 @@ pub fn decode_bmp(bytes: &[u8], max_dim: u32) -> Option<DecodedImage> {
     let wu = w as usize;
     let hu = h.unsigned_abs() as usize;
     let top_down = h < 0;
-    let row_bytes = ((wu * bpp as usize + 31) / 32) * 4;
+    let row_bytes = (wu * bpp as usize).div_ceil(32) * 4;
     if pix_off + row_bytes * hu > bytes.len() {
         return None;
     }
@@ -1062,7 +1062,7 @@ pub fn analyze_image_diff(
         let ro = y * cw;
         for x in 0..cw {
             let m = mask[ro + x];
-            if matches!(m, 1 | 2 | 3) {
+            if matches!(m, 1..=3) {
                 grid[gyo + x / cell] = 1;
             }
         }
@@ -1095,7 +1095,7 @@ pub fn analyze_image_diff(
                     let ro = py * cw;
                     for px in x0..=x1 {
                         let m = mask[ro + px];
-                        if matches!(m, 1 | 2 | 3) {
+                        if matches!(m, 1..=3) {
                             min_x = min_x.min(px);
                             min_y = min_y.min(py);
                             max_x = max_x.max(px);
@@ -1138,7 +1138,7 @@ pub fn analyze_image_diff(
 
     let max_reg = spec.max_regions.max(1) as usize;
     if regions.len() > max_reg {
-        regions.sort_by(|a, b| b.changed_pixels.cmp(&a.changed_pixels));
+        regions.sort_by_key(|a| std::cmp::Reverse(a.changed_pixels));
         regions.truncate(max_reg);
     }
     regions.sort_by_key(|r| (r.y, r.x));
@@ -1348,6 +1348,7 @@ struct FitRect {
     box_h: i32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_rect(
     box_x: i32,
     box_y: i32,
@@ -1494,6 +1495,7 @@ fn set_px(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, c: Rgb) {
     buf[o + 3] = 255;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect_px(buf: &mut [u8], w: i32, h: i32, x0: i32, y0: i32, rw: i32, rh: i32, c: Rgb) {
     let xs = x0.max(0);
     let ys = y0.max(0);
@@ -1641,6 +1643,7 @@ fn heatmap_rgb(t: f32) -> [u8; 3] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_side_pane(
     buf: &mut [u8],
     w: i32,

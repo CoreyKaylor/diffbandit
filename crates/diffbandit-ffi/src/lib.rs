@@ -1467,6 +1467,10 @@ fn convert_compose_spec(s: &DbImageComposeSpec) -> ImageComposeSpec {
     }
 }
 
+/// Decode an image from raw bytes into an opaque [`DbImage`] handle.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for `len` bytes of reads. Free with [`db_image_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_decode_bytes(
     ptr: *const u8,
@@ -1487,6 +1491,10 @@ pub unsafe extern "C" fn db_image_decode_bytes(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Decode an image from a UTF-8 file path into an opaque [`DbImage`] handle.
+///
+/// # Safety
+/// If `path_len > 0`, `path_ptr` must be valid for `path_len` bytes of reads. Free with [`db_image_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_decode_file(
     path_ptr: *const u8,
@@ -1505,6 +1513,10 @@ pub unsafe extern "C" fn db_image_decode_file(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Create an opaque [`DbImage`] handle from raw RGBA8 pixels.
+///
+/// # Safety
+/// `rgba_ptr` must be valid for at least `width * height * 4` bytes (and `rgba_len` bytes). Free with [`db_image_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_from_rgba(
     rgba_ptr: *const u8,
@@ -1537,6 +1549,10 @@ pub unsafe extern "C" fn db_image_from_rgba(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Query decoded dimensions and metadata for a [`DbImage`] handle.
+///
+/// # Safety
+/// `img` must be null or a valid pointer returned by `db_image_decode_*` / [`db_image_from_rgba`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_info(img: *const DbImage) -> DbImageInfo {
     catch_unwind(|| {
@@ -1573,6 +1589,10 @@ pub unsafe extern "C" fn db_image_info(img: *const DbImage) -> DbImageInfo {
     })
 }
 
+/// Sample a single RGBA pixel at `(x, y)` from a [`DbImage`] handle.
+///
+/// # Safety
+/// `img` must be null or a valid pointer returned by `db_image_decode_*` / [`db_image_from_rgba`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_pixel_at(img: *const DbImage, x: u32, y: u32) -> DbRgba {
     catch_unwind(|| {
@@ -1585,6 +1605,10 @@ pub unsafe extern "C" fn db_image_pixel_at(img: *const DbImage, x: u32, y: u32) 
     .unwrap_or(DbRgba { r: 0, g: 0, b: 0, a: 0 })
 }
 
+/// Free a [`DbImage`] handle allocated by `db_image_decode_*` or [`db_image_from_rgba`].
+///
+/// # Safety
+/// `img` must be null or a pointer previously returned by this library and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn db_image_free(img: *mut DbImage) {
     if !img.is_null() {
@@ -1594,6 +1618,11 @@ pub unsafe extern "C" fn db_image_free(img: *mut DbImage) {
     }
 }
 
+/// Compute perceptual YIQ image diff analysis and Image Hunk bounding boxes.
+///
+/// # Safety
+/// `left` and `right` must be null or valid [`DbImage`] pointers; `spec` must be null or valid for reads.
+/// Free the returned handle with [`db_image_diff_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_analyze_diff(
     left: *const DbImage,
@@ -1633,6 +1662,11 @@ pub unsafe extern "C" fn db_image_analyze_diff(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Read summary metrics and Image Hunk regions from a [`DbImageDiffResult`] handle.
+///
+/// # Safety
+/// `diff` must be null or a valid pointer returned by [`db_image_analyze_diff`].
+/// The returned `regions` pointer remains valid until [`db_image_diff_free`] is called.
 #[no_mangle]
 pub unsafe extern "C" fn db_image_diff_summary(diff: *const DbImageDiffResult) -> DbImageDiffSummary {
     catch_unwind(|| {
@@ -1684,6 +1718,10 @@ pub unsafe extern "C" fn db_image_diff_summary(diff: *const DbImageDiffResult) -
     })
 }
 
+/// Free a [`DbImageDiffResult`] handle allocated by [`db_image_analyze_diff`].
+///
+/// # Safety
+/// `diff` must be null or a pointer previously returned by [`db_image_analyze_diff`] and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn db_image_diff_free(diff: *mut DbImageDiffResult) {
     if !diff.is_null() {
@@ -1693,6 +1731,11 @@ pub unsafe extern "C" fn db_image_diff_free(diff: *mut DbImageDiffResult) {
     }
 }
 
+/// Composite a visual image diff viewport into RGBA8 pixels.
+///
+/// # Safety
+/// `left`, `right`, and `diff` must be null or valid handles; `spec` must be non-null and valid for reads.
+/// Free the returned buffer with [`db_bytes_result_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_compose_rgba(
     left: *const DbImage,
@@ -1714,6 +1757,11 @@ pub unsafe extern "C" fn db_image_compose_rgba(
     .unwrap_or(ptr::null_mut())
 }
 
+/// Composite a visual image diff viewport and encode it as Kitty Graphics `U=1` wire sequences.
+///
+/// # Safety
+/// `left`, `right`, and `diff` must be null or valid handles; `spec` must be non-null and valid for reads.
+/// Free the returned buffer with [`db_bytes_result_free`].
 #[no_mangle]
 pub unsafe extern "C" fn db_image_compose_kitty(
     left: *const DbImage,
