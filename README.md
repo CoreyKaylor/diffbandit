@@ -139,12 +139,13 @@ curl -fsSL https://raw.githubusercontent.com/CoreyKaylor/diffbandit/main/install
 brew install coreykaylor/tap/diffbandit
 ```
 
-### Arch Linux (AUR)
+### Arch Linux
+
+Install a `pacman`-tracked package directly from the repository `PKGBUILD`:
 
 ```sh
-yay -S diffbandit-bin
-# or
-paru -S diffbandit-bin
+curl -fsSLO https://raw.githubusercontent.com/CoreyKaylor/diffbandit/main/packaging/aur/diffbandit-bin/PKGBUILD
+makepkg -si
 ```
 
 ### Cargo & `cargo-binstall`
