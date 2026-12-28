@@ -216,6 +216,11 @@ fn fill_ribbon(
     let dt = rt - lt;
     let db = rb - lb;
     let h_f = h as f64;
+    let alpha_scale = (ribbon.alpha as f64).clamp(0.0, 1.0);
+    if alpha_scale <= 0.0 {
+        return;
+    }
+    let opaque = alpha_scale >= 0.999;
     let mut tops = [0.0f64; SUBSAMPLES];
     let mut bots = [0.0f64; SUBSAMPLES];
     let has_gradient = left_color != right_color;
@@ -280,14 +285,26 @@ fn fill_ribbon(
                         sum += span;
                     }
                 }
-                blend_over(buf, py * row_stride + x * 4, col_color, sum / SUBSAMPLES as f64);
+                blend_over(
+                    buf,
+                    py * row_stride + x * 4,
+                    col_color,
+                    (sum / SUBSAMPLES as f64) * alpha_scale,
+                );
             }
             if solid_end >= solid_start as isize {
                 let se = solid_end as usize;
                 let mut off = solid_start * row_stride + x * 4;
-                for _ in solid_start..=se {
-                    buf[off..off + 4].copy_from_slice(&solid_px);
-                    off += row_stride;
+                if opaque {
+                    for _ in solid_start..=se {
+                        buf[off..off + 4].copy_from_slice(&solid_px);
+                        off += row_stride;
+                    }
+                } else {
+                    for _ in solid_start..=se {
+                        blend_over(buf, off, col_color, alpha_scale);
+                        off += row_stride;
+                    }
                 }
                 for py in (se + 1)..=y1_u {
                     let py_f = py as f64;
@@ -299,7 +316,12 @@ fn fill_ribbon(
                             sum += span;
                         }
                     }
-                    blend_over(buf, py * row_stride + x * 4, col_color, sum / SUBSAMPLES as f64);
+                    blend_over(
+                        buf,
+                        py * row_stride + x * 4,
+                        col_color,
+                        (sum / SUBSAMPLES as f64) * alpha_scale,
+                    );
                 }
             }
         }
@@ -394,11 +416,18 @@ pub fn render_ribbons_into(ribbons: &[Ribbon], spec: &RenderSpec, pixels: &mut V
     let hu = h as usize;
 
     for ribbon in ribbons {
-        let colors = match ribbon.kind {
-            HunkKind::Add => spec.palette.add,
-            HunkKind::Delete => spec.palette.delete,
-            HunkKind::Change => spec.palette.change,
+        let mut colors = if ribbon.is_move {
+            spec.palette.moved
+        } else {
+            match ribbon.kind {
+                HunkKind::Add => spec.palette.add,
+                HunkKind::Delete => spec.palette.delete,
+                HunkKind::Change => spec.palette.change,
+            }
         };
+        if let Some(fill) = ribbon.custom_fill {
+            colors.fill = fill;
+        }
         let left_is_ins = ribbon.lb <= ribbon.lt;
         let right_is_ins = ribbon.rb <= ribbon.rt;
         let left_color = if left_is_ins {

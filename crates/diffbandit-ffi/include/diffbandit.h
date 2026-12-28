@@ -1,4 +1,4 @@
-/* DiffBandit C ABI header (ABI version 3)
+/* DiffBandit C ABI header (ABI version 4)
  * Licensed under the Apache License, Version 2.0.
  */
 #ifndef DIFFBANDIT_H
@@ -12,12 +12,13 @@
 extern "C" {
 #endif
 
-#define DB_ABI_VERSION 3u
+#define DB_ABI_VERSION 4u
 
 /* HunkKind numeric codes */
 #define DB_HUNK_ADD    0u
 #define DB_HUNK_DELETE 1u
 #define DB_HUNK_CHANGE 2u
+#define DB_HUNK_MOVE   3u
 
 typedef struct {
     const uint8_t *ptr;
@@ -496,6 +497,83 @@ DbBytesResult *db_image_compose_kitty(
     bool compress,
     bool tmux_wrap
 );
+
+/* --- Moved-Block Detection (ABI v4) --- */
+
+typedef struct {
+    uint32_t min_lines;
+    uint32_t min_non_trivial;
+    uint8_t ignore_indent;
+    uint8_t detect_fuzzy;
+    uint8_t _pad[2];
+    float fuzzy_threshold;
+} DbMoveOptions;
+
+typedef struct {
+    uint32_t id;
+    uint32_t left_hunk;
+    uint32_t right_hunk;
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+    uint8_t exact;
+    uint8_t indent_only;
+    uint8_t _pad[2];
+    float similarity;
+    uint32_t edit_count;
+    uint32_t left_spans_offset;
+    uint32_t left_spans_len;
+    uint32_t right_spans_offset;
+    uint32_t right_spans_len;
+} DbMovedBlock;
+
+typedef struct {
+    const DbMovedBlock *moves;
+    size_t moves_len;
+    const DbLineSpanEntry *left_spans;
+    size_t left_spans_len;
+    const DbLineSpanEntry *right_spans;
+    size_t right_spans_len;
+} DbMovesResult;
+
+DbMovesResult *db_detect_moved_blocks(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len,
+    bool ignore_whitespace,
+    const DbMoveOptions *opts
+);
+
+void db_moves_result_free(DbMovesResult *result);
+
+/* --- Structured Data & Lockfile Diff Projection (ABI v4) --- */
+
+typedef struct {
+    const uint8_t *left_ptr;
+    size_t left_len;
+    const uint8_t *right_ptr;
+    size_t right_len;
+    const uint8_t *summary_ptr;
+    size_t summary_len;
+    uint32_t format_code;
+    uint32_t reordered_hidden;
+    uint8_t default_smart;
+    uint8_t ok;
+    uint8_t _pad[2];
+} DbStructuredResult;
+
+DbStructuredResult *db_project_structured(
+    const uint8_t *path_ptr,
+    size_t path_len,
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len
+);
+
+void db_structured_result_free(DbStructuredResult *result);
 
 #ifdef __cplusplus
 }

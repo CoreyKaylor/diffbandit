@@ -16,16 +16,22 @@
 
 pub mod fold;
 pub mod merge;
+pub mod moved;
 pub mod myers;
 pub mod range;
 pub mod smart_align;
 pub mod staging;
+pub mod structured;
 pub mod text;
 pub mod word_diff;
 
 use std::collections::BTreeMap;
 
+pub use moved::{detect_moved_blocks, MoveOptions, MovedBlock};
 pub use range::{HunkKind, HunkSide, MergeRange, Range};
+pub use structured::{
+    detect_structured_format, project_structured, StructuredFormat, StructuredProjection,
+};
 
 /// Options controlling line-level diff comparison.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

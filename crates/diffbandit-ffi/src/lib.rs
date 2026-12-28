@@ -11,8 +11,8 @@ use std::slice;
 use diffbandit_diff::merge::{resolve_text, SimpleResolveOptions};
 use diffbandit_diff::smart_align;
 use diffbandit_diff::{
-    changed_spans, compute_hunks, compute_hunks_from_lines, DiffOptions, EolFlags, Hunk, HunkKind,
-    HunkSide,
+    changed_spans, compute_hunks, compute_hunks_from_lines, detect_moved_blocks,
+    project_structured, DiffOptions, EolFlags, Hunk, HunkKind, HunkSide, MoveOptions,
 };
 use diffbandit_gfx::image_diff::{
     analyze_image_diff, compose_image_diff, compose_image_diff_kitty, decode_image_bytes,
@@ -31,11 +31,12 @@ thread_local! {
     static RGBA_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-pub const DB_ABI_VERSION: u32 = 3;
+pub const DB_ABI_VERSION: u32 = 4;
 
 pub const DB_HUNK_ADD: u32 = 0;
 pub const DB_HUNK_DELETE: u32 = 1;
 pub const DB_HUNK_CHANGE: u32 = 2;
+pub const DB_HUNK_MOVE: u32 = 3;
 
 #[inline]
 fn kind_code(kind: HunkKind) -> u32 {
@@ -652,7 +653,14 @@ pub struct DbRibbon {
     pub rt: f64,
     pub rb: f64,
     pub active: u8,
-    pub _pad: [u8; 7],
+    /// Optional alpha in `1..=255` (`0` = default 255 opaque for ABI v2/v3 callers).
+    pub alpha: u8,
+    /// Optional custom RGB fill (`has_custom_rgb != 0`).
+    pub custom_r: u8,
+    pub custom_g: u8,
+    pub custom_b: u8,
+    pub has_custom_rgb: u8,
+    pub _pad: [u8; 2],
 }
 
 #[repr(C)]
@@ -733,6 +741,7 @@ fn decode_render_spec(s: &DbRenderSpec) -> RenderSpec {
             border: (s.has_chg_border != 0).then(|| s.chg_border.into()),
             insertion: None,
         },
+        moved: RibbonPalette::default_moved(),
     };
     if s.display_p3 != 0 {
         palette = palette.convert(ImageColorspace::DisplayP3);
@@ -772,14 +781,27 @@ unsafe fn decode_ribbons(ribbons: *const DbRibbon, len: usize) -> Option<Vec<Rib
     Some(
         slice
             .iter()
-            .map(|r| Ribbon {
-                kind: decode_kind(r.kind),
-                chunk: r.chunk as usize,
-                active: r.active != 0,
-                lt: r.lt,
-                lb: r.lb,
-                rt: r.rt,
-                rb: r.rb,
+            .map(|r| {
+                let is_move = r.kind == DB_HUNK_MOVE;
+                let alpha = if r.alpha == 0 {
+                    1.0
+                } else {
+                    r.alpha as f32 / 255.0
+                };
+                let custom_fill = (r.has_custom_rgb != 0)
+                    .then(|| Rgb::new(r.custom_r, r.custom_g, r.custom_b));
+                Ribbon {
+                    kind: decode_kind(r.kind),
+                    chunk: r.chunk as usize,
+                    active: r.active != 0,
+                    lt: r.lt,
+                    lb: r.lb,
+                    rt: r.rt,
+                    rb: r.rb,
+                    is_move,
+                    alpha,
+                    custom_fill,
+                }
             })
             .collect(),
     )
@@ -1786,6 +1808,284 @@ pub unsafe extern "C" fn db_image_compose_kitty(
     .unwrap_or(ptr::null_mut())
 }
 
+// ============================================================================
+// Moved-Block Detection (ABI v4)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbMoveOptions {
+    pub min_lines: u32,
+    pub min_non_trivial: u32,
+    pub ignore_indent: u8,
+    pub detect_fuzzy: u8,
+    pub _pad: [u8; 2],
+    pub fuzzy_threshold: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbMovedBlock {
+    pub id: u32,
+    pub left_hunk: u32,
+    pub right_hunk: u32,
+    pub left_start: u32,
+    pub left_count: u32,
+    pub right_start: u32,
+    pub right_count: u32,
+    pub exact: u8,
+    pub indent_only: u8,
+    pub _pad: [u8; 2],
+    pub similarity: f32,
+    pub edit_count: u32,
+    pub left_spans_offset: u32,
+    pub left_spans_len: u32,
+    pub right_spans_offset: u32,
+    pub right_spans_len: u32,
+}
+
+#[repr(C)]
+pub struct DbMovesResult {
+    pub moves: *const DbMovedBlock,
+    pub moves_len: usize,
+    pub left_spans: *const DbLineSpanEntry,
+    pub left_spans_len: usize,
+    pub right_spans: *const DbLineSpanEntry,
+    pub right_spans_len: usize,
+}
+
+#[repr(C)]
+struct OwnedMovesResult {
+    public: DbMovesResult,
+    _moves: Vec<DbMovedBlock>,
+    _left_spans: Vec<DbLineSpanEntry>,
+    _right_spans: Vec<DbLineSpanEntry>,
+}
+
+/// Detect exact, indentation-normalized, and fuzzy moved blocks between two
+/// UTF-8 document buffers.
+///
+/// # Safety
+/// If `left_len > 0` / `right_len > 0`, `left_ptr` / `right_ptr` must be valid
+/// for reads. `opts` may be null (uses defaults) or valid for reads.
+/// Free the returned handle with [`db_moves_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_detect_moved_blocks(
+    left_ptr: *const u8,
+    left_len: usize,
+    right_ptr: *const u8,
+    right_len: usize,
+    ignore_whitespace: bool,
+    opts: *const DbMoveOptions,
+) -> *mut DbMovesResult {
+    catch_unwind(|| {
+        let Some(left) = bytes_to_str(left_ptr, left_len) else {
+            return ptr::null_mut();
+        };
+        let Some(right) = bytes_to_str(right_ptr, right_len) else {
+            return ptr::null_mut();
+        };
+        let mopts = if opts.is_null() {
+            MoveOptions::default()
+        } else {
+            let o = &*opts;
+            MoveOptions {
+                min_lines: if o.min_lines > 0 {
+                    o.min_lines as usize
+                } else {
+                    3
+                },
+                min_non_trivial: if o.min_non_trivial > 0 {
+                    o.min_non_trivial as usize
+                } else {
+                    2
+                },
+                ignore_indent: o.ignore_indent != 0,
+                detect_fuzzy: o.detect_fuzzy != 0,
+                fuzzy_threshold: if o.fuzzy_threshold > 0.0 && o.fuzzy_threshold <= 1.0 {
+                    o.fuzzy_threshold
+                } else {
+                    0.80
+                },
+            }
+        };
+        let (ll, _) = diffbandit_diff::text::decode(left);
+        let (rl, _) = diffbandit_diff::text::decode(right);
+        let hunks = compute_hunks(left, right, DiffOptions { ignore_whitespace });
+        let found = detect_moved_blocks(&ll, &rl, &hunks, mopts);
+
+        let mut moves = Vec::with_capacity(found.len());
+        let mut left_spans = Vec::new();
+        let mut right_spans = Vec::new();
+        for m in found {
+            let ls_off = left_spans.len() as u32;
+            let rs_off = right_spans.len() as u32;
+            if let Some(ref sp) = m.inner_spans {
+                for (&line, list) in &sp.left {
+                    for s in list {
+                        left_spans.push(DbLineSpanEntry {
+                            line: line as u32,
+                            start: s.start as u32,
+                            end: s.end as u32,
+                        });
+                    }
+                }
+                for (&line, list) in &sp.right {
+                    for s in list {
+                        right_spans.push(DbLineSpanEntry {
+                            line: line as u32,
+                            start: s.start as u32,
+                            end: s.end as u32,
+                        });
+                    }
+                }
+            }
+            let ls_len = (left_spans.len() as u32) - ls_off;
+            let rs_len = (right_spans.len() as u32) - rs_off;
+            moves.push(DbMovedBlock {
+                id: m.id as u32,
+                left_hunk: m.left_hunk as u32,
+                right_hunk: m.right_hunk as u32,
+                left_start: m.left.start as u32,
+                left_count: m.left.count as u32,
+                right_start: m.right.start as u32,
+                right_count: m.right.count as u32,
+                exact: u8::from(m.exact),
+                indent_only: u8::from(m.indent_only),
+                _pad: [0; 2],
+                similarity: m.similarity,
+                edit_count: m.edit_count as u32,
+                left_spans_offset: ls_off,
+                left_spans_len: ls_len,
+                right_spans_offset: rs_off,
+                right_spans_len: rs_len,
+            });
+        }
+        let owned = Box::new(OwnedMovesResult {
+            public: DbMovesResult {
+                moves: moves.as_ptr(),
+                moves_len: moves.len(),
+                left_spans: left_spans.as_ptr(),
+                left_spans_len: left_spans.len(),
+                right_spans: right_spans.as_ptr(),
+                right_spans_len: right_spans.len(),
+            },
+            _moves: moves,
+            _left_spans: left_spans,
+            _right_spans: right_spans,
+        });
+        Box::into_raw(owned) as *mut DbMovesResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbMovesResult`] returned by [`db_detect_moved_blocks`].
+///
+/// # Safety
+/// `result` must be null or a pointer previously returned by
+/// [`db_detect_moved_blocks`] and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn db_moves_result_free(result: *mut DbMovesResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedMovesResult));
+        });
+    }
+}
+
+// ============================================================================
+// Structured Data & Lockfile Diff Projection (ABI v4)
+// ============================================================================
+
+#[repr(C)]
+pub struct DbStructuredResult {
+    pub left_ptr: *const u8,
+    pub left_len: usize,
+    pub right_ptr: *const u8,
+    pub right_len: usize,
+    pub summary_ptr: *const u8,
+    pub summary_len: usize,
+    pub format_code: u32,
+    pub reordered_hidden: u32,
+    pub default_smart: u8,
+    pub ok: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+struct OwnedStructuredResult {
+    public: DbStructuredResult,
+    _left: String,
+    _right: String,
+    _summary: String,
+}
+
+/// Project a lockfile or structured config/data file into a canonical Smart
+/// View pair (`left_text`, `right_text`, `summary`). Returns null when the file
+/// is unsupported, oversized, or fails parsing.
+///
+/// # Safety
+/// `path_ptr`, `left_ptr`, and `right_ptr` must be valid for reads for their
+/// respective byte lengths when length > 0. Free with [`db_structured_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_project_structured(
+    path_ptr: *const u8,
+    path_len: usize,
+    left_ptr: *const u8,
+    left_len: usize,
+    right_ptr: *const u8,
+    right_len: usize,
+) -> *mut DbStructuredResult {
+    catch_unwind(|| {
+        let Some(path) = bytes_to_str(path_ptr, path_len) else {
+            return ptr::null_mut();
+        };
+        let Some(left) = bytes_to_str(left_ptr, left_len) else {
+            return ptr::null_mut();
+        };
+        let Some(right) = bytes_to_str(right_ptr, right_len) else {
+            return ptr::null_mut();
+        };
+        let Some(proj) = project_structured(path, left, right) else {
+            return ptr::null_mut();
+        };
+        let owned = Box::new(OwnedStructuredResult {
+            public: DbStructuredResult {
+                left_ptr: proj.left_text.as_ptr(),
+                left_len: proj.left_text.len(),
+                right_ptr: proj.right_text.as_ptr(),
+                right_len: proj.right_text.len(),
+                summary_ptr: proj.summary.as_ptr(),
+                summary_len: proj.summary.len(),
+                format_code: proj.format as u32,
+                reordered_hidden: proj.reordered_hidden as u32,
+                default_smart: u8::from(proj.default_smart),
+                ok: 1,
+                _pad: [0; 2],
+            },
+            _left: proj.left_text,
+            _right: proj.right_text,
+            _summary: proj.summary,
+        });
+        Box::into_raw(owned) as *mut DbStructuredResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbStructuredResult`] returned by [`db_project_structured`].
+///
+/// # Safety
+/// `result` must be null or a pointer previously returned by
+/// [`db_project_structured`] and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn db_structured_result_free(result: *mut DbStructuredResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedStructuredResult));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1998,7 +2298,7 @@ mod tests {
 
     #[test]
     fn abi_v3_image_diff_roundtrip() {
-        assert_eq!(db_abi_version(), 3);
+        assert_eq!(db_abi_version(), 4);
         let w = 24u32;
         let h = 16u32;
         let mut rgba_a = vec![0u8; (w * h * 4) as usize];
@@ -2096,6 +2396,52 @@ mod tests {
             db_image_diff_free(diff);
             db_image_free(img_a);
             db_image_free(img_b);
+        }
+    }
+
+    #[test]
+    fn abi_v4_moved_blocks_roundtrip() {
+        let left = b"fn render_card(title: &str) {\n    let padding = 16;\n    let border = 2;\n    let header = title;\n    draw_box(padding, border);\n    draw_text(header);\n}\n\nfn anchor() {\n    s1();\n    s2();\n    s3();\n    s4();\n    s5();\n    s6();\n    s7();\n}\n";
+        let right = b"fn anchor() {\n    s1();\n    s2();\n    s3();\n    s4();\n    s5();\n    s6();\n    s7();\n}\n\nfn render_card(title: &str) {\n    let padding = 24;\n    let border = 2;\n    let header = title;\n    draw_box(padding, border);\n    draw_text(header);\n}\n";
+        unsafe {
+            let res = db_detect_moved_blocks(
+                left.as_ptr(),
+                left.len(),
+                right.as_ptr(),
+                right.len(),
+                false,
+                ptr::null(),
+            );
+            assert!(!res.is_null());
+            let r = &*res;
+            assert_eq!(r.moves_len, 1);
+            let m = *r.moves;
+            assert_eq!(m.id, 1);
+            assert_eq!(m.exact, 0);
+            assert_eq!(m.edit_count, 1);
+            assert!(m.left_spans_len >= 1);
+            assert!(m.right_spans_len >= 1);
+            db_moves_result_free(res);
+
+            // Structured projection FFI round-trip (JSON with reordered keys)
+            let p = b"config.json";
+            let jl = br#"{"z": 1, "a": "42"}"#;
+            let jr = br#"{"a": 42, "z": 1}"#;
+            let sr = db_project_structured(
+                p.as_ptr(),
+                p.len(),
+                jl.as_ptr(),
+                jl.len(),
+                jr.as_ptr(),
+                jr.len(),
+            );
+            assert!(!sr.is_null());
+            assert_eq!((*sr).ok, 1);
+            assert_eq!((*sr).default_smart, 0);
+            assert!((*sr).reordered_hidden >= 1);
+            let rt = std::str::from_utf8(slice::from_raw_parts((*sr).right_ptr, (*sr).right_len)).unwrap();
+            assert!(rt.contains("/* number */"));
+            db_structured_result_free(sr);
         }
     }
 }

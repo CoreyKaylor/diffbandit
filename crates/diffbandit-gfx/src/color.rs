@@ -167,15 +167,25 @@ pub struct RibbonColors {
     pub insertion: Option<Rgb>,
 }
 
-/// Semantic color palette for add, delete, and change ribbons.
+/// Semantic color palette for add, delete, change, and moved ribbons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RibbonPalette {
     pub add: RibbonColors,
     pub delete: RibbonColors,
     pub change: RibbonColors,
+    pub moved: RibbonColors,
 }
 
 impl RibbonPalette {
+    /// Default violet tint for moved-block cross-ribbons.
+    pub const fn default_moved() -> RibbonColors {
+        RibbonColors {
+            fill: Rgb::from_hex(0x4b3b6b),
+            border: Some(Rgb::from_hex(0xa78bfa)),
+            insertion: None,
+        }
+    }
+
     /// Convert every palette entry to the requested target [`ImageColorspace`].
     pub fn convert(self, cs: ImageColorspace) -> Self {
         match cs {
@@ -195,6 +205,11 @@ impl RibbonPalette {
                     fill: self.change.fill.to_display_p3(),
                     border: self.change.border.map(Rgb::to_display_p3),
                     insertion: self.change.insertion.map(Rgb::to_display_p3),
+                },
+                moved: RibbonColors {
+                    fill: self.moved.fill.to_display_p3(),
+                    border: self.moved.border.map(Rgb::to_display_p3),
+                    insertion: self.moved.insertion.map(Rgb::to_display_p3),
                 },
             },
         }
@@ -220,6 +235,7 @@ impl RibbonPalette {
                 border: Some(Rgb::from_hex(0x2a4365)),
                 insertion: None,
             },
+            moved: Self::default_moved(),
         }
     }
 }

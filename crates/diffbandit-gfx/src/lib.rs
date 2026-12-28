@@ -24,8 +24,9 @@ pub use color::{
     RibbonColors, RibbonPalette, TerminalEnv,
 };
 pub use curves::{
-    geometry_key, kitty_core_cols, kitty_divider_px, ribbons_from_hunks, CellSize, Ribbon,
-    Viewport, CTRL_PROXIMITY_X, INTELLIJ_LINE_PX, KITTY_DIVIDER_LINES,
+    geometry_key, kitty_core_cols, kitty_divider_px, ribbons_from_hunks,
+    ribbons_from_hunks_and_moves, CellSize, Ribbon, Viewport, CTRL_PROXIMITY_X,
+    INACTIVE_MOVE_ALPHA, INTELLIJ_LINE_PX, KITTY_DIVIDER_LINES,
 };
 pub use graph::{
     compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, GraphCommit,
@@ -218,6 +219,9 @@ mod tests {
             lb: 5.0,
             rt: 4.0,
             rb: 9.0,
+            is_move: false,
+            alpha: 1.0,
+            custom_fill: None,
         }];
         let img = render_ribbons(&ribbons, &spec);
         let compressed = zlib::compress_zlib(&img.pixels);

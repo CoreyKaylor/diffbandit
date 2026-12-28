@@ -9,14 +9,18 @@ use std::process::Command;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use diffbandit_diff::fold::{self, FoldOptions, FoldPair, FoldRange, RowEntry, RowMap};
 use diffbandit_diff::staging::HunkStageState;
-use diffbandit_diff::{compute_hunks, text, DiffOptions, Hunk, HunkKind};
+use diffbandit_diff::{
+    compute_hunks, detect_moved_blocks, detect_structured_format, project_structured, text,
+    DiffOptions, Hunk, HunkKind, MoveOptions, MovedBlock,
+};
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
     build_base_paths, detect_image_colorspace, geometry_key, kitty_core_cols, kitty_divider_px,
     line_for_pixel_y, marks_from_hunks, pressure_core_width, render_cell_connector_from_paths,
-    render_minimap, render_ribbons, ribbons_from_hunks, zlib, BasePath, CellConnectorSpec,
-    CellSize, ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec, RenderSpec, Rgb,
-    Ribbon, TerminalEnv, Viewport, WedgeStyle, KITTY_DIVIDER_LINES, MIN_CONNECTOR_CORE_WIDTH,
+    render_minimap, render_ribbons, ribbons_from_hunks_and_moves, zlib, BasePath,
+    CellConnectorSpec, CellSize, ImageColorspace, InsertionLineSpec, MinimapSide, MinimapSpec,
+    RenderSpec, Rgb, Ribbon, TerminalEnv, Viewport, WedgeStyle, KITTY_DIVIDER_LINES,
+    MIN_CONNECTOR_CORE_WIDTH,
 };
 use diffbandit_vcs::pr::{
     self, PrDiffScopeMode, PrDiffSide, PrFileViewedState, ReviewEvent,
@@ -261,7 +265,11 @@ struct CachedFileDiff {
     left_tokens: Vec<Vec<TokenKind>>,
     right_tokens: Vec<Vec<TokenKind>>,
     hunks: Vec<Hunk>,
+    moves: Vec<MovedBlock>,
     staged_states: Vec<HunkStageState>,
+    structured_active: bool,
+    structured_summary: Option<String>,
+    structured_available: bool,
 }
 
 pub struct App {
@@ -297,6 +305,13 @@ pub struct App {
     pub right_tokens: Vec<Vec<TokenKind>>,
     pub hunks: Vec<Hunk>,
     pub display_hunks: Vec<Hunk>,
+    pub detect_moved: bool,
+    pub moves: Vec<MovedBlock>,
+    pub aligned_move: Option<usize>,
+    pub structured_overrides: HashMap<String, bool>,
+    pub structured_active: bool,
+    pub structured_summary: Option<String>,
+    pub structured_available: bool,
     base_paths: Vec<BasePath>,
     cell_core_width: usize,
     pub fold_unchanged: bool,
@@ -424,6 +439,13 @@ impl App {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: cli.fold_unchanged,
@@ -991,6 +1013,11 @@ impl App {
             self.right_tokens.clear();
             self.hunks.clear();
             self.display_hunks.clear();
+            self.moves.clear();
+            self.aligned_move = None;
+            self.structured_active = false;
+            self.structured_summary = None;
+            self.structured_available = false;
             self.fold_groups.clear();
             self.fold_states.clear();
             self.left_row_map = RowMap::identity();
@@ -1060,7 +1087,17 @@ impl App {
 
         self.clear_merge_view();
 
-        let cache_key = format!("{}::{}", self.scope.label(), entry.path);
+        let structured_fmt = detect_structured_format(&entry.path);
+        let want_smart = match self.structured_overrides.get(&entry.path).copied() {
+            Some(v) => v,
+            None => structured_fmt.is_some_and(|f| f.is_lockfile()),
+        };
+        let cache_key = format!(
+            "{}::{}::{}",
+            self.scope.label(),
+            entry.path,
+            if want_smart { "smart" } else { "raw" }
+        );
         let cached = if let Some(hit) = self.diff_cache.get(&cache_key).cloned() {
             Ok(hit)
         } else {
@@ -1126,21 +1163,49 @@ impl App {
                 _ => Err("no repository".to_string()),
             };
             res.map(|loaded| {
-                let (ll, _) = text::decode(&loaded.left_text);
-                let (rl, _) = text::decode(&loaded.right_text);
-                let hunks =
-                    compute_hunks(&loaded.left_text, &loaded.right_text, DiffOptions::default());
-                let lang = Lang::from_path(&entry.path);
+                let structured_available = !loaded.is_binary && structured_fmt.is_some();
+                let mut structured_active = false;
+                let mut structured_summary = None;
+                let (eff_left, eff_right) = if structured_available && want_smart {
+                    if let Some(proj) =
+                        project_structured(&entry.path, &loaded.left_text, &loaded.right_text)
+                    {
+                        structured_active = true;
+                        structured_summary = Some(proj.summary);
+                        (proj.left_text, proj.right_text)
+                    } else {
+                        (loaded.left_text.clone(), loaded.right_text.clone())
+                    }
+                } else {
+                    (loaded.left_text.clone(), loaded.right_text.clone())
+                };
+                let (ll, _) = text::decode(&eff_left);
+                let (rl, _) = text::decode(&eff_right);
+                let hunks = compute_hunks(&eff_left, &eff_right, DiffOptions::default());
+                let moves = if loaded.is_binary || structured_active {
+                    Vec::new()
+                } else {
+                    detect_moved_blocks(&ll, &rl, &hunks, MoveOptions::default())
+                };
+                let lang = if structured_active {
+                    Lang::Plain
+                } else {
+                    Lang::from_path(&entry.path)
+                };
                 let left_tokens = syntax::highlight_document(&ll, lang);
                 let right_tokens = syntax::highlight_document(&rl, lang);
-                let staged_states = match (&self.repo, &self.scope) {
-                    (Some(repo), DiffScope::WorkingTree) => {
-                        repo.staged_hunk_states(&entry, &hunks, DiffOptions::default())
+                let staged_states = if structured_active {
+                    vec![HunkStageState::Unstaged; hunks.len()]
+                } else {
+                    match (&self.repo, &self.scope) {
+                        (Some(repo), DiffScope::WorkingTree) => {
+                            repo.staged_hunk_states(&entry, &hunks, DiffOptions::default())
+                        }
+                        (Some(_), DiffScope::Staged) => {
+                            vec![HunkStageState::Staged; hunks.len()]
+                        }
+                        _ => vec![HunkStageState::Unstaged; hunks.len()],
                     }
-                    (Some(_), DiffScope::Staged) => {
-                        vec![HunkStageState::Staged; hunks.len()]
-                    }
-                    _ => vec![HunkStageState::Unstaged; hunks.len()],
                 };
                 let item = CachedFileDiff {
                     loaded,
@@ -1149,7 +1214,11 @@ impl App {
                     left_tokens,
                     right_tokens,
                     hunks,
+                    moves,
                     staged_states,
+                    structured_active,
+                    structured_summary,
+                    structured_available,
                 };
                 self.diff_cache.insert(cache_key, item.clone());
                 item
@@ -1163,6 +1232,11 @@ impl App {
                 self.left_tokens = item.left_tokens;
                 self.right_tokens = item.right_tokens;
                 self.hunks = item.hunks;
+                self.moves = item.moves;
+                self.aligned_move = None;
+                self.structured_active = item.structured_active;
+                self.structured_summary = item.structured_summary;
+                self.structured_available = item.structured_available;
                 self.hunk_stage_states = item.staged_states;
                 self.loaded = Some(item.loaded);
                 let was_img = self.image_view.active || self.image_view.placed_grid.is_some();
@@ -2233,6 +2307,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Esc if !self.pr_view.search_filter.trim().is_empty() => {
@@ -3660,7 +3742,167 @@ impl App {
         };
     }
 
+    fn moved_block_at_cursor(&self) -> Option<&MovedBlock> {
+        if !self.detect_moved || self.moves.is_empty() {
+            return None;
+        }
+        if self.focus == Focus::Diff {
+            let (is_left, line) = match self.active_side {
+                DiffSide::Left => (true, self.left_cursor),
+                DiffSide::Right => (false, self.right_cursor),
+            };
+            if let Some(m) = self.moves.iter().find(|m| {
+                let s = if is_left { m.left } else { m.right };
+                s.count > 0 && line >= s.start && line < s.start + s.count
+            }) {
+                return Some(m);
+            }
+        }
+        if self.current_hunk > 0 {
+            if let Some(m) = self
+                .moves
+                .iter()
+                .find(|m| m.left_hunk == self.current_hunk || m.right_hunk == self.current_hunk)
+            {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn active_move_id(&self) -> Option<usize> {
+        if !self.detect_moved || self.moves.is_empty() {
+            return None;
+        }
+        self.aligned_move
+            .or_else(|| self.moved_block_at_cursor().map(|m| m.id))
+    }
+
+    fn jump_moved_peer(&mut self) {
+        let Some(m) = self.moved_block_at_cursor().cloned() else {
+            self.status_msg = "Cursor is not on a moved block".to_string();
+            return;
+        };
+        let on_left = self.focus == Focus::Diff
+            && self.active_side == DiffSide::Left
+            && self.left_cursor >= m.left.start
+            && self.left_cursor < m.left.start + m.left.count;
+        let going_to_right = on_left
+            || !(self.right_cursor >= m.right.start
+                && self.right_cursor < m.right.start + m.right.count);
+        self.aligned_move = None;
+        self.focus = Focus::Diff;
+        if going_to_right {
+            self.active_side = DiffSide::Right;
+            self.right_cursor = m.right.start;
+            self.current_hunk = m.right_hunk;
+            let top = m.right.start.saturating_sub(3).max(1);
+            self.right_topline = top;
+            self.clamp_cursors_and_toplines();
+            self.status_msg = format!(
+                "Moved block #{} -> destination R:{} ({})",
+                m.id,
+                m.right.start,
+                if m.exact {
+                    "exact".to_string()
+                } else {
+                    format!("{} edits", m.edit_count)
+                }
+            );
+        } else {
+            self.active_side = DiffSide::Left;
+            self.left_cursor = m.left.start;
+            self.current_hunk = m.left_hunk;
+            let top = m.left.start.saturating_sub(3).max(1);
+            self.left_topline = top;
+            self.clamp_cursors_and_toplines();
+            self.status_msg = format!(
+                "Moved block #{} -> origin L:{} ({})",
+                m.id,
+                m.left.start,
+                if m.exact {
+                    "exact".to_string()
+                } else {
+                    format!("{} edits", m.edit_count)
+                }
+            );
+        }
+        self.invalidate_gfx();
+    }
+
+    fn toggle_align_moved(&mut self) {
+        if self.aligned_move.is_some() {
+            self.aligned_move = None;
+            if self.current_hunk > 0 {
+                self.jump_to_current_hunk();
+            }
+            self.status_msg = "Restored normal scroll alignment".to_string();
+            self.invalidate_gfx();
+            return;
+        }
+        let Some(m) = self.moved_block_at_cursor().cloned() else {
+            self.status_msg = "Cursor is not on a moved block".to_string();
+            return;
+        };
+        self.aligned_move = Some(m.id);
+        self.focus = Focus::Diff;
+        self.left_cursor = m.left.start;
+        self.right_cursor = m.right.start;
+        self.left_topline = m.left.start.saturating_sub(2).max(1);
+        self.right_topline = m.right.start.saturating_sub(2).max(1);
+        self.clamp_cursors_and_toplines();
+        self.status_msg = format!(
+            "Aligned move #{} (L:{} <-> R:{}, {}) — gM or ]c to restore",
+            m.id,
+            m.left.start,
+            m.right.start,
+            if m.exact {
+                "exact".to_string()
+            } else {
+                format!("{} edits", m.edit_count)
+            }
+        );
+        self.invalidate_gfx();
+    }
+
+    fn toggle_structured_view(&mut self) {
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            return;
+        };
+        if !self.structured_available {
+            self.status_msg = "Structured view not available for this file type".to_string();
+            return;
+        }
+        let next = !self.structured_active;
+        self.structured_overrides.insert(path, next);
+        self.load_selected_file(false);
+        self.status_msg = if self.structured_active {
+            format!(
+                "Smart structured view: {} (press x for raw)",
+                self.structured_summary.as_deref().unwrap_or("active")
+            )
+        } else if next {
+            "Could not parse structured view — showing raw diff".to_string()
+        } else {
+            "Raw editable diff (press x for Smart structured view)".to_string()
+        };
+    }
+
+    fn toggle_moved_blocks(&mut self) {
+        self.detect_moved = !self.detect_moved;
+        if !self.detect_moved {
+            self.aligned_move = None;
+        }
+        self.status_msg = if self.detect_moved {
+            format!("Moved-block detection ON ({} moved)", self.moves.len())
+        } else {
+            "Moved-block detection OFF".to_string()
+        };
+        self.invalidate_gfx();
+    }
+
     fn next_hunk(&mut self) {
+        self.aligned_move = None;
         if self.use_kitty && self.image_view.active {
             self.status_msg = self.image_view.step_region(1);
             return;
@@ -3689,6 +3931,7 @@ impl App {
     }
 
     fn prev_hunk(&mut self) {
+        self.aligned_move = None;
         if self.use_kitty && self.image_view.active {
             self.status_msg = self.image_view.step_region(-1);
             return;
@@ -4050,6 +4293,11 @@ impl App {
     }
 
     fn apply_left_hunk(&mut self) {
+        if self.structured_active {
+            self.status_msg =
+                "Structured view is read-only — press x for raw editable diff".to_string();
+            return;
+        }
         if self.scope.is_read_only() {
             self.status_msg = "Read-only review: cannot apply hunk".to_string();
             return;
@@ -5004,6 +5252,14 @@ impl App {
                     "gm" => {
                         if let Some(ref mut mv) = self.merge_view {
                             self.status_msg = mv.resolve_all_simple();
+                        } else {
+                            self.jump_moved_peer();
+                        }
+                        return;
+                    }
+                    "gM" => {
+                        if self.merge_view.is_none() {
+                            self.toggle_align_moved();
                         }
                         return;
                     }
@@ -5043,6 +5299,10 @@ impl App {
                     }
                     "gzf" => {
                         self.toggle_fold_unchanged();
+                        return;
+                    }
+                    "gzm" => {
+                        self.toggle_moved_blocks();
                         return;
                     }
                     ">>" => {
@@ -5429,6 +5689,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => {
                 if self.focus == Focus::Sidebar && self.sidebar_tab == SidebarTab::Files {
                     self.open_filter_bar();
@@ -5824,6 +6092,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6045,6 +6321,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6259,6 +6543,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6408,6 +6700,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -6533,6 +6833,14 @@ impl App {
         match key.code {
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('x')
+                if self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files
+                    && !self.image_view.has_images()
+                    && self.structured_available =>
+            {
+                self.toggle_structured_view();
+            }
             KeyCode::Char('/') => self.open_filter_bar(),
             KeyCode::Char('g') => self.pending_keys.push('g'),
             KeyCode::Char('j') | KeyCode::Down => {
@@ -8176,6 +8484,31 @@ impl App {
                 hdr_style
             },
         );
+        if self.structured_active || self.structured_available {
+            let tag = if self.structured_active {
+                format!(
+                    " [smart: {} · x:raw] ",
+                    self.structured_summary.as_deref().unwrap_or("structured")
+                )
+            } else {
+                " [x:smart] ".to_string()
+            };
+            let tw = tag.chars().count() as u16;
+            if tw + 4 < self.layout.right_code.w {
+                let tx = self.layout.right_code.x + self.layout.right_code.w - tw;
+                let st = if self.structured_active {
+                    Style::default()
+                        .fg(self.theme.accent_alt)
+                        .bg(self.theme.bg_alt)
+                        .bold()
+                } else {
+                    Style::default()
+                        .fg(self.theme.fg_dim)
+                        .bg(self.theme.bg_alt)
+                };
+                self.screen.put_str(tx, hdr.y, tw, &tag, st);
+            }
+        }
 
         let rows = self.layout.left_code.h as usize;
         if rows == 0 {
@@ -8214,7 +8547,26 @@ impl App {
             active_chunk,
             mirror: false,
         };
-        self.visible_ribbons = ribbons_from_hunks(&self.display_hunks, view);
+        let active_move = self.active_move_id();
+        let display_moves: Vec<MovedBlock> = if self.detect_moved && !self.moves.is_empty() {
+            self.moves
+                .iter()
+                .map(|m| {
+                    let mut dm = m.clone();
+                    let ls = self.left_row_map.line_to_row(m.left.start);
+                    let le = self.left_row_map.line_to_row(m.left.start + m.left.count.saturating_sub(1));
+                    let rs = self.right_row_map.line_to_row(m.right.start);
+                    let re = self.right_row_map.line_to_row(m.right.start + m.right.count.saturating_sub(1));
+                    dm.left = diffbandit_diff::HunkSide::new(ls, le.saturating_sub(ls) + 1);
+                    dm.right = diffbandit_diff::HunkSide::new(rs, re.saturating_sub(rs) + 1);
+                    dm
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.visible_ribbons =
+            ribbons_from_hunks_and_moves(&self.display_hunks, &display_moves, view, active_move);
 
         // Render both document panes + line number strips.
         self.render_code_pane(true);
@@ -8353,11 +8705,23 @@ impl App {
                 }
                 h.kind
             });
-            let base_band_bg = match effective_kind {
-                Some(HunkKind::Add) => self.theme.ribbons.add.fill,
-                Some(HunkKind::Delete) => self.theme.ribbons.delete.fill,
-                Some(HunkKind::Change) => self.theme.ribbons.change.fill,
-                None => self.theme.bg,
+            let inside_move: Option<&MovedBlock> = if self.detect_moved {
+                self.moves.iter().find(|m| {
+                    let side = if is_left { m.left } else { m.right };
+                    side.count > 0 && line_num >= side.start && line_num < side.start + side.count
+                })
+            } else {
+                None
+            };
+            let base_band_bg = if inside_move.is_some() {
+                self.theme.move_bg
+            } else {
+                match effective_kind {
+                    Some(HunkKind::Add) => self.theme.ribbons.add.fill,
+                    Some(HunkKind::Delete) => self.theme.ribbons.delete.fill,
+                    Some(HunkKind::Change) => self.theme.ribbons.change.fill,
+                    None => self.theme.bg,
+                }
             };
             let is_cursor_row = pane_focused && line_num == cursor_line;
             let pr_side = if is_left {
@@ -8445,7 +8809,26 @@ impl App {
             // appended suffixes on the right pane).
             let mut spans: Vec<(usize, usize, Rgb)> = Vec::new();
             let mut eol_pad_bg = band_bg;
-            if let Some(inner) = inside_hunk.and_then(|h| h.inner_spans.as_ref()) {
+            if let Some(m) = inside_move {
+                if let Some(ref inner) = m.inner_spans {
+                    let emph_color = if is_cursor_row {
+                        self.theme.move_emph.mix(self.theme.fg, 0.08)
+                    } else {
+                        self.theme.move_emph
+                    };
+                    if is_left {
+                        if let Some(ls) = inner.left.get(&line_num) {
+                            for sp in ls {
+                                spans.push((sp.start, sp.end, emph_color));
+                            }
+                        }
+                    } else if let Some(ls) = inner.right.get(&line_num) {
+                        for sp in ls {
+                            spans.push((sp.start, sp.end, emph_color));
+                        }
+                    }
+                }
+            } else if let Some(inner) = inside_hunk.and_then(|h| h.inner_spans.as_ref()) {
                 let hunk_kind = effective_kind.unwrap_or(HunkKind::Change);
                 let emph_base = match hunk_kind {
                     HunkKind::Add => self.theme.emph_add,
@@ -8569,6 +8952,38 @@ impl App {
             }
             for c in written..code_rect.w {
                 self.screen.set_cell(code_rect.x + c, y, " ", pad_st);
+            }
+
+            // Moved-block inline origin/destination pill on the first line of each move.
+            if let Some(m) = inside_move {
+                let side = if is_left { m.left } else { m.right };
+                if line_num == side.start {
+                    let note = if m.exact {
+                        if m.indent_only {
+                            "indent".to_string()
+                        } else {
+                            "exact".to_string()
+                        }
+                    } else if m.edit_count == 1 {
+                        "1 edit".to_string()
+                    } else {
+                        format!("{} edits", m.edit_count)
+                    };
+                    let pill = if is_left {
+                        format!(" ↳ R:{} ({}) ", m.right.start, note)
+                    } else {
+                        format!(" ↰ L:{} ({}) ", m.left.start, note)
+                    };
+                    let pw = pill.chars().count() as u16;
+                    if pw + 2 <= code_rect.w {
+                        let px = code_rect.x + code_rect.w - pw;
+                        let st = Style::default()
+                            .fg(self.theme.move_badge_fg)
+                            .bg(band_bg.mix(self.theme.move_emph, 0.35))
+                            .italic();
+                        self.screen.put_str(px, y, pw, &pill, st);
+                    }
+                }
             }
 
             // PR Review inline gutter marker & end-of-line thread pill (zero row
@@ -11091,6 +11506,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -11394,6 +11816,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -11857,6 +12286,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -12082,6 +12518,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -12298,6 +12741,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -12503,6 +12953,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -12776,6 +13233,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -12969,6 +13433,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -13154,6 +13625,13 @@ mod tests {
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
@@ -13515,6 +13993,13 @@ echo '{{}}'
             right_tokens: Vec::new(),
             hunks: Vec::new(),
             display_hunks: Vec::new(),
+            detect_moved: true,
+            moves: Vec::new(),
+            aligned_move: None,
+            structured_overrides: HashMap::new(),
+            structured_active: false,
+            structured_summary: None,
+            structured_available: false,
             base_paths: Vec::new(),
             cell_core_width: MIN_CONNECTOR_CORE_WIDTH,
             fold_unchanged: false,
