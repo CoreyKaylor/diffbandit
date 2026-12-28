@@ -9131,7 +9131,15 @@ impl App {
             },
         );
         let mut header_tags: Vec<(String, Style)> = Vec::new();
-        if self.hex_active {
+        if self.use_kitty && self.image_view.active {
+            header_tags.push((
+                " [image · x:hex] ".to_string(),
+                Style::default()
+                    .fg(self.theme.accent_alt)
+                    .bg(self.theme.bg_alt)
+                    .bold(),
+            ));
+        } else if self.hex_active {
             header_tags.push((
                 " [hex] ".to_string(),
                 Style::default()

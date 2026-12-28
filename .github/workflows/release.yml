@@ -39,13 +39,13 @@ jobs:
             archive: tar.gz
             cross_linux_arm64: true
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-14
             bin_name: diffbandit
             lib_name: libdiffbandit_ffi.dylib
             archive: tar.gz
             cross_linux_arm64: false
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-14
             bin_name: diffbandit
             lib_name: libdiffbandit_ffi.dylib
             archive: tar.gz

@@ -36,6 +36,46 @@ Instead of inserting visual diff noise into either document or stretching rows t
 - **Editor & Neovim handoff**: jump straight to `$EDITOR` at the active hunk (`gf`) or hand off the live session to `diffbandit.nvim` for full LSP editing (`E`).
 - **Shared C/FFI library (`diffbandit-ffi`)**: exports the diff, word-emphasis, simple-merge, moved-block, structured/lockfile, binary hex, recursive folder compare, unchanged-line fold, unified diff parser, visual image diff, minimap, and DAG graph engines over C ABI (`libdiffbandit_ffi`) so [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) can run at native speed with a 100% pure-Lua fallback.
 
+## Demo
+
+Recorded in Ghostty so anti-aliased Kitty Graphics Bezier ribbons, pixel minimaps, commit & branch fork graphs, and visual image diffs show natively (every other terminal automatically uses the Unicode cell renderer).
+
+<h3>Diff view, moved-with-edits blocks, folding & smart lockfiles</h3>
+
+Automatic Dependency Delta View for `Cargo.lock` (`x` toggles raw), violet cross-ribbons for moved-with-edits functions (`gM` aligns side-by-side, highlighting only the tweaked token), and unchanged-line folding (`gzf`).
+
+<img src="docs/demo/ghostty/01-diff-and-moved-blocks.gif" alt="DiffBandit TUI showing Smart Cargo.lock diff, Bezier ribbons, moved-with-edits detection, side-by-side alignment, and unchanged-line folding" width="880">
+
+<h3>Visual image diffing (Kitty Graphics)</h3>
+
+Five interactive comparison modes — Side-by-Side (`1`), Swipe Curtain (`2`, `h`/`l` slide), Onion Skin (`3`), Perceptual Pixel Diff (`4`) with bounding boxes, and Difference `|A−B|` (`5`) — plus `x` to toggle straight into Binary Hex Diff.
+
+<img src="docs/demo/ghostty/02-visual-image-diff.gif" alt="Visual image diffing in Ghostty across side-by-side, swipe curtain, onion skin, perceptual pixel diff, subtract, and hex views" width="880">
+
+<h3>Git workbench: Bezier commit graph, branches & visual interactive rebase</h3>
+
+Full-width cubic-bezier commit DAG (`2:Log`), Branches & Divergence workspace (`B`) with embedded fork diagram, and the Visual Interactive Rebase Planner (`i`) with live `Before → After` history preview.
+
+<img src="docs/demo/ghostty/03-git-workbench-log-branches-rebase.gif" alt="Git Commit Graph, Branches fork diagram, and Visual Interactive Rebase Planner" width="880">
+
+<h3>Three-way merge & simple conflict resolution</h3>
+
+Dual Kitty Bezier ribbons linking `LOCAL | RESULT | REMOTE`: auto-resolve non-overlapping word-level conflicts (`gs`), accept both sides (`gb`), or take local (`>>`) / remote (`<<`) per conflict.
+
+<img src="docs/demo/ghostty/04-three-way-merge.gif" alt="Three-way merge with dual Bezier ribbons, simple conflict resolution, accept both, and accept local" width="880">
+
+<h3>Recursive folder diff, binary hex diff & live whitespace toggle</h3>
+
+Aligned 3-column tree comparison (`diffbandit edit`), status filtering (`s`), drill-down into canonical 16-byte Binary Hex Diff (`00000000` offset gutter + byte-level emphasis), and live whitespace ignore (`gzw`).
+
+<img src="docs/demo/ghostty/05-folder-and-hex-diff.gif" alt="Recursive folder diff, binary hex diff with byte-offset gutter, and live whitespace ignore toggle" width="880">
+
+<h3>Per-hunk staging, commit modal & Git Reflog Time Machine</h3>
+
+Stage individual hunks (`Space` with green `▎` gutter markers), write commits in the floating modal (`cc`), and travel safely through `git reflog` (`O`) with live `Delta vs current HEAD` inspection.
+
+<img src="docs/demo/ghostty/06-staging-commit-and-reflog.gif" alt="Per-hunk staging, commit message modal, and Git Reflog Time Machine" width="880">
+
 ## Requirements
 
 - Rust 1.75+ toolchain (`cargo`) to build from source.
