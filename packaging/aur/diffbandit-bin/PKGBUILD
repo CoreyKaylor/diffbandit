@@ -1,0 +1,36 @@
+# Maintainer: Corey Kaylor <corey@kaylors.net>
+pkgname=diffbandit-bin
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Interactive terminal diff, 3-way merge, and Git/Jujutsu/Mercurial workbench"
+arch=('x86_64' 'aarch64')
+url="https://github.com/CoreyKaylor/diffbandit"
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc')
+optdepends=(
+  'git: Git repository integration'
+  'jujutsu: Jujutsu (jj) repository integration'
+  'mercurial: Mercurial (hg) repository integration'
+  'github-cli: GitHub PR browser and review mode'
+)
+provides=('diffbandit')
+conflicts=('diffbandit' 'diffbandit-git')
+source_x86_64=("https://github.com/CoreyKaylor/diffbandit/releases/download/v${pkgver}/diffbandit-v${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("https://github.com/CoreyKaylor/diffbandit/releases/download/v${pkgver}/diffbandit-v${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('455efd5de792bab04e888dca768be59942e635e418d53adf03c62c355d75b738')
+sha256sums_aarch64=('c3a799eaacfe82dd0ab2f58aaa82cf3d47728e586ef542d3389d60399b2c87e0')
+
+package() {
+  local _arch_target
+  if [ "$CARCH" = "aarch64" ]; then
+    _arch_target="aarch64-unknown-linux-gnu"
+  else
+    _arch_target="x86_64-unknown-linux-gnu"
+  fi
+  cd "${srcdir}/diffbandit-v${pkgver}-${_arch_target}"
+  install -Dm755 diffbandit "${pkgdir}/usr/bin/diffbandit"
+  install -Dm755 libdiffbandit_ffi.so "${pkgdir}/usr/lib/libdiffbandit_ffi.so"
+  install -Dm644 include/diffbandit.h "${pkgdir}/usr/include/diffbandit.h"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

@@ -111,9 +111,53 @@ Environment variables:
 - `DIFFBANDIT_CELL_WEDGES=1`
 - `DIFFBANDIT_VCS=auto|git|jj|hg` (force Git, jj, or Mercurial in a colocated repo)
 
-## Build & Install
+## Install
 
-### Prebuilt binaries
+### Quick install script (Linux, macOS, Windows)
+
+Linux & macOS (downloads the latest prebuilt binary, verifies `SHA256SUMS.txt`, and installs to `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CoreyKaylor/diffbandit/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/CoreyKaylor/diffbandit/main/install.ps1 | iex
+```
+
+Pass `--git-subcommand` to `install.sh` (or symlink `git-diffbandit`) to enable `git diffbandit`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/CoreyKaylor/diffbandit/main/install.sh | sh -s -- --git-subcommand
+```
+
+### Homebrew (macOS & Linux)
+
+```sh
+brew install coreykaylor/tap/diffbandit
+```
+
+### Arch Linux (AUR)
+
+```sh
+yay -S diffbandit-bin
+# or
+paru -S diffbandit-bin
+```
+
+### Cargo & `cargo-binstall`
+
+```sh
+# Fast prebuilt binary install via cargo-binstall (no compile)
+cargo binstall diffbandit
+
+# Or compile from crates.io
+cargo install diffbandit
+```
+
+### Prebuilt archives & `mise`
 
 Tagged releases on [GitHub Releases](https://github.com/CoreyKaylor/diffbandit/releases) ship prebuilt archives with `SHA256SUMS.txt` for:
 
@@ -124,6 +168,12 @@ Tagged releases on [GitHub Releases](https://github.com/CoreyKaylor/diffbandit/r
 Each target publishes two archives:
 - `diffbandit-<tag>-<target>.{tar.gz,zip}` — full bundle with the `diffbandit` CLI, `libdiffbandit_ffi.{so,dylib,dll}`, and `include/diffbandit.h`.
 - `libdiffbandit_ffi-<tag>-<target>.{tar.gz,zip}` — compact native FFI library + C header for [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and external LuaJIT / C consumers.
+
+Works directly with [`mise`](https://mise.jdx.dev/) as well:
+
+```sh
+mise use -g github:CoreyKaylor/diffbandit
+```
 
 ### From source
 
@@ -285,7 +335,7 @@ Press `?` or `g?` in any view for the live keybinding overlay.
 - **`crates/diffbandit-diff`** — Zero-dependency pure Rust port of IntelliJ IDEA's line/word diff, hunk staging, and 3-way simple conflict resolution engine (`unsafe_code = "deny"`).
 - **`crates/diffbandit-gfx`** — Zero-dependency pure Rust cubic-bezier ribbon geometry, 4x-subsampled AA RGBA rasterizer, pixel minimap, DAG layout & bezier graph rasterizer, Display P3 conversion, RFC 1950/1951 zlib + PNG encoder, Kitty Graphics protocol encoder, and Unicode/Powerline cell connector solver (`unsafe_code = "deny"`).
 - **`crates/diffbandit-vcs`** — Unified Git and Jujutsu (`jj`) backend with snapshot undo, interactive rebase execution, sequencer conflict recovery, Git reflog, and Jujutsu Operation Log (`unsafe_code = "deny"`).
-- **`crates/diffbandit-tui`** — Standalone interactive `diffbandit` TUI binary (`unsafe_code = "deny"`).
+- **`crates/diffbandit-tui`** (published as `diffbandit`) — Standalone interactive `diffbandit` TUI binary (`unsafe_code = "deny"`).
 - **`crates/diffbandit-ffi`** — C ABI shared/static library (`libdiffbandit_ffi`) consumed by `diffbandit.nvim` via LuaJIT FFI (and usable from any C-FFI language).
 
 ## Integration with `diffbandit.nvim`

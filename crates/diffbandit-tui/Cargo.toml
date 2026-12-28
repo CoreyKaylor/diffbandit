@@ -1,12 +1,15 @@
 [package]
-name = "diffbandit-tui"
-description = "Interactive terminal diff, merge, and Git/Jujutsu workbench powered by IntelliJ alignment and Kitty Graphics"
+name = "diffbandit"
+description = "Interactive terminal diff, 3-way merge, and Git/Jujutsu/Mercurial workbench powered by IntelliJ alignment and Kitty Graphics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
+keywords = ["diff", "git", "tui", "merge", "kitty"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "diffbandit"
@@ -14,12 +17,20 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm = "0.28"
-diffbandit-diff = { path = "../diffbandit-diff" }
-diffbandit-gfx = { path = "../diffbandit-gfx" }
-diffbandit-vcs = { path = "../diffbandit-vcs" }
+diffbandit-diff.workspace = true
+diffbandit-gfx.workspace = true
+diffbandit-vcs.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "0.38", default-features = false, features = ["termios"] }
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.{ archive-format }"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [lints]
 workspace = true

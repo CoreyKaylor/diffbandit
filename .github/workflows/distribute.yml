@@ -1,0 +1,187 @@
+name: Distribute
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to distribute (e.g. v0.3.0)"
+        required: true
+      publish_homebrew:
+        description: "Update CoreyKaylor/homebrew-tap"
+        type: boolean
+        default: true
+      publish_aur:
+        description: "Update Arch AUR diffbandit-bin"
+        type: boolean
+        default: true
+      publish_crates:
+        description: "Publish workspace crates to crates.io"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  homebrew:
+    name: Update Homebrew Tap
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_homebrew)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Update CoreyKaylor/homebrew-tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "SHA256SUMS.txt" \
+            --dir /tmp/release
+
+          scripts/render-packages.sh "${TAG}" /tmp/release/SHA256SUMS.txt /tmp/pkg
+          ruby -c /tmp/pkg/homebrew/Formula/diffbandit.rb
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/CoreyKaylor/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp /tmp/pkg/homebrew/Formula/diffbandit.rb /tmp/homebrew-tap/Formula/diffbandit.rb
+
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/diffbandit.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date for ${TAG}."
+          else
+            git commit -m "chore: bump diffbandit to ${TAG}"
+            git push origin main
+          fi
+
+  aur:
+    name: Update Arch AUR (diffbandit-bin)
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_aur)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Update AUR diffbandit-bin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "::notice::AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR update."
+            exit 0
+          fi
+
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "SHA256SUMS.txt" \
+            --dir /tmp/release
+
+          scripts/render-packages.sh "${TAG}" /tmp/release/SHA256SUMS.txt /tmp/pkg
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -H aur.archlinux.org >> ~/.ssh/known_hosts
+
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+          git clone ssh://aur@aur.archlinux.org/diffbandit-bin.git /tmp/aur-pkg
+          cp /tmp/pkg/aur/diffbandit-bin/PKGBUILD /tmp/aur-pkg/PKGBUILD
+          cp /tmp/pkg/aur/diffbandit-bin/.SRCINFO /tmp/aur-pkg/.SRCINFO
+
+          cd /tmp/aur-pkg
+          git config user.name "Corey Kaylor"
+          git config user.email "corey@kaylors.net"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR diffbandit-bin already up to date for ${TAG}."
+          else
+            git commit -m "Update diffbandit-bin to ${TAG}"
+            git push origin master
+          fi
+
+  crates:
+    name: Publish to crates.io
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::notice::CARGO_REGISTRY_TOKEN secret is not configured; skipping crates.io publish."
+            exit 0
+          fi
+
+          VERSION="${TAG#v}"
+          WS_VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "${WS_VERSION}" != "${VERSION}" ]; then
+            echo "error: Cargo.toml workspace version (${WS_VERSION}) does not match tag ${TAG}" >&2
+            exit 1
+          fi
+
+          publish_crate() {
+            local crate="$1"
+            local wait_secs="$2"
+            local status
+            status="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H 'User-Agent: diffbandit-release-workflow' \
+              "https://crates.io/api/v1/crates/${crate}/${VERSION}")"
+            if [ "${status}" = "200" ]; then
+              echo "${crate} ${VERSION} is already published on crates.io; skipping."
+              return 0
+            fi
+            echo "Publishing ${crate} ${VERSION}..."
+            cargo publish -p "${crate}"
+            if [ "${wait_secs}" -gt 0 ]; then
+              sleep "${wait_secs}"
+            fi
+          }
+
+          publish_crate diffbandit-diff 20
+          publish_crate diffbandit-gfx 20
+          publish_crate diffbandit-vcs 20
+          publish_crate diffbandit 0

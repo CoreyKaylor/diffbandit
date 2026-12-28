@@ -13,8 +13,14 @@ version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
 license = "Apache-2.0"
+readme = "README.md"
 repository = "https://github.com/CoreyKaylor/diffbandit"
 homepage = "https://github.com/CoreyKaylor/diffbandit"
+
+[workspace.dependencies]
+diffbandit-diff = { version = "0.3.0", path = "crates/diffbandit-diff" }
+diffbandit-gfx = { version = "0.3.0", path = "crates/diffbandit-gfx" }
+diffbandit-vcs = { version = "0.3.0", path = "crates/diffbandit-vcs" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
