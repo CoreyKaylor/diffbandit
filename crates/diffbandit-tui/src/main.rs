@@ -10,6 +10,7 @@ mod image_view;
 mod log_view;
 mod merge_view;
 mod ops_view;
+mod pager;
 mod panel_tree;
 mod pr_review;
 mod pr_view;
@@ -82,7 +83,16 @@ fn leave_tui(cleanup_seq: &str) -> io::Result<()> {
 }
 
 fn main() {
-    let parsed = match cli::parse_args(std::env::args().skip(1)) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = raw_args.first().map(String::as_str) {
+        if first == "pager" {
+            std::process::exit(pager::run_cli(pager::PagerMode::Pager, &raw_args[1..]));
+        } else if first == "ext-diff" {
+            std::process::exit(pager::run_cli(pager::PagerMode::ExtDiff, &raw_args[1..]));
+        }
+    }
+
+    let parsed = match cli::parse_args(raw_args) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("diffbandit: {err}\nRun `diffbandit --help` for usage.");

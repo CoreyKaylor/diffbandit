@@ -109,6 +109,8 @@ USAGE:
   diffbandit diff <LEFT> <RIGHT>       Compare two files directly (no repo needed)
   diffbandit merge <FILE>              Open 3-way merge for a conflicted repo file
   diffbandit merge <B> <L> <R> [OUT]   3-way merge files (git mergetool / jj merge-editor)
+  diffbandit pager [OPTIONS]           ANSI + Kitty ribbon pager for Lazygit / git diff (stdin)
+  diffbandit ext-diff [OPTIONS] ...    GIT_EXTERNAL_DIFF renderer for Lazygit / git diff
 
 OPTIONS:
   --renderer MODE    Connector renderer: auto (default), kitty, or cells

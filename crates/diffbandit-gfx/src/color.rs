@@ -238,6 +238,33 @@ impl RibbonPalette {
             moved: Self::default_moved(),
         }
     }
+
+    /// Clean light-mode semantic ribbon palette (matching `diffbandit.nvim`'s
+    /// light pager defaults).
+    pub const fn light_default() -> Self {
+        Self {
+            add: RibbonColors {
+                fill: Rgb::new(221, 244, 230),
+                border: Some(Rgb::new(34, 134, 58)),
+                insertion: None,
+            },
+            delete: RibbonColors {
+                fill: Rgb::new(248, 215, 218),
+                border: Some(Rgb::new(203, 36, 49)),
+                insertion: None,
+            },
+            change: RibbonColors {
+                fill: Rgb::new(221, 235, 255),
+                border: Some(Rgb::new(9, 105, 218)),
+                insertion: None,
+            },
+            moved: RibbonColors {
+                fill: Rgb::new(235, 224, 255),
+                border: Some(Rgb::new(130, 80, 223)),
+                insertion: None,
+            },
+        }
+    }
 }
 
 /// Straight-alpha source-over compositing of an opaque RGB color at coverage

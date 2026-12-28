@@ -116,6 +116,26 @@ diffbandit ops                        # open Jujutsu Operation Log Time Machine
 diffbandit diff left.rs right.rs      # compare two files directly (no repo needed)
 diffbandit merge path/to/file.rs      # open 3-way merge for a conflicted repo file
 diffbandit merge BASE LOCAL REMOTE [OUT] # standalone 3-way merge (git mergetool / jj)
+diffbandit pager [--dark|--light]     # ANSI + Kitty ribbon pager (stdin / Lazygit)
+diffbandit ext-diff [OPTIONS] ...     # GIT_EXTERNAL_DIFF renderer (Lazygit extDiff)
+```
+
+### Lazygit Diff Renderer
+
+`diffbandit pager` and `diffbandit ext-diff` reuse the exact same diff, moved-block, structured/lockfile, visual image diff, Kitty Bezier ribbon, and Unicode cell-connector engines as the interactive TUI (and automatically load `diffbandit.nvim`'s cached `pager-theme-<dark|light>.json` colorscheme if present):
+
+```yaml
+# ~/.config/lazygit/config.yml (Lazygit v0.64+)
+git:
+  diffRenderers:
+    - type: stdinFilter
+      name: diffbandit
+      colorArg: never
+      command: diffbandit pager --{{colorScheme}} --width={{width}}
+
+    - type: extDiff
+      name: diffbandit ext-diff
+      command: diffbandit ext-diff --{{colorScheme}} --width={{width}} --context={{diffContext}}
 ```
 
 ### External merge & diff tool

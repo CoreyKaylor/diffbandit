@@ -23,6 +23,7 @@ pub mod smart_align;
 pub mod staging;
 pub mod structured;
 pub mod text;
+pub mod unified;
 pub mod word_diff;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,9 @@ pub use moved::{detect_moved_blocks, MoveOptions, MovedBlock};
 pub use range::{HunkKind, HunkSide, MergeRange, Range};
 pub use structured::{
     detect_structured_format, project_structured, StructuredFormat, StructuredProjection,
+};
+pub use unified::{
+    parse_unified_diff, strip_ansi, UnifiedBlock, UnifiedFile, UnifiedFileStatus, UnifiedHunk,
 };
 
 /// Options controlling line-level diff comparison.

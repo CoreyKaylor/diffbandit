@@ -227,11 +227,14 @@ fn find_best_exact_run(
                     if same_hunk_unmoved || used_add[ac_idx][aoff] {
                         continue;
                     }
-                    // Skip non-maximal interior starts.
+                    // Skip non-maximal interior starts (only when the previous
+                    // matching line was non-empty, since empty lines never start
+                    // a run above).
                     if doff > 0
                         && aoff > 0
                         && !used_del[dc_idx][doff - 1]
                         && !used_add[ac_idx][aoff - 1]
+                        && !dc.norm[doff - 1].is_empty()
                         && dc.norm[doff - 1] == ac.norm[aoff - 1]
                     {
                         continue;
