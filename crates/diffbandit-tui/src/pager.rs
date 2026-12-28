@@ -38,7 +38,6 @@ use crate::syntax::{highlight_document, Lang, TokenKind};
 use crate::theme::Theme;
 
 const DEFAULT_WIDTH: usize = 120;
-const BINARY_SNIFF_BYTES: usize = 8192;
 const RESET: &str = "\x1b[0m";
 const SLOT_BASE: u32 = 0x00DB_4000;
 const MAX_SLOTS: u32 = 250;
@@ -2218,8 +2217,7 @@ fn render_unified_file(
 }
 
 fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let sample = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
-    sample.contains(&0)
+    diffbandit_diff::hex::is_binary(bytes)
 }
 
 fn format_bytes(n: usize) -> String {

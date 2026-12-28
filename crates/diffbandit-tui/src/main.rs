@@ -5,6 +5,7 @@ mod branches_view;
 mod cell_render;
 mod cli;
 mod detect;
+mod folder_view;
 mod fuzzy;
 mod image_view;
 mod log_view;

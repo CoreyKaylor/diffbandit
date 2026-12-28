@@ -8,6 +8,7 @@ use std::process::Command;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use diffbandit_diff::fold::{self, FoldOptions, FoldPair, FoldRange, RowEntry, RowMap};
+use diffbandit_diff::hex::{self, HexOptions};
 use diffbandit_diff::staging::HunkStageState;
 use diffbandit_diff::{
     compute_hunks, detect_moved_blocks, detect_structured_format, project_structured, text,
@@ -36,6 +37,7 @@ use crate::cell_render::{
     paint_cell_connector, paint_cell_minimap, paint_fold_code_row, paint_fold_num_cell, FoldAction,
 };
 use crate::cli::CliArgs;
+use crate::folder_view::FolderView;
 use crate::fuzzy::FilterBar;
 use crate::image_view::{ImageDiffState, ID_IMAGE_DIFF};
 use crate::log_view::{LogFocus, LogView};
@@ -262,6 +264,10 @@ struct CachedFileDiff {
     loaded: LoadedDiff,
     left_lines: Vec<String>,
     right_lines: Vec<String>,
+    left_display_nums: Vec<String>,
+    right_display_nums: Vec<String>,
+    display_num_width: usize,
+    hex_active: bool,
     left_tokens: Vec<Vec<TokenKind>>,
     right_tokens: Vec<Vec<TokenKind>>,
     hunks: Vec<Hunk>,
@@ -301,6 +307,12 @@ pub struct App {
     pub loaded: Option<LoadedDiff>,
     pub left_lines: Vec<String>,
     pub right_lines: Vec<String>,
+    pub left_display_nums: Vec<String>,
+    pub right_display_nums: Vec<String>,
+    pub display_num_width: usize,
+    pub hex_active: bool,
+    pub ignore_whitespace: bool,
+    pub editable_right: bool,
     pub left_tokens: Vec<Vec<TokenKind>>,
     pub right_tokens: Vec<Vec<TokenKind>>,
     pub hunks: Vec<Hunk>,
@@ -354,6 +366,8 @@ pub struct App {
     pub reflog_view: ReflogView,
     pub pr_view: PrView,
     pub pr_review: Option<PrReviewSession>,
+    pub folder_view: Option<FolderView>,
+    pub folder_child_active: bool,
     pub file_filter: String,
     pub filter_bar: FilterBar,
     pub search: SearchState,
@@ -394,16 +408,25 @@ impl App {
         let env = TerminalEnv::from_process(outer_term);
         let colorspace = detect_image_colorspace(cli.colorspace, env);
 
-        let (repo, scope) = match &cli.scope {
-            DiffScope::Files { .. } => (None, cli.scope.clone()),
+        let (repo, scope, folder_view) = match &cli.scope {
+            DiffScope::Files { .. } => (None, cli.scope.clone(), None),
+            DiffScope::Folder {
+                left,
+                right,
+                editable,
+            } => {
+                let fv = FolderView::new(left.clone(), right.clone(), *editable)?;
+                (None, cli.scope.clone(), Some(fv))
+            }
             _ => {
                 let cwd = std::env::current_dir().map_err(|e| format!("cwd error: {e}"))?;
                 let r = Repo::discover(&cwd)?;
-                (Some(r), cli.scope.clone())
+                (Some(r), cli.scope.clone(), None)
             }
         };
 
-        let sidebar_open = cli.merge_files.is_none() && !matches!(cli.scope, DiffScope::Files { .. });
+        let sidebar_open = cli.merge_files.is_none()
+            && !matches!(cli.scope, DiffScope::Files { .. } | DiffScope::Folder { .. });
         let initial_focus = if sidebar_open {
             Focus::Sidebar
         } else {
@@ -435,6 +458,13 @@ impl App {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: cli.ignore_whitespace,
+            editable_right: cli.editable_right
+                || matches!(cli.scope, DiffScope::Folder { editable: true, .. }),
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -490,6 +520,8 @@ impl App {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -528,7 +560,13 @@ impl App {
                 remote_label: format!("REMOTE ({})", mf.remote.display()),
                 is_binary: bb || lb || rb,
             };
-            let mut mv = MergeView::from_conflict(blobs, Some(mf.output));
+            let mut mv = MergeView::from_conflict_with_opts(
+                blobs,
+                Some(mf.output),
+                DiffOptions {
+                    ignore_whitespace: app.ignore_whitespace,
+                },
+            );
             if app.fold_unchanged {
                 mv.set_fold(true, app.fold_context);
             }
@@ -567,6 +605,10 @@ impl App {
 
     pub fn is_jj(&self) -> bool {
         self.repo.as_ref().is_some_and(Repo::is_jj)
+    }
+
+    pub fn is_hg(&self) -> bool {
+        self.repo.as_ref().is_some_and(Repo::is_hg)
     }
 
     pub fn invalidate_gfx(&mut self) {
@@ -655,7 +697,11 @@ impl App {
             }
         } else if let DiffScope::Files { right, .. } = &self.scope {
             self.repo_summary = RepoSummary {
-                branch: "files".to_string(),
+                branch: if self.editable_right {
+                    "edit".to_string()
+                } else {
+                    "files".to_string()
+                },
                 ..Default::default()
             };
             self.entries = vec![FileEntry {
@@ -664,6 +710,23 @@ impl App {
                 status: diffbandit_vcs::FileStatus::Modified,
                 stage: diffbandit_vcs::StageState::ReadOnly,
             }];
+        } else if let DiffScope::Folder { editable, .. } = &self.scope {
+            self.repo_summary = RepoSummary {
+                branch: if *editable {
+                    "folder edit".to_string()
+                } else {
+                    "folder".to_string()
+                },
+                ..Default::default()
+            };
+            if let Some(ref mut fv) = self.folder_view {
+                if let Err(err) = fv.refresh() {
+                    self.status_msg = format!("folder refresh error: {err}");
+                }
+            }
+            if !self.folder_child_active {
+                self.entries.clear();
+            }
         }
 
         if let Some(prev) = prev_path {
@@ -1009,6 +1072,10 @@ impl App {
             self.loaded = None;
             self.left_lines.clear();
             self.right_lines.clear();
+            self.left_display_nums.clear();
+            self.right_display_nums.clear();
+            self.display_num_width = 0;
+            self.hex_active = false;
             self.left_tokens.clear();
             self.right_tokens.clear();
             self.hunks.clear();
@@ -1050,7 +1117,13 @@ impl App {
                 .as_ref()
                 .map(|r| (r.load_conflict(&entry), r.root.join(&entry.path)));
             if let Some((Ok(blobs), out_path)) = loaded_conflict {
-                let mut mv = MergeView::from_conflict(blobs, Some(out_path));
+                let mut mv = MergeView::from_conflict_with_opts(
+                    blobs,
+                    Some(out_path),
+                    DiffOptions {
+                        ignore_whitespace: self.ignore_whitespace,
+                    },
+                );
                 if self.fold_unchanged {
                     mv.set_fold(true, self.fold_context);
                 }
@@ -1163,10 +1236,34 @@ impl App {
                 _ => Err("no repository".to_string()),
             };
             res.map(|loaded| {
+                let diff_opts = DiffOptions {
+                    ignore_whitespace: self.ignore_whitespace,
+                };
                 let structured_available = !loaded.is_binary && structured_fmt.is_some();
                 let mut structured_active = false;
                 let mut structured_summary = None;
-                let (eff_left, eff_right) = if structured_available && want_smart {
+                let mut hex_active = false;
+                let mut left_display_nums = Vec::new();
+                let mut right_display_nums = Vec::new();
+                let mut display_num_width = 0usize;
+
+                let (eff_left, eff_right) = if loaded.is_binary {
+                    hex_active = true;
+                    let lb = loaded
+                        .left_bytes
+                        .as_deref()
+                        .unwrap_or(loaded.left_text.as_bytes());
+                    let rb = loaded
+                        .right_bytes
+                        .as_deref()
+                        .unwrap_or(loaded.right_text.as_bytes());
+                    let ld = hex::dump(lb, HexOptions::default());
+                    let rd = hex::dump(rb, HexOptions::default());
+                    display_num_width = ld.display_number_width.max(rd.display_number_width);
+                    left_display_nums = ld.display_numbers;
+                    right_display_nums = rd.display_numbers;
+                    (ld.text, rd.text)
+                } else if structured_available && want_smart {
                     if let Some(proj) =
                         project_structured(&entry.path, &loaded.left_text, &loaded.right_text)
                     {
@@ -1181,25 +1278,25 @@ impl App {
                 };
                 let (ll, _) = text::decode(&eff_left);
                 let (rl, _) = text::decode(&eff_right);
-                let hunks = compute_hunks(&eff_left, &eff_right, DiffOptions::default());
+                let hunks = compute_hunks(&eff_left, &eff_right, diff_opts);
                 let moves = if loaded.is_binary || structured_active {
                     Vec::new()
                 } else {
                     detect_moved_blocks(&ll, &rl, &hunks, MoveOptions::default())
                 };
-                let lang = if structured_active {
+                let lang = if structured_active || hex_active {
                     Lang::Plain
                 } else {
                     Lang::from_path(&entry.path)
                 };
                 let left_tokens = syntax::highlight_document(&ll, lang);
                 let right_tokens = syntax::highlight_document(&rl, lang);
-                let staged_states = if structured_active {
+                let staged_states = if structured_active || hex_active {
                     vec![HunkStageState::Unstaged; hunks.len()]
                 } else {
                     match (&self.repo, &self.scope) {
                         (Some(repo), DiffScope::WorkingTree) => {
-                            repo.staged_hunk_states(&entry, &hunks, DiffOptions::default())
+                            repo.staged_hunk_states(&entry, &hunks, diff_opts)
                         }
                         (Some(_), DiffScope::Staged) => {
                             vec![HunkStageState::Staged; hunks.len()]
@@ -1211,6 +1308,10 @@ impl App {
                     loaded,
                     left_lines: ll,
                     right_lines: rl,
+                    left_display_nums,
+                    right_display_nums,
+                    display_num_width,
+                    hex_active,
                     left_tokens,
                     right_tokens,
                     hunks,
@@ -1229,6 +1330,10 @@ impl App {
             Ok(item) => {
                 self.left_lines = item.left_lines;
                 self.right_lines = item.right_lines;
+                self.left_display_nums = item.left_display_nums;
+                self.right_display_nums = item.right_display_nums;
+                self.display_num_width = item.display_num_width;
+                self.hex_active = item.hex_active;
                 self.left_tokens = item.left_tokens;
                 self.right_tokens = item.right_tokens;
                 self.hunks = item.hunks;
@@ -1659,6 +1764,10 @@ impl App {
         if self.repo.is_none() {
             return;
         }
+        if self.is_hg() {
+            self.status_msg = "Stashes are not supported in Mercurial repositories".to_string();
+            return;
+        }
         self.clear_2way_kitty();
         self.clear_merge_view();
         self.leave_log_view();
@@ -1688,6 +1797,10 @@ impl App {
 
     fn open_reflog_tab(&mut self) {
         if self.repo.is_none() {
+            return;
+        }
+        if self.is_hg() {
+            self.status_msg = "Reflog is not supported in Mercurial repositories".to_string();
             return;
         }
         if self.is_jj() {
@@ -2305,7 +2418,13 @@ impl App {
 
         let root_opt = self.repo.as_ref().map(|r| r.root.clone());
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -4293,16 +4412,20 @@ impl App {
     }
 
     fn apply_left_hunk(&mut self) {
-        if self.structured_active {
-            self.status_msg =
-                "Structured view is read-only — press x for raw editable diff".to_string();
+        if self.structured_active || self.hex_active {
+            self.status_msg = if self.hex_active {
+                "Binary hex view is read-only".to_string()
+            } else {
+                "Structured view is read-only — press x for raw editable diff".to_string()
+            };
             return;
         }
-        if self.scope.is_read_only() {
+        let standalone_editable = self.editable_right
+            && (matches!(self.scope, DiffScope::Files { .. }) || self.folder_child_active);
+        if self.scope.is_read_only() && !standalone_editable {
             self.status_msg = "Read-only review: cannot apply hunk".to_string();
             return;
         }
-        let Some(ref repo) = self.repo else { return };
         let Some(ref loaded) = self.loaded else { return };
         let Some(ref path) = loaded.editable_path else {
             self.status_msg = "No editable working-tree file".to_string();
@@ -4311,13 +4434,412 @@ impl App {
         let Some(hunk) = self.hunks.get(self.current_hunk.saturating_sub(1)).cloned() else {
             return;
         };
-        match repo.apply_left_hunk_undoable(path, &hunk, &self.left_lines, &loaded.right_text) {
+        let result = if let Some(ref repo) = self.repo {
+            repo.apply_left_hunk_undoable(path, &hunk, &self.left_lines, &loaded.right_text)
+        } else {
+            let label = path.to_string_lossy().into_owned();
+            let desc = format!("Applied left hunk #{} to {label}", hunk.index);
+            diffbandit_vcs::apply_left_hunks_standalone(
+                path,
+                &label,
+                &[&hunk],
+                &self.left_lines,
+                &loaded.right_text,
+                desc,
+            )
+        };
+        match result {
             Ok((msg, undo)) => {
                 self.undo_stack.push(undo);
                 self.status_msg = msg;
                 self.refresh_preserving_view();
             }
             Err(e) => self.status_msg = format!("apply error: {e}"),
+        }
+    }
+
+    /// Editable diffs (`jj split`, `jj squash -i`, `diffbandit edit`, or working
+    /// tree): apply the left side to every OTHER hunk in one undo step, keeping
+    /// only the active hunk.
+    fn apply_left_other_hunks(&mut self) {
+        if self.structured_active || self.hex_active {
+            self.status_msg = "Cannot apply hunks in read-only view".to_string();
+            return;
+        }
+        let standalone_editable = self.editable_right
+            && (matches!(self.scope, DiffScope::Files { .. }) || self.folder_child_active);
+        if self.scope.is_read_only() && !standalone_editable {
+            self.status_msg = "Read-only review: cannot apply hunks".to_string();
+            return;
+        }
+        let Some(ref loaded) = self.loaded else { return };
+        let Some(ref path) = loaded.editable_path else {
+            self.status_msg = "No editable working-tree file".to_string();
+            return;
+        };
+        let keep_idx = self.current_hunk.saturating_sub(1);
+        if keep_idx >= self.hunks.len() {
+            return;
+        }
+        let others: Vec<&Hunk> = self
+            .hunks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != keep_idx)
+            .map(|(_, h)| h)
+            .collect();
+        if others.is_empty() {
+            self.status_msg = "Only one hunk in this file".to_string();
+            return;
+        }
+        let label = if let Some(ref repo) = self.repo {
+            path.strip_prefix(&repo.root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        let desc = format!(
+            "Kept hunk #{}, applied left to {} other hunk(s) in {label}",
+            keep_idx + 1,
+            others.len()
+        );
+        match diffbandit_vcs::apply_left_hunks_standalone(
+            path,
+            &label,
+            &others,
+            &self.left_lines,
+            &loaded.right_text,
+            desc,
+        ) {
+            Ok((msg, undo)) => {
+                self.undo_stack.push(undo);
+                self.status_msg = msg;
+                self.refresh_preserving_view();
+            }
+            Err(e) => self.status_msg = format!("apply error: {e}"),
+        }
+    }
+
+    fn toggle_ignore_whitespace(&mut self) {
+        self.ignore_whitespace = !self.ignore_whitespace;
+        self.diff_cache.clear();
+        self.status_msg = if self.ignore_whitespace {
+            "Whitespace: IGNORED (gzw to restore)".to_string()
+        } else {
+            "Whitespace: SIGNIFICANT (gzw to ignore)".to_string()
+        };
+        if self.merge_view.is_none() {
+            self.load_selected_file(true);
+        }
+    }
+
+    fn step_commit_review(&mut self, delta: isize) {
+        if self.commits.is_empty() {
+            self.status_msg = "No commit list loaded (open Log with L first)".to_string();
+            return;
+        }
+        let cur_idx = match &self.scope {
+            DiffScope::Commit(rev) => self
+                .commits
+                .iter()
+                .position(|c| c.hash == *rev || c.short_hash == *rev)
+                .unwrap_or(self.selected_commit),
+            _ => {
+                self.status_msg = "Commit walking (]r/[r) is active during commit review".to_string();
+                return;
+            }
+        };
+        let next = cur_idx as isize + delta;
+        if next < 0 || (next as usize) >= self.commits.len() {
+            self.status_msg = if delta > 0 {
+                "Reached oldest commit in log".to_string()
+            } else {
+                "Reached newest commit in log".to_string()
+            };
+            return;
+        }
+        let next_idx = next as usize;
+        self.selected_commit = next_idx;
+        let commit = self.commits[next_idx].clone();
+        let prev_file = self.entries.get(self.selected_file).map(|e| e.path.clone());
+        self.scope = DiffScope::Commit(commit.hash.clone());
+        self.diff_cache.clear();
+        if let Some(ref repo) = self.repo {
+            match repo.list_entries(&self.scope) {
+                Ok(list) => self.entries = list,
+                Err(err) => {
+                    self.status_msg = format!("error: {err}");
+                    return;
+                }
+            }
+        }
+        if let Some(prev) = prev_file {
+            if let Some(pos) = self.entries.iter().position(|e| e.path == prev) {
+                self.selected_file = pos;
+            } else {
+                self.selected_file = 0;
+            }
+        } else {
+            self.selected_file = 0;
+        }
+        self.rebuild_panel_rows(false);
+        self.load_selected_file(false);
+        self.status_msg = format!("Commit {} — {}", commit.short_hash, commit.subject);
+    }
+
+    fn open_folder_child(&mut self) {
+        let Some(ref mut fv) = self.folder_view else {
+            return;
+        };
+        let Some(row) = fv.selected_row().cloned() else {
+            return;
+        };
+        if row.kind == diffbandit_diff::FolderEntryKind::Directory {
+            fv.toggle_expand();
+            return;
+        }
+        let left_path = fv.left_root.join(&row.rel);
+        let right_path = fv.right_root.join(&row.rel);
+        self.scope = DiffScope::Files {
+            left: left_path,
+            right: right_path.clone(),
+        };
+        self.entries = vec![FileEntry {
+            path: row.rel.clone(),
+            old_path: None,
+            status: diffbandit_vcs::FileStatus::Modified,
+            stage: diffbandit_vcs::StageState::ReadOnly,
+        }];
+        self.selected_file = 0;
+        self.folder_child_active = true;
+        self.sidebar_open = false;
+        self.focus = Focus::Diff;
+        self.diff_cache.clear();
+        self.load_selected_file(false);
+        if self.editable_right {
+            if let Some(ref mut loaded) = self.loaded {
+                loaded.editable_path = Some(right_path);
+            }
+        }
+        self.status_msg = format!("Folder item: {} (q to return to folder)", row.rel);
+    }
+
+    fn close_folder_child(&mut self) {
+        if !self.folder_child_active {
+            return;
+        }
+        self.clear_2way_kitty();
+        self.image_view.clear();
+        self.folder_child_active = false;
+        if let Some(ref mut fv) = self.folder_view {
+            self.scope = DiffScope::Folder {
+                left: fv.left_root.clone(),
+                right: fv.right_root.clone(),
+                editable: fv.editable_right,
+            };
+            if fv.editable_right {
+                let _ = fv.refresh();
+            }
+            self.status_msg = format!(
+                "Folder diff: {} difference(s) ({})",
+                fv.diff_file_count(),
+                fv.filter.label()
+            );
+        }
+        self.invalidate_gfx();
+    }
+
+    fn handle_folder_view_key(&mut self, key: KeyEvent) {
+        if self.filter_bar.active {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter_bar.active = false;
+                    self.filter_bar.query.clear();
+                    if let Some(ref mut fv) = self.folder_view {
+                        fv.fuzzy.clear();
+                        fv.rebuild_visible();
+                    }
+                }
+                KeyCode::Enter => {
+                    self.filter_bar.active = false;
+                }
+                KeyCode::Backspace => {
+                    self.filter_bar.query.pop();
+                    if let Some(ref mut fv) = self.folder_view {
+                        fv.fuzzy = self.filter_bar.query.clone();
+                        fv.rebuild_visible();
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.filter_bar.query.push(c);
+                    if let Some(ref mut fv) = self.folder_view {
+                        fv.fuzzy = self.filter_bar.query.clone();
+                        fv.rebuild_visible();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if !self.pending_keys.is_empty() {
+            if key.code == KeyCode::Esc {
+                self.pending_keys.clear();
+                return;
+            }
+            if let KeyCode::Char(ch) = key.code {
+                let mut seq = std::mem::take(&mut self.pending_keys);
+                seq.push(ch);
+                match seq.as_str() {
+                    "]c" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            if let Some(rel) = fv.goto_diff(1) {
+                                self.status_msg = format!("Next diff: {rel}");
+                            } else {
+                                self.status_msg = "No next folder difference".to_string();
+                            }
+                        }
+                        return;
+                    }
+                    "[c" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            if let Some(rel) = fv.goto_diff(-1) {
+                                self.status_msg = format!("Prev diff: {rel}");
+                            } else {
+                                self.status_msg = "No previous folder difference".to_string();
+                            }
+                        }
+                        return;
+                    }
+                    "za" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            fv.toggle_expand();
+                        }
+                        return;
+                    }
+                    "zR" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            fv.expand_all();
+                        }
+                        return;
+                    }
+                    "zM" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            fv.collapse_all();
+                        }
+                        return;
+                    }
+                    "gg" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            fv.selected = 0;
+                            fv.selected_rel = fv.selected_row().map(|r| r.rel.clone());
+                        }
+                        return;
+                    }
+                    "g?" => {
+                        self.show_help = true;
+                        return;
+                    }
+                    "<<" => {
+                        if let Some(ref mut fv) = self.folder_view {
+                            match fv.take_left() {
+                                Ok(msg) => self.status_msg = msg,
+                                Err(err) => self.status_msg = err,
+                            }
+                        }
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            self.pending_keys.clear();
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('?') => self.show_help = true,
+            KeyCode::Char('j') | KeyCode::Down => {
+                if let Some(ref mut fv) = self.folder_view {
+                    fv.move_selection(1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if let Some(ref mut fv) = self.folder_view {
+                    fv.move_selection(-1);
+                }
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(ref mut fv) = self.folder_view {
+                    fv.move_selection(12);
+                }
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(ref mut fv) = self.folder_view {
+                    fv.move_selection(-12);
+                }
+            }
+            KeyCode::Char('G') => {
+                if let Some(ref mut fv) = self.folder_view {
+                    let last = fv.visible_indices.len().saturating_sub(1);
+                    fv.selected = last;
+                    fv.selected_rel = fv.selected_row().map(|r| r.rel.clone());
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
+                self.open_folder_child();
+            }
+            KeyCode::Char(' ') => {
+                if let Some(ref mut fv) = self.folder_view {
+                    fv.toggle_expand();
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(ref mut fv) = self.folder_view {
+                    let label = fv.cycle_filter();
+                    self.status_msg = format!("Folder filter: {label}");
+                }
+            }
+            KeyCode::Char('/') => {
+                self.filter_bar.active = true;
+                self.filter_bar.query = self
+                    .folder_view
+                    .as_ref()
+                    .map(|fv| fv.fuzzy.clone())
+                    .unwrap_or_default();
+            }
+            KeyCode::Esc => {
+                if let Some(ref mut fv) = self.folder_view {
+                    if !fv.fuzzy.is_empty() {
+                        fv.fuzzy.clear();
+                        fv.rebuild_visible();
+                        self.status_msg = "Cleared folder filter".to_string();
+                    }
+                }
+            }
+            KeyCode::Char('R') => {
+                if let Some(ref mut fv) = self.folder_view {
+                    match fv.refresh() {
+                        Ok(()) => self.status_msg = "Refreshed folder comparison".to_string(),
+                        Err(e) => self.status_msg = format!("refresh error: {e}"),
+                    }
+                }
+            }
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(ref mut fv) = self.folder_view {
+                    match fv.undo_take() {
+                        Ok(msg) => self.status_msg = msg,
+                        Err(err) => self.status_msg = err,
+                    }
+                }
+            }
+            KeyCode::Char(c @ (']' | '[' | 'z' | 'g' | '<')) => {
+                self.pending_keys.clear();
+                self.pending_keys.push(c);
+            }
+            _ => {}
         }
     }
 
@@ -4348,29 +4870,39 @@ impl App {
     }
 
     fn perform_undo(&mut self) {
-        let Some(ref repo) = self.repo else {
-            self.status_msg = "Not in a repository".to_string();
+        if let Some(ref repo) = self.repo {
+            if let Some(entry) = self.undo_stack.pop() {
+                match repo.apply_undo(&entry) {
+                    Ok(msg) => {
+                        self.status_msg = msg;
+                        self.refresh_preserving_view();
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("undo error: {e}");
+                    }
+                }
+                return;
+            }
+            if repo.is_jj() {
+                match repo.jj_undo() {
+                    Ok(msg) => {
+                        self.status_msg = msg;
+                        self.refresh_all();
+                    }
+                    Err(e) => self.status_msg = format!("jj undo error: {e}"),
+                }
+                return;
+            }
+            self.status_msg = "Nothing to undo".to_string();
             return;
-        };
+        }
         if let Some(entry) = self.undo_stack.pop() {
-            match repo.apply_undo(&entry) {
+            match diffbandit_vcs::apply_standalone_file_undo(&entry) {
                 Ok(msg) => {
                     self.status_msg = msg;
                     self.refresh_preserving_view();
                 }
-                Err(e) => {
-                    self.status_msg = format!("undo error: {e}");
-                }
-            }
-            return;
-        }
-        if repo.is_jj() {
-            match repo.jj_undo() {
-                Ok(msg) => {
-                    self.status_msg = msg;
-                    self.refresh_all();
-                }
-                Err(e) => self.status_msg = format!("jj undo error: {e}"),
+                Err(e) => self.status_msg = format!("undo error: {e}"),
             }
             return;
         }
@@ -5033,6 +5565,12 @@ impl App {
             return;
         }
 
+        // Full-width Folder Comparison handles its own keys when not drilled into a file.
+        if self.folder_view.is_some() && !self.folder_child_active {
+            self.handle_folder_view_key(key);
+            return;
+        }
+
         // Full-width Commit Graph & Commit Detail view handles its own keys.
         if self.sidebar_tab == SidebarTab::Log {
             self.handle_log_view_key(key);
@@ -5100,6 +5638,14 @@ impl App {
                     }
                     "[f" => {
                         self.prev_file();
+                        return;
+                    }
+                    "]r" => {
+                        self.step_commit_review(1);
+                        return;
+                    }
+                    "[r" => {
+                        self.step_commit_review(-1);
                         return;
                     }
                     "]d" => {
@@ -5268,7 +5814,25 @@ impl App {
                         return;
                     }
                     "gs" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            if self.focus == Focus::Diff || self.in_progress_op.is_none() {
+                                self.status_msg = mv.resolve_active_simple();
+                                return;
+                            }
+                        }
                         self.run_operation_skip();
+                        return;
+                    }
+                    "gS" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.resolve_all_simple();
+                        }
+                        return;
+                    }
+                    "g>" => {
+                        if self.merge_view.is_none() {
+                            self.apply_left_other_hunks();
+                        }
                         return;
                     }
                     "ga" => {
@@ -5303,6 +5867,28 @@ impl App {
                     }
                     "gzm" => {
                         self.toggle_moved_blocks();
+                        return;
+                    }
+                    "gzw" => {
+                        self.toggle_ignore_whitespace();
+                        return;
+                    }
+                    "gzh" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.toggle_local_pane();
+                        }
+                        return;
+                    }
+                    "gzl" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.toggle_remote_pane();
+                        }
+                        return;
+                    }
+                    "gza" => {
+                        if let Some(ref mut mv) = self.merge_view {
+                            self.status_msg = mv.show_all_panes();
+                        }
                         return;
                     }
                     ">>" => {
@@ -5687,7 +6273,13 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -6090,7 +6682,13 @@ impl App {
 
         let vis_rows = (self.log_view.layout.table_rect.h as usize).max(12);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -6319,7 +6917,13 @@ impl App {
 
         let vis_rows = (self.branches_view.layout.list_body.h as usize).max(10);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -6541,7 +7145,13 @@ impl App {
 
         let vis_rows = (self.stashes_view.layout.list_body.h as usize).max(10);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -6698,7 +7308,13 @@ impl App {
 
         let vis_rows = (self.ops_view.layout.list_body.h as usize).max(10);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -6831,7 +7447,13 @@ impl App {
 
         let vis_rows = (self.reflog_view.layout.list_body.h as usize).max(10);
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                if self.folder_child_active {
+                    self.close_folder_child();
+                } else {
+                    self.should_quit = true;
+                }
+            }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('x')
                 if self.merge_view.is_none()
@@ -7283,7 +7905,11 @@ impl App {
 
         let max_line = self.left_lines.len().max(self.right_lines.len()).max(1);
         let digits = max_line.to_string().len().max(3);
-        let num_w: u16 = (digits as u16 + 2).min(7);
+        let num_w: u16 = if self.display_num_width > 0 {
+            (self.display_num_width as u16 + 2).min(14)
+        } else {
+            (digits as u16 + 2).min(7)
+        };
         let mm_w: u16 = if diff_w >= 40 { 1 } else { 0 };
         let gutter_w = if self.use_kitty {
             let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, self.cell).max(3) as u16;
@@ -7349,6 +7975,11 @@ impl App {
         if let Some(ref mut rv) = self.rebase_view {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             rv.render(&mut self.screen, full_body, &self.theme);
+        } else if self.folder_view.is_some() && !self.folder_child_active {
+            let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
+            if let Some(ref mut fv) = self.folder_view {
+                fv.render(&mut self.screen, full_body, &self.theme);
+            }
         } else if self.sidebar_tab == SidebarTab::Log {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             self.log_view.render(
@@ -7573,12 +8204,27 @@ impl App {
                     self.pr_view.visible_indices.len()
                 )
             }
+        } else if let Some(fv) = self.folder_view.as_ref().filter(|_| !self.folder_child_active) {
+            if fv.visible_indices.is_empty() {
+                " 0 entries ".to_string()
+            } else {
+                format!(" entry {}/{} ", fv.selected + 1, fv.visible_indices.len())
+            }
         } else if self.entries.is_empty() {
             " 0 files ".to_string()
         } else {
             format!(" file {}/{} ", self.selected_file + 1, self.entries.len())
         };
-        let hunk_stat = if self.sidebar_tab == SidebarTab::Log {
+        let hunk_stat = if let Some(fv) =
+            self.folder_view.as_ref().filter(|_| !self.folder_child_active)
+        {
+            let d = fv.diff_file_count();
+            format!(
+                " {d} {} ({}) ",
+                if d == 1 { "diff" } else { "diffs" },
+                fv.filter.label()
+            )
+        } else if self.sidebar_tab == SidebarTab::Log {
             self.log_view
                 .selected_details()
                 .map(|d| {
@@ -8484,6 +9130,25 @@ impl App {
                 hdr_style
             },
         );
+        let mut header_tags: Vec<(String, Style)> = Vec::new();
+        if self.hex_active {
+            header_tags.push((
+                " [hex] ".to_string(),
+                Style::default()
+                    .fg(self.theme.warn)
+                    .bg(self.theme.bg_alt)
+                    .bold(),
+            ));
+        }
+        if self.ignore_whitespace {
+            header_tags.push((
+                " [ws-ign] ".to_string(),
+                Style::default()
+                    .fg(self.theme.accent)
+                    .bg(self.theme.bg_alt)
+                    .bold(),
+            ));
+        }
         if self.structured_active || self.structured_available {
             let tag = if self.structured_active {
                 format!(
@@ -8493,20 +9158,24 @@ impl App {
             } else {
                 " [x:smart] ".to_string()
             };
+            let st = if self.structured_active {
+                Style::default()
+                    .fg(self.theme.accent_alt)
+                    .bg(self.theme.bg_alt)
+                    .bold()
+            } else {
+                Style::default()
+                    .fg(self.theme.fg_dim)
+                    .bg(self.theme.bg_alt)
+            };
+            header_tags.push((tag, st));
+        }
+        let mut right_cursor_x = self.layout.right_code.x + self.layout.right_code.w;
+        for (tag, st) in header_tags.into_iter().rev() {
             let tw = tag.chars().count() as u16;
-            if tw + 4 < self.layout.right_code.w {
-                let tx = self.layout.right_code.x + self.layout.right_code.w - tw;
-                let st = if self.structured_active {
-                    Style::default()
-                        .fg(self.theme.accent_alt)
-                        .bg(self.theme.bg_alt)
-                        .bold()
-                } else {
-                    Style::default()
-                        .fg(self.theme.fg_dim)
-                        .bg(self.theme.bg_alt)
-                };
-                self.screen.put_str(tx, hdr.y, tw, &tag, st);
+            if right_cursor_x >= self.layout.right_code.x + tw + 4 {
+                right_cursor_x -= tw;
+                self.screen.put_str(right_cursor_x, hdr.y, tw, &tag, st);
             }
         }
 
@@ -8766,7 +9435,18 @@ impl App {
                     .copied()
             });
             let digits = (num_rect.w as usize).saturating_sub(2).max(1);
-            let num_str = if is_left {
+            let custom_num = if is_left {
+                self.left_display_nums.get(line_num - 1)
+            } else {
+                self.right_display_nums.get(line_num - 1)
+            };
+            let num_str = if let Some(lbl) = custom_num {
+                if is_left {
+                    format!(" {lbl:>digits$} ")
+                } else {
+                    format!(" {lbl:<digits$} ")
+                }
+            } else if is_left {
                 format!(" {line_num:>digits$} ")
             } else {
                 format!(" {line_num:<digits$} ")
@@ -9354,8 +10034,22 @@ impl App {
             } else {
                 format!(" PR #{} │ c comment │ s suggest │ V range │ Enter/K thread │ ]t/[t next thread │ v viewed │ m scope │ T inbox │ P info │ X CI │ S submit ({staged_n}) ", pr.number())
             }
+        } else if self.folder_view.is_some() && !self.folder_child_active {
+            if self.filter_bar.active {
+                format!(" /{}█  (Enter accept, Esc clear) ", self.filter_bar.query)
+            } else if self.editable_right {
+                " Folder Edit │ j/k nav │ Enter/o open │ Space/za/zR/zM fold │ ]c/[c diff │ s filter │ / fuzzy │ << take left │ u undo │ R refresh │ q quit ".to_string()
+            } else {
+                " Folder Diff │ j/k nav │ Enter/o open │ Space/za/zR/zM fold │ ]c/[c diff │ s filter │ / fuzzy │ R refresh │ q quit ".to_string()
+            }
+        } else if self.folder_child_active {
+            if self.editable_right {
+                " Folder File (edit) │ ]c/[c hunk │ >> apply left │ g> keep only hunk │ u undo │ gzw ws │ q back to folder ".to_string()
+            } else {
+                " Folder File │ j/k cursor │ ]c/[c hunk │ gzf fold │ gzw ws │ / search │ q back to folder ".to_string()
+            }
         } else if self.merge_view.is_some() {
-            " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gm simple │ / search │ u/C-r undo/redo │ w save │ q quit ".to_string()
+            " ]c/[c conflict │ >>/gl local │ <</gr remote │ gb/gB both │ gs/gS simple │ gzh/gzl/gza panes │ u/C-r undo │ w save │ q quit ".to_string()
         } else if let Some(prev) = self.return_tab {
             let back_lbl = match prev {
                 SidebarTab::Log => "Esc back to Commit Graph",
@@ -11081,12 +11775,12 @@ impl App {
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
             ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
-            ("gzp / gzk / gzf", "Toggle panel │ Kitty vs cells │ fold unchanged lines"),
+            ("gzp / gzk / gzf / gzw", "Toggle panel │ Kitty vs cells │ fold │ ignore whitespace"),
             ("za/zo/zc/zR/zM", "Diff/Merge: toggle/open/close folds (Enter opens fold)"),
-            ("Space / >> / u", "Stage/unstage file or hunk │ apply left hunk │ undo"),
+            ("Space / >> / g> / u", "Stage │ apply left hunk │ keep only this hunk │ undo"),
             ("a", "Panel: file actions (discard, delete untracked, ignore)"),
             ("cc", "Commit staged changes (Ctrl-A toggles amend + prefill)"),
-            (">>/<< / gb / gm / w", "3-way merge: local/remote/both/simple-auto/save"),
+            (">>/<< / gb / gs/gS / w", "3-way merge: local/remote/both/simple/save (gzh/gzl/gza panes)"),
             ("/ / n / N / Esc", "Search diff/merge │ next/prev match │ clear search"),
             ("s", "Toggle scroll-lock ON/OFF"),
             ("gf / E", "Open in $EDITOR at line │ hand off to diffbandit.nvim"),
@@ -11150,6 +11844,11 @@ pub fn run_external(action: &ExternalAction) -> Result<String, String> {
             let mut lua_cmd = match scope {
                 DiffScope::Files { left, right } => format!(
                     "lua require('diffbandit').files({:?}, {:?})",
+                    left.display().to_string(),
+                    right.display().to_string()
+                ),
+                DiffScope::Folder { left, right, .. } => format!(
+                    "lua require('diffbandit').folder({:?}, {:?})",
                     left.display().to_string(),
                     right.display().to_string()
                 ),
@@ -11502,6 +12201,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -11553,6 +12258,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -11812,6 +12519,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -11863,6 +12576,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -12282,6 +12997,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -12333,6 +13054,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -12514,6 +13237,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -12565,6 +13294,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -12737,6 +13468,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -12788,6 +13525,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -12949,6 +13688,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -13000,6 +13745,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -13229,6 +13976,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -13280,6 +14033,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -13429,6 +14184,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -13480,6 +14241,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -13621,6 +14384,12 @@ mod tests {
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -13672,6 +14441,8 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -13989,6 +14760,12 @@ echo '{{}}'
             loaded: None,
             left_lines: Vec::new(),
             right_lines: Vec::new(),
+            left_display_nums: Vec::new(),
+            right_display_nums: Vec::new(),
+            display_num_width: 0,
+            hex_active: false,
+            ignore_whitespace: false,
+            editable_right: false,
             left_tokens: Vec::new(),
             right_tokens: Vec::new(),
             hunks: Vec::new(),
@@ -14040,6 +14817,8 @@ echo '{{}}'
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            folder_view: None,
+            folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
@@ -14539,6 +15318,174 @@ echo '{{}}'
         app.handle_key(KeyEvent::from(KeyCode::Char('V')));
         assert!(app.pr_review.as_ref().unwrap().visual_anchor.is_none());
         assert!(app.status_msg.contains("Expand folded lines"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_hex_diff_renders_hex_bytes_and_offset_gutter() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_hex_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("left.bin");
+        let rp = dir.join("right.bin");
+        std::fs::write(&lp, b"\x00\x01\x02HELLO_WORLD\x00\xff\x10\x20").unwrap();
+        std::fs::write(&rp, b"\x00\x01\x02HELLO_RUST!\x00\xff\x10\x20").unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        assert!(app.hex_active);
+        assert_eq!(app.display_num_width, 8);
+        assert_eq!(app.left_display_nums.first().map(String::as_str), Some("00000000"));
+        assert!(!app.hunks.is_empty());
+
+        let frame = app.render(160, 28);
+        assert!(frame.contains("[hex]"));
+        assert!(frame.contains("00000000"));
+        assert!(frame.contains("48 45 4C 4C 4F"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_diff_drilldown_edit_take_left_and_keep_only_hunk() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_folder_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let left = dir.join("left");
+        let right = dir.join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("a_same.txt"), "same\n").unwrap();
+        std::fs::write(right.join("a_same.txt"), "same\n").unwrap();
+        std::fs::write(left.join("b_diff.txt"), "l1\nkeep\nl3\n").unwrap();
+        std::fs::write(right.join("b_diff.txt"), "r1\nkeep\nr3\n").unwrap();
+        std::fs::write(right.join("c_right_only.txt"), "extra\n").unwrap();
+
+        let cli = parse_args([
+            "edit".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        assert!(app.folder_view.is_some());
+        assert!(app.editable_right);
+        let frame = app.render(140, 28);
+        assert!(frame.contains("a_same.txt"));
+        assert!(frame.contains("b_diff.txt"));
+
+        // Jump to next diff (`]c`) -> selects `b_diff.txt`, open child diff (`Enter`).
+        for ch in "]c".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.folder_view.as_ref().unwrap().selected_row().unwrap().rel,
+            "b_diff.txt"
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.folder_child_active);
+        assert_eq!(app.hunks.len(), 2);
+
+        // `g>` keeps hunk #1 ("r1") and applies left to hunk #2 ("r3" -> "l3").
+        for ch in "g>".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(std::fs::read_to_string(right.join("b_diff.txt")).unwrap(), "r1\nkeep\nl3\n");
+        assert_eq!(app.hunks.len(), 1);
+
+        // `q` returns to folder view instead of quitting!
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(!app.folder_child_active);
+
+        // Move to `c_right_only.txt` and `<<` removes it; `u` restores it.
+        for ch in "]c".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            app.folder_view.as_ref().unwrap().selected_row().unwrap().rel,
+            "c_right_only.txt"
+        );
+        for ch in "<<".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!right.join("c_right_only.txt").exists());
+        app.handle_key(KeyEvent::from(KeyCode::Char('u')));
+        assert!(right.join("c_right_only.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_whitespace_toggle_and_merge_pane_toggles() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_ws_merge_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("l.rs");
+        let rp = dir.join("r.rs");
+        std::fs::write(&lp, "let x = 1;\n").unwrap();
+        std::fs::write(&rp, "  let   x = 1;\n").unwrap();
+
+        let cli = parse_args([
+            "-b".to_string(),
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        assert!(app.ignore_whitespace);
+        assert!(app.hunks.is_empty());
+        let f = app.render(120, 24);
+        assert!(f.contains("[ws-ign]"));
+
+        // Live toggle OFF with `gzw` reveals the whitespace diff.
+        for ch in "gzw".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!app.ignore_whitespace);
+        assert_eq!(app.hunks.len(), 1);
+
+        // Merge pane visibility toggles (`gzh`, `gzl`, `gza`) and single-conflict `gs`.
+        let base_p = dir.join("b.txt");
+        let loc_p = dir.join("loc.txt");
+        let rem_p = dir.join("rem.txt");
+        let out_p = dir.join("out.txt");
+        std::fs::write(&base_p, "foo(a, b)\nkeep\nx = 1\n").unwrap();
+        std::fs::write(&loc_p, "foo(a, b, c)\nkeep\nx = 2\n").unwrap();
+        std::fs::write(&rem_p, "bar(a, b)\nkeep\nx = 3\n").unwrap();
+        std::fs::write(&out_p, "foo(a, b)\nkeep\nx = 1\n").unwrap();
+        let mcli = parse_args([
+            "merge".to_string(),
+            base_p.display().to_string(),
+            loc_p.display().to_string(),
+            rem_p.display().to_string(),
+            out_p.display().to_string(),
+        ])
+        .unwrap();
+        let mut mapp = App::new(mcli, CellSize::new(10, 20), false, false, None).unwrap();
+        let _ = mapp.render(140, 24);
+        for ch in "gzh".chars() {
+            mapp.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!mapp.merge_view.as_ref().unwrap().show_local);
+        let _ = mapp.render(140, 24);
+        assert_eq!(mapp.merge_view.as_ref().unwrap().layout.local_code.w, 0);
+        for ch in "gza".chars() {
+            mapp.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(mapp.merge_view.as_ref().unwrap().show_local);
+
+        // `gs` resolves only the active simple conflict (`foo(a, b)` -> `bar(a, b, c)`).
+        for ch in "gs".chars() {
+            mapp.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(mapp.merge_view.as_ref().unwrap().doc.result_lines[0], "bar(a, b, c)");
+        assert_eq!(mapp.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

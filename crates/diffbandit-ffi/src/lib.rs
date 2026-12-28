@@ -5,11 +5,16 @@
 
 use std::cell::RefCell;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::ptr;
 use std::slice;
 
+use diffbandit_diff::fold::{compute_fold_pairs, compute_fold_triples, FoldOptions};
+use diffbandit_diff::folder::{compare_folders, FolderOptions};
+use diffbandit_diff::hex::{dump as hex_dump, is_binary, HexOptions};
 use diffbandit_diff::merge::{resolve_text, SimpleResolveOptions};
 use diffbandit_diff::smart_align;
+use diffbandit_diff::unified::{parse_unified_diff, UnifiedBlock, UnifiedFileStatus};
 use diffbandit_diff::{
     changed_spans, compute_hunks, compute_hunks_from_lines, detect_moved_blocks,
     project_structured, DiffOptions, EolFlags, Hunk, HunkKind, HunkSide, MoveOptions,
@@ -2086,6 +2091,1002 @@ pub unsafe extern "C" fn db_structured_result_free(result: *mut DbStructuredResu
     }
 }
 
+// ============================================================================
+// Binary Detection & Hex Dump (ABI v4)
+// ============================================================================
+
+#[inline]
+fn str_slice(s: &str) -> DbSlice {
+    if s.is_empty() {
+        DbSlice {
+            ptr: ptr::null(),
+            len: 0,
+        }
+    } else {
+        DbSlice {
+            ptr: s.as_ptr(),
+            len: s.len(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbHexOptions {
+    pub bytes_per_row: u32,
+    pub max_bytes: u64,
+    pub total_bytes: u64,
+    pub show_ascii: u8,
+    pub show_offsets: u8,
+    pub _pad: [u8; 6],
+}
+
+#[repr(C)]
+pub struct DbHexDumpResult {
+    pub lines: *const DbSlice,
+    pub lines_len: usize,
+    pub display_numbers: *const DbSlice,
+    pub display_numbers_len: usize,
+    pub text_ptr: *const u8,
+    pub text_len: usize,
+    pub display_number_width: u32,
+    pub truncated: u8,
+    pub _pad: [u8; 3],
+    pub total_bytes: u64,
+    pub visible_bytes: u64,
+}
+
+#[repr(C)]
+struct OwnedHexDumpResult {
+    public: DbHexDumpResult,
+    _line_slices: Vec<DbSlice>,
+    _offset_slices: Vec<DbSlice>,
+    _lines: Vec<String>,
+    _offsets: Vec<String>,
+    _text: String,
+}
+
+/// Detect whether raw bytes represent binary content (NUL byte or >30% control
+/// bytes in the first 8 KiB).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn db_is_binary(ptr: *const u8, len: usize) -> bool {
+    catch_unwind(|| {
+        if len == 0 || ptr.is_null() {
+            return false;
+        }
+        is_binary(slice::from_raw_parts(ptr, len))
+    })
+    .unwrap_or(false)
+}
+
+/// Format raw bytes as a canonical side-by-side hex dump matching
+/// `diffbandit.nvim`'s `util/hex.lua`.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` bytes. `opts` may be
+/// null for defaults. Free with [`db_hex_dump_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_hex_dump(
+    ptr: *const u8,
+    len: usize,
+    opts: *const DbHexOptions,
+) -> *mut DbHexDumpResult {
+    catch_unwind(|| {
+        let bytes = if len == 0 {
+            &[][..]
+        } else if ptr.is_null() {
+            return ptr::null_mut();
+        } else {
+            slice::from_raw_parts(ptr, len)
+        };
+        let hex_opts = if opts.is_null() {
+            HexOptions::default()
+        } else {
+            let o = &*opts;
+            let max_bytes = if o.max_bytes == u64::MAX {
+                Some(diffbandit_diff::hex::DEFAULT_MAX_BYTES)
+            } else if o.max_bytes == 0 {
+                None
+            } else {
+                Some(o.max_bytes as usize)
+            };
+            HexOptions {
+                bytes_per_row: o.bytes_per_row as usize,
+                max_bytes,
+                total_bytes: (o.total_bytes > 0).then_some(o.total_bytes as usize),
+                show_ascii: o.show_ascii != 0,
+                show_offsets: o.show_offsets != 0,
+            }
+        };
+
+        let dumped = hex_dump(bytes, hex_opts);
+        let line_slices: Vec<DbSlice> = dumped.lines.iter().map(|s| str_slice(s)).collect();
+        let offset_slices: Vec<DbSlice> = dumped
+            .display_numbers
+            .iter()
+            .map(|s| str_slice(s))
+            .collect();
+
+        let owned = Box::new(OwnedHexDumpResult {
+            public: DbHexDumpResult {
+                lines: line_slices.as_ptr(),
+                lines_len: line_slices.len(),
+                display_numbers: offset_slices.as_ptr(),
+                display_numbers_len: offset_slices.len(),
+                text_ptr: dumped.text.as_ptr(),
+                text_len: dumped.text.len(),
+                display_number_width: dumped.display_number_width as u32,
+                truncated: u8::from(dumped.truncated),
+                _pad: [0; 3],
+                total_bytes: dumped.total_bytes as u64,
+                visible_bytes: dumped.visible_bytes as u64,
+            },
+            _line_slices: line_slices,
+            _offset_slices: offset_slices,
+            _lines: dumped.lines,
+            _offsets: dumped.display_numbers,
+            _text: dumped.text,
+        });
+        Box::into_raw(owned) as *mut DbHexDumpResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbHexDumpResult`] returned by [`db_hex_dump`].
+///
+/// # Safety
+/// `result` must be null or previously returned by [`db_hex_dump`].
+#[no_mangle]
+pub unsafe extern "C" fn db_hex_dump_free(result: *mut DbHexDumpResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedHexDumpResult));
+        });
+    }
+}
+
+// ============================================================================
+// Recursive Folder Comparison (ABI v4)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbFolderOptions {
+    pub include: *const DbSlice,
+    pub include_len: usize,
+    pub exclude: *const DbSlice,
+    pub exclude_len: usize,
+    pub compare_contents: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbFolderSide {
+    pub present: u8,
+    pub has_error: u8,
+    pub has_link_target: u8,
+    pub _pad: u8,
+    pub kind: u32,
+    pub size: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub _pad2: u32,
+    pub path: DbSlice,
+    pub link_target: DbSlice,
+    pub error: DbSlice,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbFolderRow {
+    pub rel: DbSlice,
+    pub name: DbSlice,
+    pub parent: DbSlice,
+    pub depth: u32,
+    pub kind: u32,
+    pub direct_status: u32,
+    pub status: u32,
+    pub diff_count: u32,
+    pub pending_count: u32,
+    pub child_count: u32,
+    pub sibling_last: u8,
+    pub _pad: [u8; 3],
+    pub left: DbFolderSide,
+    pub right: DbFolderSide,
+}
+
+#[repr(C)]
+pub struct DbFolderResult {
+    pub rows: *const DbFolderRow,
+    pub rows_len: usize,
+    pub left_file_count: u64,
+    pub right_file_count: u64,
+    pub error: DbSlice,
+    pub ok: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+struct OwnedFolderResult {
+    public: DbFolderResult,
+    _rows: Vec<DbFolderRow>,
+    _strings: Vec<String>,
+}
+
+fn empty_folder_side() -> DbFolderSide {
+    DbFolderSide {
+        present: 0,
+        has_error: 0,
+        has_link_target: 0,
+        _pad: 0,
+        kind: 0,
+        size: 0,
+        mtime_secs: 0,
+        mtime_nanos: 0,
+        _pad2: 0,
+        path: DbSlice {
+            ptr: ptr::null(),
+            len: 0,
+        },
+        link_target: DbSlice {
+            ptr: ptr::null(),
+            len: 0,
+        },
+        error: DbSlice {
+            ptr: ptr::null(),
+            len: 0,
+        },
+    }
+}
+
+/// Recursively scan and compare two directory trees.
+///
+/// # Safety
+/// `left_ptr` and `right_ptr` must be valid UTF-8 byte slices. `opts` may be
+/// null for defaults. Free with [`db_folder_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_folder_compare(
+    left_ptr: *const u8,
+    left_len: usize,
+    right_ptr: *const u8,
+    right_len: usize,
+    opts: *const DbFolderOptions,
+) -> *mut DbFolderResult {
+    catch_unwind(|| {
+        let Some(left_str) = bytes_to_str(left_ptr, left_len) else {
+            return ptr::null_mut();
+        };
+        let Some(right_str) = bytes_to_str(right_ptr, right_len) else {
+            return ptr::null_mut();
+        };
+
+        let mut fopts = FolderOptions::default();
+        if !opts.is_null() {
+            let o = &*opts;
+            fopts.compare_contents = o.compare_contents != 0;
+            if o.include_len > 0 && !o.include.is_null() {
+                for s in slice::from_raw_parts(o.include, o.include_len) {
+                    if let Some(p) = bytes_to_str(s.ptr, s.len) {
+                        fopts.include.push(p.to_string());
+                    }
+                }
+            }
+            if o.exclude_len > 0 && !o.exclude.is_null() {
+                for s in slice::from_raw_parts(o.exclude, o.exclude_len) {
+                    if let Some(p) = bytes_to_str(s.ptr, s.len) {
+                        fopts.exclude.push(p.to_string());
+                    }
+                }
+            }
+        }
+
+        match compare_folders(Path::new(left_str), Path::new(right_str), &fopts) {
+            Err(err) => {
+                let strings = vec![err];
+                let err_slice = str_slice(&strings[0]);
+                let owned = Box::new(OwnedFolderResult {
+                    public: DbFolderResult {
+                        rows: ptr::null(),
+                        rows_len: 0,
+                        left_file_count: 0,
+                        right_file_count: 0,
+                        error: err_slice,
+                        ok: 0,
+                        _pad: [0; 7],
+                    },
+                    _rows: Vec::new(),
+                    _strings: strings,
+                });
+                Box::into_raw(owned) as *mut DbFolderResult
+            }
+            Ok(cmp) => {
+                // Collect every owned string up-front so `_strings` never
+                // reallocates after we derive `DbSlice` pointers into it.
+                let mut strings: Vec<String> = Vec::with_capacity(cmp.rows.len() * 6);
+                struct SideIdx {
+                    present: bool,
+                    kind: u32,
+                    size: u64,
+                    mtime_secs: i64,
+                    mtime_nanos: u32,
+                    path: Option<usize>,
+                    link_target: Option<usize>,
+                    error: Option<usize>,
+                }
+                struct RowIdx {
+                    rel: usize,
+                    name: usize,
+                    parent: Option<usize>,
+                    depth: u32,
+                    kind: u32,
+                    direct_status: u32,
+                    status: u32,
+                    diff_count: u32,
+                    pending_count: u32,
+                    child_count: u32,
+                    sibling_last: u8,
+                    left: SideIdx,
+                    right: SideIdx,
+                }
+                let mut push_str = |s: String| -> usize {
+                    let i = strings.len();
+                    strings.push(s);
+                    i
+                };
+                let mut row_indices = Vec::with_capacity(cmp.rows.len());
+                for r in cmp.rows {
+                    let rel = push_str(r.rel);
+                    let name = push_str(r.name);
+                    let parent = r.parent.map(&mut push_str);
+                    let mut pack_side =
+                        |s: Option<diffbandit_diff::FolderSideMeta>| -> SideIdx {
+                            match s {
+                                None => SideIdx {
+                                    present: false,
+                                    kind: 0,
+                                    size: 0,
+                                    mtime_secs: 0,
+                                    mtime_nanos: 0,
+                                    path: None,
+                                    link_target: None,
+                                    error: None,
+                                },
+                                Some(m) => SideIdx {
+                                    present: true,
+                                    kind: m.kind as u32,
+                                    size: m.size,
+                                    mtime_secs: m.mtime_secs,
+                                    mtime_nanos: m.mtime_nanos,
+                                    path: Some(push_str(m.path.to_string_lossy().into_owned())),
+                                    link_target: m.link_target.map(&mut push_str),
+                                    error: m.error.map(&mut push_str),
+                                },
+                            }
+                        };
+                    let left = pack_side(r.left);
+                    let right = pack_side(r.right);
+                    row_indices.push(RowIdx {
+                        rel,
+                        name,
+                        parent,
+                        depth: r.depth as u32,
+                        kind: r.kind as u32,
+                        direct_status: r.direct_status as u32,
+                        status: r.status as u32,
+                        diff_count: r.diff_count as u32,
+                        pending_count: r.pending_count as u32,
+                        child_count: r.child_count as u32,
+                        sibling_last: u8::from(r.sibling_last),
+                        left,
+                        right,
+                    });
+                }
+
+                let make_side = |s: &SideIdx| -> DbFolderSide {
+                    if !s.present {
+                        return empty_folder_side();
+                    }
+                    DbFolderSide {
+                        present: 1,
+                        has_error: u8::from(s.error.is_some()),
+                        has_link_target: u8::from(s.link_target.is_some()),
+                        _pad: 0,
+                        kind: s.kind,
+                        size: s.size,
+                        mtime_secs: s.mtime_secs,
+                        mtime_nanos: s.mtime_nanos,
+                        _pad2: 0,
+                        path: s.path.map_or(DbSlice { ptr: ptr::null(), len: 0 }, |i| {
+                            str_slice(&strings[i])
+                        }),
+                        link_target: s
+                            .link_target
+                            .map_or(DbSlice { ptr: ptr::null(), len: 0 }, |i| {
+                                str_slice(&strings[i])
+                            }),
+                        error: s.error.map_or(DbSlice { ptr: ptr::null(), len: 0 }, |i| {
+                            str_slice(&strings[i])
+                        }),
+                    }
+                };
+
+                let rows: Vec<DbFolderRow> = row_indices
+                    .iter()
+                    .map(|ri| DbFolderRow {
+                        rel: str_slice(&strings[ri.rel]),
+                        name: str_slice(&strings[ri.name]),
+                        parent: ri
+                            .parent
+                            .map_or(DbSlice { ptr: ptr::null(), len: 0 }, |i| {
+                                str_slice(&strings[i])
+                            }),
+                        depth: ri.depth,
+                        kind: ri.kind,
+                        direct_status: ri.direct_status,
+                        status: ri.status,
+                        diff_count: ri.diff_count,
+                        pending_count: ri.pending_count,
+                        child_count: ri.child_count,
+                        sibling_last: ri.sibling_last,
+                        _pad: [0; 3],
+                        left: make_side(&ri.left),
+                        right: make_side(&ri.right),
+                    })
+                    .collect();
+
+                let owned = Box::new(OwnedFolderResult {
+                    public: DbFolderResult {
+                        rows: rows.as_ptr(),
+                        rows_len: rows.len(),
+                        left_file_count: cmp.left_file_count as u64,
+                        right_file_count: cmp.right_file_count as u64,
+                        error: DbSlice {
+                            ptr: ptr::null(),
+                            len: 0,
+                        },
+                        ok: 1,
+                        _pad: [0; 7],
+                    },
+                    _rows: rows,
+                    _strings: strings,
+                });
+                Box::into_raw(owned) as *mut DbFolderResult
+            }
+        }
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbFolderResult`] returned by [`db_folder_compare`].
+///
+/// # Safety
+/// `result` must be null or previously returned by [`db_folder_compare`].
+#[no_mangle]
+pub unsafe extern "C" fn db_folder_result_free(result: *mut DbFolderResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedFolderResult));
+        });
+    }
+}
+
+// ============================================================================
+// Unchanged-Line Fold Computation (ABI v4)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbFoldPair {
+    pub id: u32,
+    pub left_start: u32,
+    pub left_end: u32,
+    pub right_start: u32,
+    pub right_end: u32,
+    pub count: u32,
+}
+
+#[repr(C)]
+pub struct DbFoldPairsResult {
+    pub pairs: *const DbFoldPair,
+    pub len: usize,
+}
+
+#[repr(C)]
+struct OwnedFoldPairsResult {
+    public: DbFoldPairsResult,
+    _pairs: Vec<DbFoldPair>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbFoldTriple {
+    pub id: u32,
+    pub local_start: u32,
+    pub local_end: u32,
+    pub result_start: u32,
+    pub result_end: u32,
+    pub remote_start: u32,
+    pub remote_end: u32,
+    pub count: u32,
+}
+
+#[repr(C)]
+pub struct DbFoldTriplesResult {
+    pub triples: *const DbFoldTriple,
+    pub len: usize,
+}
+
+#[repr(C)]
+struct OwnedFoldTriplesResult {
+    public: DbFoldTriplesResult,
+    _triples: Vec<DbFoldTriple>,
+}
+
+unsafe fn decode_simple_hunks(hunks: *const DbSimpleHunk, len: usize) -> Option<Vec<Hunk>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    if hunks.is_null() {
+        return None;
+    }
+    Some(
+        slice::from_raw_parts(hunks, len)
+            .iter()
+            .map(|h| Hunk {
+                index: h.index as usize,
+                kind: decode_kind(h.kind),
+                left: HunkSide::new(h.left_start as usize, h.left_count as usize),
+                right: HunkSide::new(h.right_start as usize, h.right_count as usize),
+                sub_hunks: None,
+                inner_spans: None,
+                eol_change: false,
+            })
+            .collect(),
+    )
+}
+
+/// Compute 2-way foldable unchanged spans from diff hunks.
+///
+/// # Safety
+/// If `hunks_len > 0`, `hunks` must be valid for reads. Free with
+/// [`db_fold_pairs_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_compute_fold_pairs(
+    hunks: *const DbSimpleHunk,
+    hunks_len: usize,
+    left_count: u32,
+    right_count: u32,
+    context: u32,
+    min_lines: u32,
+) -> *mut DbFoldPairsResult {
+    catch_unwind(|| {
+        let Some(hv) = decode_simple_hunks(hunks, hunks_len) else {
+            return ptr::null_mut();
+        };
+        let opts = FoldOptions {
+            context: context as usize,
+            min_lines: (min_lines as usize).max(2),
+        };
+        let pairs: Vec<DbFoldPair> =
+            compute_fold_pairs(&hv, left_count as usize, right_count as usize, opts)
+                .into_iter()
+                .map(|p| DbFoldPair {
+                    id: (p.id + 1) as u32,
+                    left_start: p.left.start as u32,
+                    left_end: p.left.end as u32,
+                    right_start: p.right.start as u32,
+                    right_end: p.right.end as u32,
+                    count: p.count as u32,
+                })
+                .collect();
+        let owned = Box::new(OwnedFoldPairsResult {
+            public: DbFoldPairsResult {
+                pairs: pairs.as_ptr(),
+                len: pairs.len(),
+            },
+            _pairs: pairs,
+        });
+        Box::into_raw(owned) as *mut DbFoldPairsResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbFoldPairsResult`] returned by [`db_compute_fold_pairs`].
+///
+/// # Safety
+/// `result` must be null or previously returned by [`db_compute_fold_pairs`].
+#[no_mangle]
+pub unsafe extern "C" fn db_fold_pairs_result_free(result: *mut DbFoldPairsResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedFoldPairsResult));
+        });
+    }
+}
+
+/// Compute 3-way foldable unchanged spans (`LOCAL | RESULT | REMOTE`).
+///
+/// - `left_hunks` compares `LOCAL` (left) vs `RESULT` (right).
+/// - `right_hunks` compares `RESULT` (left) vs `REMOTE` (right).
+///
+/// # Safety
+/// Pointer arguments must be valid when their lengths > 0. Free with
+/// [`db_fold_triples_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_compute_fold_triples(
+    left_hunks: *const DbSimpleHunk,
+    left_hunks_len: usize,
+    right_hunks: *const DbSimpleHunk,
+    right_hunks_len: usize,
+    local_count: u32,
+    result_count: u32,
+    remote_count: u32,
+    context: u32,
+    min_lines: u32,
+) -> *mut DbFoldTriplesResult {
+    catch_unwind(|| {
+        let Some(lh) = decode_simple_hunks(left_hunks, left_hunks_len) else {
+            return ptr::null_mut();
+        };
+        let Some(rh) = decode_simple_hunks(right_hunks, right_hunks_len) else {
+            return ptr::null_mut();
+        };
+        let opts = FoldOptions {
+            context: context as usize,
+            min_lines: (min_lines as usize).max(2),
+        };
+        let triples: Vec<DbFoldTriple> = compute_fold_triples(
+            &lh,
+            &rh,
+            local_count as usize,
+            result_count as usize,
+            remote_count as usize,
+            opts,
+        )
+        .into_iter()
+        .map(|t| DbFoldTriple {
+            id: (t.id + 1) as u32,
+            local_start: t.local.start as u32,
+            local_end: t.local.end as u32,
+            result_start: t.result.start as u32,
+            result_end: t.result.end as u32,
+            remote_start: t.remote.start as u32,
+            remote_end: t.remote.end as u32,
+            count: t.count as u32,
+        })
+        .collect();
+        let owned = Box::new(OwnedFoldTriplesResult {
+            public: DbFoldTriplesResult {
+                triples: triples.as_ptr(),
+                len: triples.len(),
+            },
+            _triples: triples,
+        });
+        Box::into_raw(owned) as *mut DbFoldTriplesResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbFoldTriplesResult`] returned by [`db_compute_fold_triples`].
+///
+/// # Safety
+/// `result` must be null or previously returned by [`db_compute_fold_triples`].
+#[no_mangle]
+pub unsafe extern "C" fn db_fold_triples_result_free(result: *mut DbFoldTriplesResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedFoldTriplesResult));
+        });
+    }
+}
+
+// ============================================================================
+// Unified Diff Parser (ABI v4)
+// ============================================================================
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbUnifiedHunk {
+    pub left_start: u32,
+    pub left_count: u32,
+    pub right_start: u32,
+    pub right_count: u32,
+    pub heading: DbSlice,
+    pub left_lines_offset: u32,
+    pub left_lines_len: u32,
+    pub right_lines_offset: u32,
+    pub right_lines_len: u32,
+    pub left_eol: u8,
+    pub right_eol: u8,
+    pub _pad: [u8; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DbUnifiedBlock {
+    pub kind: u32,   /* 0=preamble, 1=file, 2=raw_file */
+    pub status: u32, /* 0=modified, 1=added, 2=deleted, 3=renamed, 4=copied */
+    pub old_path: DbSlice,
+    pub new_path: DbSlice,
+    pub old_mode: DbSlice,
+    pub new_mode: DbSlice,
+    pub binary_notice: DbSlice,
+    pub lines_offset: u32,
+    pub lines_len: u32,
+    pub hunks_offset: u32,
+    pub hunks_len: u32,
+    pub binary: u8,
+    pub has_similarity: u8,
+    pub similarity: u8,
+    pub _pad: u8,
+}
+
+#[repr(C)]
+pub struct DbUnifiedResult {
+    pub blocks: *const DbUnifiedBlock,
+    pub blocks_len: usize,
+    pub hunks: *const DbUnifiedHunk,
+    pub hunks_len: usize,
+    pub lines: *const DbSlice,
+    pub lines_len: usize,
+}
+
+#[repr(C)]
+struct OwnedUnifiedResult {
+    public: DbUnifiedResult,
+    _blocks: Vec<DbUnifiedBlock>,
+    _hunks: Vec<DbUnifiedHunk>,
+    _line_slices: Vec<DbSlice>,
+    _line_strings: Vec<String>,
+    _meta_strings: Vec<String>,
+}
+
+fn unified_status_code(status: UnifiedFileStatus) -> u32 {
+    match status {
+        UnifiedFileStatus::Modified => 0,
+        UnifiedFileStatus::Added => 1,
+        UnifiedFileStatus::Deleted => 2,
+        UnifiedFileStatus::Renamed => 3,
+        UnifiedFileStatus::Copied => 4,
+    }
+}
+
+/// Parse a unified diff stream (`git diff`, `git show`, `diff -u`, etc.) into
+/// structured blocks, files, and hunks.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads. Free with
+/// [`db_unified_result_free`].
+#[no_mangle]
+pub unsafe extern "C" fn db_parse_unified_diff(
+    ptr: *const u8,
+    len: usize,
+) -> *mut DbUnifiedResult {
+    catch_unwind(|| {
+        let Some(input) = bytes_to_str(ptr, len) else {
+            return ptr::null_mut();
+        };
+        let parsed = parse_unified_diff(input);
+
+        let mut line_strings: Vec<String> = Vec::new();
+        let mut meta_strings: Vec<String> = Vec::new();
+
+        struct HunkIdx {
+            left_start: u32,
+            left_count: u32,
+            right_start: u32,
+            right_count: u32,
+            heading: Option<usize>,
+            left_lines_offset: u32,
+            left_lines_len: u32,
+            right_lines_offset: u32,
+            right_lines_len: u32,
+            left_eol: u8,
+            right_eol: u8,
+        }
+        struct BlockIdx {
+            kind: u32,
+            status: u32,
+            old_path: Option<usize>,
+            new_path: Option<usize>,
+            old_mode: Option<usize>,
+            new_mode: Option<usize>,
+            binary_notice: Option<usize>,
+            lines_offset: u32,
+            lines_len: u32,
+            hunks_offset: u32,
+            hunks_len: u32,
+            binary: u8,
+            has_similarity: u8,
+            similarity: u8,
+        }
+
+        let mut hunk_indices: Vec<HunkIdx> = Vec::new();
+        let mut block_indices: Vec<BlockIdx> = Vec::with_capacity(parsed.len());
+
+        let mut push_meta = |s: String| -> usize {
+            let i = meta_strings.len();
+            meta_strings.push(s);
+            i
+        };
+
+        for blk in parsed {
+            match blk {
+                UnifiedBlock::Preamble(lines) => {
+                    let off = line_strings.len() as u32;
+                    let cnt = lines.len() as u32;
+                    line_strings.extend(lines);
+                    block_indices.push(BlockIdx {
+                        kind: 0,
+                        status: 0,
+                        old_path: None,
+                        new_path: None,
+                        old_mode: None,
+                        new_mode: None,
+                        binary_notice: None,
+                        lines_offset: off,
+                        lines_len: cnt,
+                        hunks_offset: 0,
+                        hunks_len: 0,
+                        binary: 0,
+                        has_similarity: 0,
+                        similarity: 0,
+                    });
+                }
+                UnifiedBlock::File(file) => {
+                    let h_off = hunk_indices.len() as u32;
+                    for h in file.hunks {
+                        let loff = line_strings.len() as u32;
+                        let llen = h.left_lines.len() as u32;
+                        line_strings.extend(h.left_lines);
+                        let roff = line_strings.len() as u32;
+                        let rlen = h.right_lines.len() as u32;
+                        line_strings.extend(h.right_lines);
+                        hunk_indices.push(HunkIdx {
+                            left_start: h.left_start as u32,
+                            left_count: h.left_count as u32,
+                            right_start: h.right_start as u32,
+                            right_count: h.right_count as u32,
+                            heading: h.heading.map(&mut push_meta),
+                            left_lines_offset: loff,
+                            left_lines_len: llen,
+                            right_lines_offset: roff,
+                            right_lines_len: rlen,
+                            left_eol: u8::from(h.left_eol),
+                            right_eol: u8::from(h.right_eol),
+                        });
+                    }
+                    let h_len = hunk_indices.len() as u32 - h_off;
+                    block_indices.push(BlockIdx {
+                        kind: 1,
+                        status: unified_status_code(file.status),
+                        old_path: file.old_path.map(&mut push_meta),
+                        new_path: file.new_path.map(&mut push_meta),
+                        old_mode: file.old_mode.map(&mut push_meta),
+                        new_mode: file.new_mode.map(&mut push_meta),
+                        binary_notice: file.binary_notice.map(&mut push_meta),
+                        lines_offset: 0,
+                        lines_len: 0,
+                        hunks_offset: h_off,
+                        hunks_len: h_len,
+                        binary: u8::from(file.binary),
+                        has_similarity: u8::from(file.similarity.is_some()),
+                        similarity: file.similarity.unwrap_or(0),
+                    });
+                }
+                UnifiedBlock::RawFile {
+                    header,
+                    path,
+                    lines,
+                } => {
+                    let off = line_strings.len() as u32;
+                    let cnt = lines.len() as u32;
+                    line_strings.extend(lines);
+                    block_indices.push(BlockIdx {
+                        kind: 2,
+                        status: 0,
+                        old_path: Some(push_meta(header)),
+                        new_path: Some(push_meta(path)),
+                        old_mode: None,
+                        new_mode: None,
+                        binary_notice: None,
+                        lines_offset: off,
+                        lines_len: cnt,
+                        hunks_offset: 0,
+                        hunks_len: 0,
+                        binary: 0,
+                        has_similarity: 0,
+                        similarity: 0,
+                    });
+                }
+            }
+        }
+
+        let line_slices: Vec<DbSlice> = line_strings.iter().map(|s| str_slice(s)).collect();
+        let meta_slice = |opt: Option<usize>| -> DbSlice {
+            opt.map_or(
+                DbSlice {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+                |i| str_slice(&meta_strings[i]),
+            )
+        };
+        let hunks: Vec<DbUnifiedHunk> = hunk_indices
+            .iter()
+            .map(|h| DbUnifiedHunk {
+                left_start: h.left_start,
+                left_count: h.left_count,
+                right_start: h.right_start,
+                right_count: h.right_count,
+                heading: meta_slice(h.heading),
+                left_lines_offset: h.left_lines_offset,
+                left_lines_len: h.left_lines_len,
+                right_lines_offset: h.right_lines_offset,
+                right_lines_len: h.right_lines_len,
+                left_eol: h.left_eol,
+                right_eol: h.right_eol,
+                _pad: [0; 2],
+            })
+            .collect();
+        let blocks: Vec<DbUnifiedBlock> = block_indices
+            .iter()
+            .map(|b| DbUnifiedBlock {
+                kind: b.kind,
+                status: b.status,
+                old_path: meta_slice(b.old_path),
+                new_path: meta_slice(b.new_path),
+                old_mode: meta_slice(b.old_mode),
+                new_mode: meta_slice(b.new_mode),
+                binary_notice: meta_slice(b.binary_notice),
+                lines_offset: b.lines_offset,
+                lines_len: b.lines_len,
+                hunks_offset: b.hunks_offset,
+                hunks_len: b.hunks_len,
+                binary: b.binary,
+                has_similarity: b.has_similarity,
+                similarity: b.similarity,
+                _pad: 0,
+            })
+            .collect();
+
+        let owned = Box::new(OwnedUnifiedResult {
+            public: DbUnifiedResult {
+                blocks: blocks.as_ptr(),
+                blocks_len: blocks.len(),
+                hunks: hunks.as_ptr(),
+                hunks_len: hunks.len(),
+                lines: line_slices.as_ptr(),
+                lines_len: line_slices.len(),
+            },
+            _blocks: blocks,
+            _hunks: hunks,
+            _line_slices: line_slices,
+            _line_strings: line_strings,
+            _meta_strings: meta_strings,
+        });
+        Box::into_raw(owned) as *mut DbUnifiedResult
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Free a [`DbUnifiedResult`] returned by [`db_parse_unified_diff`].
+///
+/// # Safety
+/// `result` must be null or previously returned by [`db_parse_unified_diff`].
+#[no_mangle]
+pub unsafe extern "C" fn db_unified_result_free(result: *mut DbUnifiedResult) {
+    if !result.is_null() {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(result as *mut OwnedUnifiedResult));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2442,6 +3443,85 @@ mod tests {
             let rt = std::str::from_utf8(slice::from_raw_parts((*sr).right_ptr, (*sr).right_len)).unwrap();
             assert!(rt.contains("/* number */"));
             db_structured_result_free(sr);
+        }
+    }
+
+    #[test]
+    fn abi_v4_hex_folder_fold_and_unified_roundtrip() {
+        unsafe {
+            // 1. Hex detection & dump
+            let bin = b"Hi!\0\x7f";
+            assert!(db_is_binary(bin.as_ptr(), bin.len()));
+            assert!(!db_is_binary(b"plain text\n".as_ptr(), 11));
+            let hd = db_hex_dump(bin.as_ptr(), bin.len(), ptr::null());
+            assert!(!hd.is_null());
+            assert_eq!((*hd).lines_len, 1);
+            assert_eq!((*hd).display_numbers_len, 1);
+            assert_eq!((*hd).display_number_width, 8);
+            let l0 = *(*hd).lines;
+            let s0 = std::str::from_utf8(slice::from_raw_parts(l0.ptr, l0.len)).unwrap();
+            assert!(s0.starts_with("48 69 21 00 7F"));
+            db_hex_dump_free(hd);
+
+            // 2. Folder compare
+            let tmp = std::env::temp_dir().join(format!("db-ffi-folder-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            let ldir = tmp.join("l");
+            let rdir = tmp.join("r");
+            std::fs::create_dir_all(&ldir).unwrap();
+            std::fs::create_dir_all(&rdir).unwrap();
+            std::fs::write(ldir.join("a.txt"), b"same").unwrap();
+            std::fs::write(rdir.join("a.txt"), b"same").unwrap();
+            std::fs::write(ldir.join("b.txt"), b"left").unwrap();
+            std::fs::write(rdir.join("b.txt"), b"rght").unwrap();
+            let ls = ldir.to_string_lossy().into_owned();
+            let rs = rdir.to_string_lossy().into_owned();
+            let fr = db_folder_compare(ls.as_ptr(), ls.len(), rs.as_ptr(), rs.len(), ptr::null());
+            assert!(!fr.is_null());
+            assert_eq!((*fr).ok, 1);
+            assert_eq!((*fr).rows_len, 2);
+            let rows = slice::from_raw_parts((*fr).rows, (*fr).rows_len);
+            assert_eq!(rows[0].status, 0); // Same
+            assert_eq!(rows[1].status, 2); // Different
+            db_folder_result_free(fr);
+            let _ = std::fs::remove_dir_all(&tmp);
+
+            // 3. Fold pairs & triples
+            let h = [DbSimpleHunk {
+                index: 1,
+                kind: DB_HUNK_CHANGE,
+                left_start: 1,
+                left_count: 1,
+                right_start: 1,
+                right_count: 1,
+            }];
+            let fp = db_compute_fold_pairs(h.as_ptr(), h.len(), 20, 20, 3, 3);
+            assert!(!fp.is_null());
+            assert_eq!((*fp).len, 1);
+            let p0 = *(*fp).pairs;
+            assert_eq!(p0.left_start, 5);
+            assert_eq!(p0.left_end, 20);
+            db_fold_pairs_result_free(fp);
+
+            let ft = db_compute_fold_triples(h.as_ptr(), h.len(), h.as_ptr(), h.len(), 20, 20, 20, 3, 3);
+            assert!(!ft.is_null());
+            assert_eq!((*ft).len, 1);
+            let t0 = *(*ft).triples;
+            assert_eq!(t0.result_start, 5);
+            assert_eq!(t0.result_end, 20);
+            db_fold_triples_result_free(ft);
+
+            // 4. Unified diff parser
+            let patch = b"diff --git a/foo.rs b/foo.rs\n--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,2 @@ fn main()\n-old\n+new\n ctx\n";
+            let ur = db_parse_unified_diff(patch.as_ptr(), patch.len());
+            assert!(!ur.is_null());
+            assert_eq!((*ur).blocks_len, 1);
+            assert_eq!((*ur).hunks_len, 1);
+            let b0 = *(*ur).blocks;
+            assert_eq!(b0.kind, 1);
+            let np = std::str::from_utf8(slice::from_raw_parts(b0.new_path.ptr, b0.new_path.len)).unwrap();
+            assert_eq!(np, "foo.rs");
+            db_unified_result_free(ur);
         }
     }
 }

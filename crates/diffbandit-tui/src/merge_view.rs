@@ -82,6 +82,8 @@ pub struct MergeView {
     pub remote_tokens: Vec<Vec<TokenKind>>,
     pub current_slot: usize, // 0-based index into doc.slots
     pub active_pane: MergePane,
+    pub show_local: bool,
+    pub show_remote: bool,
     pub local_topline: usize,
     pub result_topline: usize,
     pub remote_topline: usize,
@@ -103,14 +105,13 @@ pub struct MergeView {
 }
 
 impl MergeView {
-    pub fn from_conflict(blobs: ConflictBlobs, output_path: Option<PathBuf>) -> Self {
+    pub fn from_conflict_with_opts(
+        blobs: ConflictBlobs,
+        output_path: Option<PathBuf>,
+        diff_opts: DiffOptions,
+    ) -> Self {
         let lang = Lang::from_path(&blobs.path);
-        let doc = MergeDocument::new(
-            &blobs.base,
-            &blobs.local,
-            &blobs.remote,
-            DiffOptions::default(),
-        );
+        let doc = MergeDocument::new(&blobs.base, &blobs.local, &blobs.remote, diff_opts);
         let left_hunks = doc.left_diff_hunks();
         let right_hunks = doc.right_diff_hunks();
         let left_base_paths = build_base_paths(&left_hunks);
@@ -152,6 +153,8 @@ impl MergeView {
             remote_tokens,
             current_slot: 0,
             active_pane: MergePane::Result,
+            show_local: true,
+            show_remote: true,
             local_topline: 1,
             result_topline: 1,
             remote_topline: 1,
@@ -1049,6 +1052,59 @@ impl MergeView {
         }
     }
 
+    pub fn toggle_local_pane(&mut self) -> String {
+        self.show_local = !self.show_local;
+        if !self.show_local && self.active_pane == MergePane::Local {
+            self.active_pane = MergePane::Result;
+        }
+        self.invalidate_gfx();
+        if self.show_local {
+            "Merge: showing LOCAL pane".to_string()
+        } else {
+            "Merge: hid LOCAL pane (gzh to restore, gza show all)".to_string()
+        }
+    }
+
+    pub fn toggle_remote_pane(&mut self) -> String {
+        self.show_remote = !self.show_remote;
+        if !self.show_remote && self.active_pane == MergePane::Remote {
+            self.active_pane = MergePane::Result;
+        }
+        self.invalidate_gfx();
+        if self.show_remote {
+            "Merge: showing REMOTE pane".to_string()
+        } else {
+            "Merge: hid REMOTE pane (gzl to restore, gza show all)".to_string()
+        }
+    }
+
+    pub fn show_all_panes(&mut self) -> String {
+        self.show_local = true;
+        self.show_remote = true;
+        self.invalidate_gfx();
+        "Merge: showing all 3 panes (LOCAL | RESULT | REMOTE)".to_string()
+    }
+
+    pub fn resolve_active_simple(&mut self) -> String {
+        self.confirm_save_unresolved = false;
+        let Some(idx) = self.target_slot_for_action() else {
+            return "No active conflict".to_string();
+        };
+        self.current_slot = idx;
+        if self.doc.resolve_simple(idx, SimpleResolveOptions::default()) {
+            self.dirty = true;
+            self.sync_derived();
+            format!(
+                "Simple-resolved conflict {}/{} ({} unresolved remaining)",
+                idx + 1,
+                self.doc.slots.len(),
+                self.doc.unresolved_count()
+            )
+        } else {
+            format!("Conflict #{} is not simply resolvable", idx + 1)
+        }
+    }
+
     pub fn resolve_all_simple(&mut self) -> String {
         self.confirm_save_unresolved = false;
         let summary = self.doc.resolve_all_simple(SimpleResolveOptions::default());
@@ -1494,7 +1550,7 @@ impl MergeView {
         let pane_h = area.h.saturating_sub(1);
 
         let num_w: u16 = 5;
-        let (left_gutter_w, right_gutter_w) = if use_kitty {
+        let (raw_lg, raw_rg) = if use_kitty {
             let core_cols = kitty_core_cols(KITTY_DIVIDER_LINES, cell).clamp(3, 5) as u16;
             let gw = core_cols + 2;
             (gw, gw)
@@ -1505,29 +1561,44 @@ impl MergeView {
             let rg = ((self.right_cell_core_w as u16).clamp(3, 9) + 2).min(cap);
             (lg, rg)
         };
-        let fixed = num_w * 4 + left_gutter_w + right_gutter_w;
+        let left_gutter_w = if self.show_local { raw_lg } else { 0 };
+        let right_gutter_w = if self.show_remote { raw_rg } else { 0 };
+        let local_num_w = if self.show_local { num_w } else { 0 };
+        let res_left_num_w = num_w;
+        let res_right_num_w = if self.show_remote { num_w } else { 0 };
+        let remote_num_w = if self.show_remote { num_w } else { 0 };
+
+        let fixed = local_num_w
+            + left_gutter_w
+            + res_left_num_w
+            + res_right_num_w
+            + right_gutter_w
+            + remote_num_w;
         let avail = area.w.saturating_sub(fixed);
-        let pane_w = avail / 3;
-        let result_w = avail.saturating_sub(pane_w * 2);
+        let visible_panes = 1u16 + u16::from(self.show_local) + u16::from(self.show_remote);
+        let side_w = avail / visible_panes;
+        let local_w = if self.show_local { side_w } else { 0 };
+        let remote_w = if self.show_remote { side_w } else { 0 };
+        let result_w = avail.saturating_sub(local_w + remote_w);
 
         let mut x = area.x;
-        let local_code = Rect::new(x, pane_y, pane_w, pane_h);
-        x += pane_w;
-        let local_nums = Rect::new(x, pane_y, num_w, pane_h);
-        x += num_w;
+        let local_code = Rect::new(x, pane_y, local_w, pane_h);
+        x += local_w;
+        let local_nums = Rect::new(x, pane_y, local_num_w, pane_h);
+        x += local_num_w;
         let left_gutter = Rect::new(x, pane_y, left_gutter_w, pane_h);
         x += left_gutter_w;
-        let result_left_nums = Rect::new(x, pane_y, num_w, pane_h);
-        x += num_w;
+        let result_left_nums = Rect::new(x, pane_y, res_left_num_w, pane_h);
+        x += res_left_num_w;
         let result_code = Rect::new(x, pane_y, result_w, pane_h);
         x += result_w;
-        let result_right_nums = Rect::new(x, pane_y, num_w, pane_h);
-        x += num_w;
+        let result_right_nums = Rect::new(x, pane_y, res_right_num_w, pane_h);
+        x += res_right_num_w;
         let right_gutter = Rect::new(x, pane_y, right_gutter_w, pane_h);
         x += right_gutter_w;
-        let remote_nums = Rect::new(x, pane_y, num_w, pane_h);
-        x += num_w;
-        let remote_code = Rect::new(x, pane_y, pane_w, pane_h);
+        let remote_nums = Rect::new(x, pane_y, remote_num_w, pane_h);
+        x += remote_num_w;
+        let remote_code = Rect::new(x, pane_y, remote_w, pane_h);
 
         self.layout = MergeLayout {
             header,
@@ -1639,40 +1710,44 @@ impl MergeView {
             self.jump_to_slot_inner(self.current_slot, rows, true);
         }
 
-        // Render all 3 code panes + number gutters.
-        self.render_pane(
-            screen,
-            self.layout.local_code,
-            Some(self.layout.local_nums),
-            None,
-            &self.doc.local_lines,
-            &self.local_tokens,
-            self.local_topline,
-            &self.local_row_map,
-            &self.left_hunks,
-            true,
-            (self.active_pane == MergePane::Local).then_some(self.local_cursor),
-            SearchPane::MergeLocal,
-            search,
-            theme,
-        );
+        // Render visible code panes + number gutters.
+        if self.show_local {
+            self.render_pane(
+                screen,
+                self.layout.local_code,
+                Some(self.layout.local_nums),
+                None,
+                &self.doc.local_lines,
+                &self.local_tokens,
+                self.local_topline,
+                &self.local_row_map,
+                &self.left_hunks,
+                true,
+                (self.active_pane == MergePane::Local).then_some(self.local_cursor),
+                SearchPane::MergeLocal,
+                search,
+                theme,
+            );
+        }
         self.render_result_pane(screen, search, theme);
-        self.render_pane(
-            screen,
-            self.layout.remote_code,
-            None,
-            Some(self.layout.remote_nums),
-            &self.doc.remote_lines,
-            &self.remote_tokens,
-            self.remote_topline,
-            &self.remote_row_map,
-            &self.right_hunks,
-            false,
-            (self.active_pane == MergePane::Remote).then_some(self.remote_cursor),
-            SearchPane::MergeRemote,
-            search,
-            theme,
-        );
+        if self.show_remote {
+            self.render_pane(
+                screen,
+                self.layout.remote_code,
+                None,
+                Some(self.layout.remote_nums),
+                &self.doc.remote_lines,
+                &self.remote_tokens,
+                self.remote_topline,
+                &self.remote_row_map,
+                &self.right_hunks,
+                false,
+                (self.active_pane == MergePane::Remote).then_some(self.remote_cursor),
+                SearchPane::MergeRemote,
+                search,
+                theme,
+            );
+        }
 
         // Highlight the bezier connectors attached to the active pane's cursor hunk.
         let active_left_chunk = match self.active_pane {
@@ -1737,50 +1812,67 @@ impl MergeView {
         self.visible_right_ribbons = right_ribbons.clone();
 
         if use_kitty && !modal_open {
-            self.render_kitty_gutter(
-                screen,
-                kitty_prefix,
-                self.layout.left_gutter,
-                ID_MERGE_LEFT,
-                &left_ribbons,
-                theme,
-                cell,
-                colorspace,
-                in_tmux,
-                true,
-            );
-            self.render_kitty_gutter(
-                screen,
-                kitty_prefix,
-                self.layout.right_gutter,
-                ID_MERGE_RIGHT,
-                &right_ribbons,
-                theme,
-                cell,
-                colorspace,
-                in_tmux,
-                false,
-            );
+            if self.layout.left_gutter.w > 0 {
+                self.render_kitty_gutter(
+                    screen,
+                    kitty_prefix,
+                    self.layout.left_gutter,
+                    ID_MERGE_LEFT,
+                    &left_ribbons,
+                    theme,
+                    cell,
+                    colorspace,
+                    in_tmux,
+                    true,
+                );
+            } else if !self.gfx.left_key.is_empty() {
+                let del = kitty::delete(ID_MERGE_LEFT);
+                kitty_prefix.push_str(&if in_tmux { kitty::wrap_tmux_passthrough(&del) } else { del });
+                self.gfx.left_key.clear();
+            }
+            if self.layout.right_gutter.w > 0 {
+                self.render_kitty_gutter(
+                    screen,
+                    kitty_prefix,
+                    self.layout.right_gutter,
+                    ID_MERGE_RIGHT,
+                    &right_ribbons,
+                    theme,
+                    cell,
+                    colorspace,
+                    in_tmux,
+                    false,
+                );
+            } else if !self.gfx.right_key.is_empty() {
+                let del = kitty::delete(ID_MERGE_RIGHT);
+                kitty_prefix.push_str(&if in_tmux { kitty::wrap_tmux_passthrough(&del) } else { del });
+                self.gfx.right_key.clear();
+            }
         } else {
-            let left_core = (self.layout.left_gutter.w as usize).saturating_sub(2).max(1);
-            let mut left_spec =
-                CellConnectorSpec::new(local_top_row, result_top_row, rows, left_core);
-            left_spec.active_chunk = active_left_chunk;
-            left_spec.wedge_style = wedge_style;
-            let left_frame = render_cell_connector_from_paths(&self.left_base_paths, &left_spec);
-            paint_cell_connector(screen, self.layout.left_gutter, &left_frame, theme);
+            if self.layout.left_gutter.w > 0 {
+                let left_core = (self.layout.left_gutter.w as usize).saturating_sub(2).max(1);
+                let mut left_spec =
+                    CellConnectorSpec::new(local_top_row, result_top_row, rows, left_core);
+                left_spec.active_chunk = active_left_chunk;
+                left_spec.wedge_style = wedge_style;
+                let left_frame =
+                    render_cell_connector_from_paths(&self.left_base_paths, &left_spec);
+                paint_cell_connector(screen, self.layout.left_gutter, &left_frame, theme);
+            }
 
-            let right_core = (self.layout.right_gutter.w as usize)
-                .saturating_sub(2)
-                .max(1);
-            let mut right_spec =
-                CellConnectorSpec::new(result_top_row, remote_top_row, rows, right_core);
-            right_spec.active_chunk = active_right_chunk;
-            right_spec.mirror_colors = true;
-            right_spec.wedge_style = wedge_style;
-            let right_frame =
-                render_cell_connector_from_paths(&self.right_base_paths, &right_spec);
-            paint_cell_connector(screen, self.layout.right_gutter, &right_frame, theme);
+            if self.layout.right_gutter.w > 0 {
+                let right_core = (self.layout.right_gutter.w as usize)
+                    .saturating_sub(2)
+                    .max(1);
+                let mut right_spec =
+                    CellConnectorSpec::new(result_top_row, remote_top_row, rows, right_core);
+                right_spec.active_chunk = active_right_chunk;
+                right_spec.mirror_colors = true;
+                right_spec.wedge_style = wedge_style;
+                let right_frame =
+                    render_cell_connector_from_paths(&self.right_base_paths, &right_spec);
+                paint_cell_connector(screen, self.layout.right_gutter, &right_frame, theme);
+            }
         }
 
         // Seamless fold band across both gutters on aligned closed fold rows.

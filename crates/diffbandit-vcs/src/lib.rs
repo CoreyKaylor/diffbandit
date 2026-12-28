@@ -4,6 +4,7 @@
 //! hooks, SSH/GPG signing, credential helpers, and filters always work.
 
 pub mod git;
+pub mod hg;
 pub mod jj;
 pub mod json;
 pub mod pr;
@@ -26,6 +27,7 @@ pub use undo::{UndoEntry, UndoStack, UndoTarget};
 pub enum VcsKind {
     Git,
     Jj,
+    Hg,
     Files,
 }
 
@@ -34,6 +36,7 @@ impl VcsKind {
         match self {
             Self::Git => "Git",
             Self::Jj => "jj",
+            Self::Hg => "hg",
             Self::Files => "Files",
         }
     }
@@ -57,6 +60,11 @@ pub enum DiffScope {
     Files {
         left: PathBuf,
         right: PathBuf,
+    },
+    Folder {
+        left: PathBuf,
+        right: PathBuf,
+        editable: bool,
     },
 }
 
@@ -99,11 +107,24 @@ impl DiffScope {
                 format!("commit {short}")
             }
             Self::Files { .. } => "file diff".to_string(),
+            Self::Folder { editable, .. } => {
+                if *editable {
+                    "folder edit".to_string()
+                } else {
+                    "folder diff".to_string()
+                }
+            }
         }
     }
 
     pub fn is_read_only(&self) -> bool {
-        matches!(self, Self::Range { .. } | Self::Commit(_) | Self::Files { .. })
+        matches!(
+            self,
+            Self::Range { .. }
+                | Self::Commit(_)
+                | Self::Files { .. }
+                | Self::Folder { editable: false, .. }
+        )
     }
 }
 
@@ -682,7 +703,8 @@ impl Repo {
 
         let mut cursor = dir.as_path();
         loop {
-            if prefer != "git" && cursor.join(".jj").is_dir() && jj::is_available() {
+            if prefer != "git" && prefer != "hg" && cursor.join(".jj").is_dir() && jj::is_available()
+            {
                 let root = cursor.to_path_buf();
                 let branch = jj::current_summary(&root).unwrap_or_else(|| "@".to_string());
                 return Ok(Self {
@@ -691,7 +713,17 @@ impl Repo {
                     branch,
                 });
             }
-            if prefer != "jj" && cursor.join(".git").exists() {
+            if prefer != "git" && prefer != "jj" && cursor.join(".hg").is_dir() && hg::is_available()
+            {
+                let root = cursor.to_path_buf();
+                let branch = hg::current_branch(&root).unwrap_or_else(|| "default".to_string());
+                return Ok(Self {
+                    kind: VcsKind::Hg,
+                    root,
+                    branch,
+                });
+            }
+            if prefer != "jj" && prefer != "hg" && cursor.join(".git").exists() {
                 let root = cursor.to_path_buf();
                 let branch = git::current_branch(&root).unwrap_or_else(|| "HEAD".to_string());
                 return Ok(Self {
@@ -707,16 +739,28 @@ impl Repo {
         }
 
         // Fallback: ask `git rev-parse --show-toplevel` (handles worktrees/GIT_DIR).
-        if let Ok(root) = git::find_root(&dir) {
-            let branch = git::current_branch(&root).unwrap_or_else(|| "HEAD".to_string());
-            return Ok(Self {
-                kind: VcsKind::Git,
-                root,
-                branch,
-            });
+        if prefer != "hg" && prefer != "jj" {
+            if let Ok(root) = git::find_root(&dir) {
+                let branch = git::current_branch(&root).unwrap_or_else(|| "HEAD".to_string());
+                return Ok(Self {
+                    kind: VcsKind::Git,
+                    root,
+                    branch,
+                });
+            }
+        }
+        if (prefer == "hg" || prefer == "auto") && hg::is_available() {
+            if let Ok(root) = hg::find_root(&dir) {
+                let branch = hg::current_branch(&root).unwrap_or_else(|| "default".to_string());
+                return Ok(Self {
+                    kind: VcsKind::Hg,
+                    root,
+                    branch,
+                });
+            }
         }
 
-        Err(format!("not a git or jj repository: {}", dir.display()))
+        Err(format!("not a git, jj, or hg repository: {}", dir.display()))
     }
 
     pub fn name(&self) -> String {
@@ -730,6 +774,7 @@ impl Repo {
         self.branch = match self.kind {
             VcsKind::Git => git::current_branch(&self.root).unwrap_or_else(|| "HEAD".to_string()),
             VcsKind::Jj => jj::current_summary(&self.root).unwrap_or_else(|| "@".to_string()),
+            VcsKind::Hg => hg::current_branch(&self.root).unwrap_or_else(|| "default".to_string()),
             VcsKind::Files => "files".to_string(),
         };
     }
@@ -742,9 +787,11 @@ impl Repo {
                 status: FileStatus::Modified,
                 stage: StageState::ReadOnly,
             }]),
+            DiffScope::Folder { .. } => Ok(Vec::new()),
             _ => match self.kind {
                 VcsKind::Git => git::list_entries(&self.root, scope),
                 VcsKind::Jj => jj::list_entries(&self.root, scope),
+                VcsKind::Hg => hg::list_entries(&self.root, scope),
                 VcsKind::Files => Ok(Vec::new()),
             },
         }
@@ -753,9 +800,11 @@ impl Repo {
     pub fn load_diff(&self, scope: &DiffScope, entry: &FileEntry) -> Result<LoadedDiff, String> {
         match scope {
             DiffScope::Files { left, right } => load_file_pair(left, right),
+            DiffScope::Folder { .. } => Err("folder scope handled in folder view".to_string()),
             _ => match self.kind {
                 VcsKind::Git => git::load_diff(&self.root, scope, entry),
                 VcsKind::Jj => jj::load_diff(&self.root, scope, entry),
+                VcsKind::Hg => hg::load_diff(&self.root, scope, entry),
                 VcsKind::Files => Err("no files specified".to_string()),
             },
         }
@@ -778,6 +827,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::list_commits(&self.root, limit, all_branches),
             VcsKind::Jj => jj::list_commits(&self.root, limit, revset, all_branches),
+            VcsKind::Hg => hg::list_commits(&self.root, limit, all_branches),
             VcsKind::Files => Ok(Vec::new()),
         }
     }
@@ -786,6 +836,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::commit_details(&self.root, hash),
             VcsKind::Jj => jj::commit_details(&self.root, hash),
+            VcsKind::Hg => hg::commit_details(&self.root, hash),
             VcsKind::Files => Err("commit details require a repository".to_string()),
         }
     }
@@ -794,6 +845,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::toggle_stage_file(&self.root, entry),
             VcsKind::Jj => jj::toggle_stage_file(&self.root, entry),
+            VcsKind::Hg => hg::toggle_stage_file(&self.root, entry),
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -820,6 +872,9 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::stage_hunk_undoable(&self.root, entry, hunk, unstage, opts),
             VcsKind::Jj => jj::stage_hunk_undoable(&self.root, entry, hunk, unstage, opts),
+            VcsKind::Hg => {
+                Err("Mercurial does not support hunk-level staging (select files in panel)".to_string())
+            }
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -831,6 +886,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::toggle_stage_file_undoable(&self.root, entry),
             VcsKind::Jj => jj::toggle_stage_file_undoable(&self.root, entry),
+            VcsKind::Hg => hg::toggle_stage_file_undoable(&self.root, entry),
             VcsKind::Files => Err("staging is only available in a repository".to_string()),
         }
     }
@@ -889,6 +945,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::summary(&self.root),
             VcsKind::Jj => jj::summary(&self.root),
+            VcsKind::Hg => hg::summary(&self.root),
             VcsKind::Files => RepoSummary {
                 branch: "files".to_string(),
                 ..Default::default()
@@ -900,6 +957,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::head_commit_message(&self.root),
             VcsKind::Jj => jj::head_commit_message(&self.root),
+            VcsKind::Hg => hg::head_commit_message(&self.root),
             VcsKind::Files => Err("no commit history outside a repository".to_string()),
         }
     }
@@ -908,6 +966,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::read_file_blobs(&self.root, entry),
             VcsKind::Jj => jj::read_file_blobs(&self.root, entry),
+            VcsKind::Hg => hg::read_file_blobs(&self.root, entry),
             VcsKind::Files => FileBlobs::default(),
         }
     }
@@ -948,6 +1007,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::discard_file(&self.root, entry),
             VcsKind::Jj => jj::discard_file(&self.root, entry),
+            VcsKind::Hg => hg::discard_file(&self.root, entry),
             VcsKind::Files => Err("discard is only available in a repository".to_string()),
         }
     }
@@ -1016,8 +1076,12 @@ impl Repo {
         patterns
     }
 
-    /// Append `pattern` to `.gitignore` at repo root and return a snapshot undo entry.
+    /// Append `pattern` to `.gitignore` (or `.hgignore` in Mercurial) at repo
+    /// root and return a snapshot undo entry.
     pub fn ignore_pattern(&self, pattern: &str) -> Result<(String, UndoEntry), String> {
+        if self.kind == VcsKind::Hg {
+            return hg::ignore_pattern(&self.root, pattern);
+        }
         let trimmed = pattern.trim();
         if trimmed.is_empty() {
             return Err("ignore pattern cannot be empty".to_string());
@@ -1170,6 +1234,21 @@ impl Repo {
                     jj::op_restore(&self.root, op_before)?;
                 }
             }
+            UndoTarget::HgFileSelect {
+                path,
+                before,
+                after,
+            } => {
+                if self.kind != VcsKind::Hg {
+                    return Err("hg selection undo is only supported in Mercurial repositories".to_string());
+                }
+                if hg::is_selected(&self.root, path) != *after {
+                    return Err(format!(
+                        "cannot undo: selection state for {path} changed after the DiffBandit action"
+                    ));
+                }
+                hg::set_selected(&self.root, path, *before);
+            }
         }
         Ok(format!("Undid: {}", entry.description))
     }
@@ -1178,6 +1257,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::load_conflict(&self.root, entry),
             VcsKind::Jj => jj::load_conflict(&self.root, entry),
+            VcsKind::Hg => hg::load_conflict(&self.root, entry),
             VcsKind::Files => Err("conflict loading requires a repository".to_string()),
         }
     }
@@ -1191,6 +1271,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::save_resolved_conflict(&self.root, path, content, stage),
             VcsKind::Jj => jj::save_resolved_conflict(&self.root, path, content),
+            VcsKind::Hg => hg::save_resolved_conflict(&self.root, path, content),
             VcsKind::Files => Err("conflict saving requires a repository".to_string()),
         }
     }
@@ -1199,6 +1280,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::list_branches(&self.root),
             VcsKind::Jj => jj::list_bookmarks(&self.root),
+            VcsKind::Hg => hg::list_branches(&self.root),
             VcsKind::Files => Ok(Vec::new()),
         }
     }
@@ -1207,6 +1289,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::branch_details(&self.root, branch),
             VcsKind::Jj => jj::branch_details(&self.root, branch),
+            VcsKind::Hg => hg::branch_details(&self.root, branch),
             VcsKind::Files => Err("branch details require a repository".to_string()),
         }
     }
@@ -1215,6 +1298,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::checkout_branch(&self.root, name, is_remote),
             VcsKind::Jj => jj::checkout_bookmark(&self.root, name),
+            VcsKind::Hg => hg::checkout_branch(&self.root, name),
             VcsKind::Files => Err("checkout is only available in a repository".to_string()),
         }
     }
@@ -1223,6 +1307,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::create_branch(&self.root, name),
             VcsKind::Jj => jj::create_bookmark(&self.root, name),
+            VcsKind::Hg => hg::create_branch(&self.root, name, None),
             VcsKind::Files => Err("create branch is only available in a repository".to_string()),
         }
     }
@@ -1231,6 +1316,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::delete_branch(&self.root, name, force),
             VcsKind::Jj => jj::delete_bookmark(&self.root, name),
+            VcsKind::Hg => hg::delete_branch(&self.root, name),
             VcsKind::Files => Err("delete branch is only available in a repository".to_string()),
         }
     }
@@ -1239,6 +1325,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::merge_branch(&self.root, name),
             VcsKind::Jj => jj::merge_bookmark(&self.root, name).map(|o| o.message),
+            VcsKind::Hg => hg::merge_branch(&self.root, name),
             VcsKind::Files => Err("merge is only available in a repository".to_string()),
         }
     }
@@ -1246,14 +1333,16 @@ impl Repo {
     pub fn list_stashes(&self) -> Result<Vec<StashInfo>, String> {
         match self.kind {
             VcsKind::Git => git::list_stashes(&self.root),
-            VcsKind::Jj | VcsKind::Files => Ok(Vec::new()),
+            VcsKind::Jj | VcsKind::Hg | VcsKind::Files => Ok(Vec::new()),
         }
     }
 
     pub fn stash_details(&self, stash: &StashInfo) -> Result<StashDetails, String> {
         match self.kind {
             VcsKind::Git => git::stash_details(&self.root, stash),
-            VcsKind::Jj | VcsKind::Files => Err("stashes are only available in Git repositories".to_string()),
+            VcsKind::Jj | VcsKind::Hg | VcsKind::Files => {
+                Err("stashes are only available in Git repositories".to_string())
+            }
         }
     }
 
@@ -1261,7 +1350,9 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::stash_push(&self.root, message, include_untracked),
             VcsKind::Jj => Err("jj does not need stashes — create a new change instead".to_string()),
-            VcsKind::Files => Err("stash is only available in a Git repository".to_string()),
+            VcsKind::Hg | VcsKind::Files => {
+                Err("stash is only available in a Git repository".to_string())
+            }
         }
     }
 
@@ -1290,6 +1381,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::fetch(&self.root),
             VcsKind::Jj => jj::fetch(&self.root),
+            VcsKind::Hg => hg::fetch(&self.root),
             VcsKind::Files => Err("fetch is only available in a repository".to_string()),
         }
     }
@@ -1298,6 +1390,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::pull(&self.root),
             VcsKind::Jj => jj::fetch(&self.root),
+            VcsKind::Hg => hg::pull(&self.root),
             VcsKind::Files => Err("pull is only available in a repository".to_string()),
         }
     }
@@ -1306,6 +1399,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::push(&self.root),
             VcsKind::Jj => jj::push(&self.root),
+            VcsKind::Hg => hg::push(&self.root),
             VcsKind::Files => Err("push is only available in a repository".to_string()),
         }
     }
@@ -1318,6 +1412,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::commit(&self.root, trimmed, amend),
             VcsKind::Jj => jj::commit(&self.root, trimmed, amend),
+            VcsKind::Hg => hg::commit(&self.root, trimmed, amend),
             VcsKind::Files => Err("cannot commit outside a repository".to_string()),
         }
     }
@@ -1325,7 +1420,7 @@ impl Repo {
     pub fn in_progress_operation(&self) -> Option<InProgressOperation> {
         match self.kind {
             VcsKind::Git => git::in_progress_operation(&self.root),
-            VcsKind::Jj | VcsKind::Files => None,
+            VcsKind::Jj | VcsKind::Hg | VcsKind::Files => None,
         }
     }
 
@@ -1354,6 +1449,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::is_ancestor(&self.root, rev, descendant),
             VcsKind::Jj => jj::is_ancestor(&self.root, rev, descendant),
+            VcsKind::Hg => hg::is_ancestor(&self.root, rev, descendant),
             _ => false,
         }
     }
@@ -1361,6 +1457,7 @@ impl Repo {
     pub fn is_worktree_dirty(&self) -> bool {
         match self.kind {
             VcsKind::Git => git::is_worktree_dirty(&self.root),
+            VcsKind::Hg => hg::is_worktree_dirty(&self.root),
             _ => false,
         }
     }
@@ -1369,6 +1466,7 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::short_commit(&self.root, rev),
             VcsKind::Jj => jj::short_commit(&self.root, rev),
+            VcsKind::Hg => hg::short_commit(&self.root, rev),
             _ => None,
         }
     }
@@ -1376,14 +1474,16 @@ impl Repo {
     pub fn cherry_pick(&self, rev: &str, no_commit: bool) -> Result<OperationOutcome, String> {
         match self.kind {
             VcsKind::Git => git::cherry_pick(&self.root, rev, no_commit),
-            _ => Err("cherry-pick is only available in Git repositories".to_string()),
+            VcsKind::Hg => hg::cherry_pick(&self.root, rev),
+            _ => Err("cherry-pick is only available in Git or Mercurial repositories".to_string()),
         }
     }
 
     pub fn revert_commit(&self, rev: &str, no_commit: bool) -> Result<OperationOutcome, String> {
         match self.kind {
             VcsKind::Git => git::revert_commit(&self.root, rev, no_commit),
-            _ => Err("revert is only available in Git repositories".to_string()),
+            VcsKind::Hg => hg::revert_commit(&self.root, rev, no_commit),
+            _ => Err("revert is only available in Git or Mercurial repositories".to_string()),
         }
     }
 
@@ -1438,8 +1538,13 @@ impl Repo {
         match self.kind {
             VcsKind::Git => git::create_branch_at(&self.root, name, rev),
             VcsKind::Jj => jj::set_bookmark(&self.root, name, rev),
+            VcsKind::Hg => hg::create_branch(&self.root, name, Some(rev)),
             VcsKind::Files => Err("create branch is only available in a repository".to_string()),
         }
+    }
+
+    pub fn is_hg(&self) -> bool {
+        self.kind == VcsKind::Hg
     }
 
     // -----------------------------------------------------------------------
@@ -1580,8 +1685,7 @@ impl Repo {
 }
 
 pub fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let sample = &bytes[..bytes.len().min(8192)];
-    sample.contains(&0)
+    diffbandit_diff::hex::is_binary(bytes)
 }
 
 pub fn read_file_lossy(path: &Path) -> (String, bool) {
@@ -1628,6 +1732,92 @@ pub fn load_file_pair(left: &Path, right: &Path) -> Result<LoadedDiff, String> {
         left_bytes,
         right_bytes,
     })
+}
+
+/// Apply left sides of one or more `hunks` (sorted ascending by right line;
+/// applied bottom-to-top so line numbers remain valid) into `editable_path` and
+/// return a snapshot undo entry. Works both inside a repository and in
+/// standalone `diffbandit edit` sessions.
+pub fn apply_left_hunks_standalone(
+    editable_path: &Path,
+    display_label: &str,
+    hunks: &[&Hunk],
+    left_lines: &[String],
+    right_text: &str,
+    description: String,
+) -> Result<(String, UndoEntry), String> {
+    if hunks.is_empty() {
+        return Err("no hunks to apply".to_string());
+    }
+    let before = std::fs::read(editable_path).ok();
+    let (mut updated, fmt) = text::decode(right_text);
+    let mut ordered: Vec<&Hunk> = hunks.to_vec();
+    ordered.sort_by(|a, b| b.right.start.cmp(&a.right.start).then_with(|| b.index.cmp(&a.index)));
+    for hunk in ordered {
+        let replacement = text::copy_range(left_lines, hunk.left.start, hunk.left.count);
+        updated = text::replace_range(&updated, hunk.right.start, hunk.right.count, &replacement);
+    }
+    let encoded = text::encode(&updated, fmt);
+    let after_bytes = encoded.into_bytes();
+    if let Some(parent) = editable_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(editable_path, &after_bytes)
+        .map_err(|e| format!("failed to write {}: {e}", editable_path.display()))?;
+    let path_str = if display_label.is_empty() {
+        editable_path.to_string_lossy().into_owned()
+    } else {
+        display_label.to_string()
+    };
+    Ok((
+        description.clone(),
+        UndoEntry {
+            description,
+            target: UndoTarget::WorktreeFile {
+                path: path_str,
+                before,
+                after: Some(after_bytes),
+            },
+        },
+    ))
+}
+
+/// Restore a standalone [`UndoTarget::WorktreeFile`] entry without requiring a
+/// [`Repo`] instance.
+pub fn apply_standalone_file_undo(entry: &UndoEntry) -> Result<String, String> {
+    match &entry.target {
+        UndoTarget::WorktreeFile {
+            path,
+            before,
+            after,
+        } => {
+            let full = PathBuf::from(path);
+            let current = std::fs::read(&full).ok();
+            if &current != after {
+                return Err(format!(
+                    "cannot undo: {path} changed on disk after the DiffBandit action"
+                ));
+            }
+            match before {
+                Some(bytes) => {
+                    if let Some(parent) = full.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to recreate dir: {e}"))?;
+                    }
+                    std::fs::write(&full, bytes)
+                        .map_err(|e| format!("failed to restore {path}: {e}"))?;
+                }
+                None => {
+                    if full.exists() {
+                        std::fs::remove_file(&full)
+                            .map_err(|e| format!("failed to remove {path}: {e}"))?;
+                    }
+                }
+            }
+            Ok(format!("Undid: {}", entry.description))
+        }
+        _ => Err("undo target requires a repository".to_string()),
+    }
 }
 
 #[cfg(test)]

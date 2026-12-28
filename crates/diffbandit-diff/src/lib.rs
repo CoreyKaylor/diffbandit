@@ -15,6 +15,8 @@
 //!   merge model and IntelliJ "Resolve simple conflicts".
 
 pub mod fold;
+pub mod folder;
+pub mod hex;
 pub mod merge;
 pub mod moved;
 pub mod myers;
@@ -28,6 +30,11 @@ pub mod word_diff;
 
 use std::collections::BTreeMap;
 
+pub use folder::{
+    compare_folders, copy_path_recursive, files_equal, remove_path_recursive, FolderComparison,
+    FolderEntryKind, FolderOptions, FolderRow, FolderSideMeta, FolderStatus,
+};
+pub use hex::{dump as hex_dump, is_binary, HexDump, HexOptions};
 pub use moved::{detect_moved_blocks, MoveOptions, MovedBlock};
 pub use range::{HunkKind, HunkSide, MergeRange, Range};
 pub use structured::{

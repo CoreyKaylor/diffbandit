@@ -259,7 +259,7 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
             };
             Ok(parse_name_status_z(&out))
         }
-        DiffScope::Files { .. } => Ok(Vec::new()),
+        DiffScope::Files { .. } | DiffScope::Folder { .. } => Ok(Vec::new()),
     }
 }
 
@@ -414,7 +414,9 @@ pub fn load_diff(root: &Path, scope: &DiffScope, entry: &FileEntry) -> Result<Lo
                 right_bytes,
             })
         }
-        DiffScope::Files { .. } => Err("file scope handled at repo level".to_string()),
+        DiffScope::Files { .. } | DiffScope::Folder { .. } => {
+            Err("file/folder scope handled at repo level".to_string())
+        }
     }
 }
 

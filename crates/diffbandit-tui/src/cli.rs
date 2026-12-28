@@ -37,6 +37,8 @@ pub struct CliArgs {
     pub cell_px: Option<CellSize>,
     pub fold_unchanged: bool,
     pub fold_context: usize,
+    pub ignore_whitespace: bool,
+    pub editable_right: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -86,6 +88,8 @@ impl Default for CliArgs {
             cell_px: None,
             fold_unchanged,
             fold_context,
+            ignore_whitespace: false,
+            editable_right: false,
             show_help: false,
             show_version: false,
         }
@@ -106,7 +110,9 @@ USAGE:
   diffbandit reflog                    Open Git reflog time machine
   diffbandit ops                       Open Jujutsu operation log (time machine)
   diffbandit <A>..<B> | <A>...<B>      Compare two revisions
-  diffbandit diff <LEFT> <RIGHT>       Compare two files directly (no repo needed)
+  diffbandit diff <LEFT> <RIGHT>       Compare two files or folders directly (no repo needed)
+  diffbandit folder <LEFT> <RIGHT>     Compare two folders recursively
+  diffbandit edit <LEFT> <RIGHT>       Editable file/folder diff (right side editable; jj split)
   diffbandit merge <FILE>              Open 3-way merge for a conflicted repo file
   diffbandit merge <B> <L> <R> [OUT]   3-way merge files (git mergetool / jj merge-editor)
   diffbandit pager [OPTIONS]           ANSI + Kitty ribbon pager for Lazygit / git diff (stdin)
@@ -121,6 +127,7 @@ OPTIONS:
   --cell-px WxH      Override measured terminal cell pixel size (e.g. 18x36)
   --fold             Start in condensed view (fold unchanged lines outside hunks)
   --fold-context N   Start folded with N context lines around each hunk (default 3)
+  -b, --ignore-whitespace  Ignore whitespace-only differences (toggle live with gzw)
   -h, --help         Show this help message
   -V, --version      Show version
 
@@ -194,6 +201,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
             "--fold" | "--condensed" => cli.fold_unchanged = true,
+            "-b" | "--ignore-whitespace" => cli.ignore_whitespace = true,
             "--fold-context" | "-U" => {
                 let val = it
                     .next()
@@ -275,16 +283,64 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             };
         }
         Some("diff") => {
-            let left = positional
-                .get(1)
-                .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?;
-            let right = positional
-                .get(2)
-                .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?;
-            cli.scope = DiffScope::Files {
-                left: PathBuf::from(left),
-                right: PathBuf::from(right),
+            let left = PathBuf::from(
+                positional
+                    .get(1)
+                    .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?,
+            );
+            let right = PathBuf::from(
+                positional
+                    .get(2)
+                    .ok_or_else(|| "diff requires <LEFT> <RIGHT>".to_string())?,
+            );
+            if left.is_dir() && right.is_dir() {
+                cli.scope = DiffScope::Folder {
+                    left,
+                    right,
+                    editable: false,
+                };
+            } else {
+                cli.scope = DiffScope::Files { left, right };
+            }
+        }
+        Some("folder") => {
+            let left = PathBuf::from(
+                positional
+                    .get(1)
+                    .ok_or_else(|| "folder requires <LEFT> <RIGHT>".to_string())?,
+            );
+            let right = PathBuf::from(
+                positional
+                    .get(2)
+                    .ok_or_else(|| "folder requires <LEFT> <RIGHT>".to_string())?,
+            );
+            cli.scope = DiffScope::Folder {
+                left,
+                right,
+                editable: false,
             };
+        }
+        Some("edit") => {
+            let left = PathBuf::from(
+                positional
+                    .get(1)
+                    .ok_or_else(|| "edit requires <LEFT> <RIGHT>".to_string())?,
+            );
+            let right = PathBuf::from(
+                positional
+                    .get(2)
+                    .ok_or_else(|| "edit requires <LEFT> <RIGHT>".to_string())?,
+            );
+            cli.editable_right = true;
+            if left.is_dir() && right.is_dir() {
+                cli.scope = DiffScope::Folder {
+                    left,
+                    right,
+                    editable: true,
+                };
+            } else {
+                cli.scope = DiffScope::Files { left, right };
+            }
         }
         Some("merge") => {
             if positional.len() >= 4 {

@@ -332,6 +332,191 @@ uint32_t db_pressure_core_width(
     uint32_t max_width,
     uint32_t viewport_rows
 );
+
+typedef struct {
+    uint32_t bytes_per_row;
+    uint64_t max_bytes;
+    uint64_t total_bytes;
+    uint8_t  show_ascii;
+    uint8_t  show_offsets;
+    uint8_t  _pad[6];
+} DbHexOptions;
+
+typedef struct {
+    const DbSlice *lines;
+    size_t         lines_len;
+    const DbSlice *display_numbers;
+    size_t         display_numbers_len;
+    const uint8_t *text_ptr;
+    size_t         text_len;
+    uint32_t       display_number_width;
+    uint8_t        truncated;
+    uint8_t        _pad[3];
+    uint64_t       total_bytes;
+    uint64_t       visible_bytes;
+} DbHexDumpResult;
+
+bool db_is_binary(const uint8_t *ptr, size_t len);
+DbHexDumpResult *db_hex_dump(const uint8_t *ptr, size_t len, const DbHexOptions *opts);
+void db_hex_dump_free(DbHexDumpResult *result);
+
+typedef struct {
+    const DbSlice *include;
+    size_t         include_len;
+    const DbSlice *exclude;
+    size_t         exclude_len;
+    uint8_t        compare_contents;
+    uint8_t        _pad[7];
+} DbFolderOptions;
+
+typedef struct {
+    uint8_t  present;
+    uint8_t  has_error;
+    uint8_t  has_link_target;
+    uint8_t  _pad;
+    uint32_t kind;
+    uint64_t size;
+    int64_t  mtime_secs;
+    uint32_t mtime_nanos;
+    uint32_t _pad2;
+    DbSlice  path;
+    DbSlice  link_target;
+    DbSlice  error;
+} DbFolderSide;
+
+typedef struct {
+    DbSlice      rel;
+    DbSlice      name;
+    DbSlice      parent;
+    uint32_t     depth;
+    uint32_t     kind;
+    uint32_t     direct_status;
+    uint32_t     status;
+    uint32_t     diff_count;
+    uint32_t     pending_count;
+    uint32_t     child_count;
+    uint8_t      sibling_last;
+    uint8_t      _pad[3];
+    DbFolderSide left;
+    DbFolderSide right;
+} DbFolderRow;
+
+typedef struct {
+    const DbFolderRow *rows;
+    size_t             rows_len;
+    uint64_t           left_file_count;
+    uint64_t           right_file_count;
+    DbSlice            error;
+    uint8_t            ok;
+    uint8_t            _pad[7];
+} DbFolderResult;
+
+DbFolderResult *db_folder_compare(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len,
+    const DbFolderOptions *opts
+);
+void db_folder_result_free(DbFolderResult *result);
+
+typedef struct {
+    uint32_t id;
+    uint32_t left_start;
+    uint32_t left_end;
+    uint32_t right_start;
+    uint32_t right_end;
+    uint32_t count;
+} DbFoldPair;
+
+typedef struct {
+    const DbFoldPair *pairs;
+    size_t            len;
+} DbFoldPairsResult;
+
+typedef struct {
+    uint32_t id;
+    uint32_t local_start;
+    uint32_t local_end;
+    uint32_t result_start;
+    uint32_t result_end;
+    uint32_t remote_start;
+    uint32_t remote_end;
+    uint32_t count;
+} DbFoldTriple;
+
+typedef struct {
+    const DbFoldTriple *triples;
+    size_t              len;
+} DbFoldTriplesResult;
+
+DbFoldPairsResult *db_compute_fold_pairs(
+    const DbSimpleHunk *hunks,
+    size_t hunks_len,
+    uint32_t left_count,
+    uint32_t right_count,
+    uint32_t context,
+    uint32_t min_lines
+);
+void db_fold_pairs_result_free(DbFoldPairsResult *result);
+
+DbFoldTriplesResult *db_compute_fold_triples(
+    const DbSimpleHunk *left_hunks,
+    size_t left_hunks_len,
+    const DbSimpleHunk *right_hunks,
+    size_t right_hunks_len,
+    uint32_t local_count,
+    uint32_t result_count,
+    uint32_t remote_count,
+    uint32_t context,
+    uint32_t min_lines
+);
+void db_fold_triples_result_free(DbFoldTriplesResult *result);
+
+typedef struct {
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+    DbSlice  heading;
+    uint32_t left_lines_offset;
+    uint32_t left_lines_len;
+    uint32_t right_lines_offset;
+    uint32_t right_lines_len;
+    uint8_t  left_eol;
+    uint8_t  right_eol;
+    uint8_t  _pad[2];
+} DbUnifiedHunk;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t status;
+    DbSlice  old_path;
+    DbSlice  new_path;
+    DbSlice  old_mode;
+    DbSlice  new_mode;
+    DbSlice  binary_notice;
+    uint32_t lines_offset;
+    uint32_t lines_len;
+    uint32_t hunks_offset;
+    uint32_t hunks_len;
+    uint8_t  binary;
+    uint8_t  has_similarity;
+    uint8_t  similarity;
+    uint8_t  _pad;
+} DbUnifiedBlock;
+
+typedef struct {
+    const DbUnifiedBlock *blocks;
+    size_t                blocks_len;
+    const DbUnifiedHunk  *hunks;
+    size_t                hunks_len;
+    const DbSlice        *lines;
+    size_t                lines_len;
+} DbUnifiedResult;
+
+DbUnifiedResult *db_parse_unified_diff(const uint8_t *ptr, size_t len);
+void db_unified_result_free(DbUnifiedResult *result);
 ]])
 
 local KIND_NAMES = {
@@ -815,6 +1000,55 @@ function M.load(lib_path)
       max_width or 24,
       viewport_rows or 0
     ))
+  end
+
+  function api.is_binary(text)
+    if not text or #text == 0 then
+      return false
+    end
+    return lib.db_is_binary(text, #text)
+  end
+
+  function api.hex_dump(text, opts)
+    text = text or ""
+    opts = opts or {}
+    local co = ffi.new("DbHexOptions")
+    co.bytes_per_row = tonumber(opts.bytes_per_row) or 16
+    if opts.max_bytes == nil then
+      co.max_bytes = 0xFFFFFFFFFFFFFFFFULL
+    else
+      co.max_bytes = tonumber(opts.max_bytes) or 0
+    end
+    co.total_bytes = tonumber(opts.total_bytes) or 0
+    co.show_ascii = opts.show_ascii == false and 0 or 1
+    co.show_offsets = opts.show_offsets == false and 0 or 1
+    local res = lib.db_hex_dump(text, #text, co)
+    if res == nil then
+      return nil
+    end
+    local lines = {}
+    for i = 0, tonumber(res.lines_len) - 1 do
+      local s = res.lines[i]
+      lines[i + 1] = s.len > 0 and ffi.string(s.ptr, s.len) or ""
+    end
+    local out = {
+      lines = lines,
+      text = res.text_len > 0 and ffi.string(res.text_ptr, res.text_len) or "",
+      total_bytes = tonumber(res.total_bytes),
+      visible_bytes = tonumber(res.visible_bytes),
+      truncated = res.truncated ~= 0,
+    }
+    if opts.show_offsets ~= false then
+      local nums = {}
+      for i = 0, tonumber(res.display_numbers_len) - 1 do
+        local s = res.display_numbers[i]
+        nums[i + 1] = s.len > 0 and ffi.string(s.ptr, s.len) or ""
+      end
+      out.display_numbers = nums
+      out.display_number_width = tonumber(res.display_number_width)
+    end
+    lib.db_hex_dump_free(res)
+    return out
   end
 
   return api

@@ -30,9 +30,11 @@ Instead of inserting visual diff noise into either document or stretching rows t
 - **Visual Interactive Rebase Planner**: oldest-to-newest visual plan (`i` in Log, `r` in Branches) with color-coded `[pick  ]`/`[reword]`/`[squash]`/`[fixup ]`/`[drop  ]` pills, `╰─▲` fold connectors, inline commit-message editor, live `Before → After` Resulting History preview, `--autostash` toggle (`A`), and guardrails.
 - **3-way merge & guided conflict recovery**: dual-ribbon local / result / remote resolver with accept local (`>>`), accept remote (`<<`), accept both (`gb`/`gB`), IntelliJ simple conflict auto-resolution (`gm`), undo/redo (`u`/`Ctrl-R`), save & stage (`w`), and a pinned Guided Conflict Recovery Card (`gc` Continue, `gs` Skip, `ga` Abort).
 - **Git Reflog Time Machine (`O` / `diffbandit reflog`)**: visual timeline with color-coded `[RESET   ]`/`[REBASE  ]`/`[AMEND   ]`/`[COMMIT  ]` badges, live `Delta vs current HEAD` inspector, `Enter` diff recovery, non-destructive rescue branch (`b`), cherry-pick (`y`), and Soft/Mixed/Hard restore (`r`).
-- **First-class Jujutsu (`jj`) workbench**: automatic detection in colocated or native `jj` workspaces, shortest-unique-prefix Change ID highlighting, `[conflict]`/`[divergent]`/`(empty)` badges, custom revset queries (`:`), hunk-level squash staging (`jj diffedit`), full change & bookmark actions, and the **Operation Log Time Machine (`4:Ops` / `diffbandit ops`)** with instant `u` (`jj undo`) and `op restore`.
+- **First-class Jujutsu (`jj`) & Mercurial (`hg`) workbenches**: automatic detection in colocated or native `jj` workspaces (shortest-unique-prefix Change ID highlighting, custom revsets, hunk-level squash staging, Operation Log Time Machine) and scoped Mercurial (`.hg`) workspaces (working-copy/revision diffs, file-level commit selection & amend, log/DAG with `graft`/`backout`, branches/bookmarks, and 3-way `hg resolve`).
+- **Recursive folder diff & editable `diffbandit edit`**: aligned 3-column tree comparison with streaming byte-level verification (no external `md5sum` subprocesses), status filters (`s`), live fuzzy filter (`/`), drill-down into child diffs (`Enter`/`o`) with `q` return, and editable right-folder mode (`diffbandit edit <L> <R>`, `<<` take left, `u` undo, `g>` keep-only-this-hunk for `jj split` / `jj squash -i`).
+- **Binary hex diff & visual image diff**: automatic binary detection with canonical 16-byte side-by-side hex + ASCII dumps, hex byte-offset gutters, and byte-level diff highlighting — plus interactive Kitty Graphics visual image diffing (5 modes, `x` toggles Visual ↔ Hex/XML).
 - **Editor & Neovim handoff**: jump straight to `$EDITOR` at the active hunk (`gf`) or hand off the live session to `diffbandit.nvim` for full LSP editing (`E`).
-- **Shared C/FFI library (`diffbandit-ffi`)**: exports the diff, word-emphasis, simple-merge, minimap, and DAG graph engines over C ABI (`libdiffbandit_ffi`) so [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) can run at native speed with a 100% pure-Lua fallback.
+- **Shared C/FFI library (`diffbandit-ffi`)**: exports the diff, word-emphasis, simple-merge, moved-block, structured/lockfile, binary hex, recursive folder compare, unchanged-line fold, unified diff parser, visual image diff, minimap, and DAG graph engines over C ABI (`libdiffbandit_ffi`) so [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) can run at native speed with a 100% pure-Lua fallback.
 
 ## Requirements
 
@@ -67,7 +69,7 @@ Environment variables:
 
 - `DIFFBANDIT_CONNECTOR_RENDERER=auto|kitty|cells`
 - `DIFFBANDIT_CELL_WEDGES=1`
-- `DIFFBANDIT_VCS=auto|git|jj` (force Git or jj in a colocated repo)
+- `DIFFBANDIT_VCS=auto|git|jj|hg` (force Git, jj, or Mercurial in a colocated repo)
 
 ## Build & Install
 
@@ -113,7 +115,10 @@ diffbandit main...feature             # compare two revisions via merge-base
 diffbandit log                        # open full-width Commit / Change Graph
 diffbandit reflog                     # open Git Reflog Time Machine
 diffbandit ops                        # open Jujutsu Operation Log Time Machine
-diffbandit diff left.rs right.rs      # compare two files directly (no repo needed)
+diffbandit diff left.rs right.rs      # compare two files or folders directly (no repo needed)
+diffbandit folder dir_a dir_b         # recursive folder comparison with drill-down
+diffbandit edit left right            # editable file/folder diff (right side editable; jj split)
+diffbandit -b                         # ignore whitespace differences (toggle live with gzw)
 diffbandit merge path/to/file.rs      # open 3-way merge for a conflicted repo file
 diffbandit merge BASE LOCAL REMOTE [OUT] # standalone 3-way merge (git mergetool / jj)
 diffbandit pager [--dark|--light]     # ANSI + Kitty ribbon pager (stdin / Lazygit)

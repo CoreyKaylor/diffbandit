@@ -36,6 +36,12 @@ pub enum UndoTarget {
         op_before: String,
         op_after: String,
     },
+    /// A Mercurial in-memory commit-selection toggle.
+    HgFileSelect {
+        path: String,
+        before: bool,
+        after: bool,
+    },
 }
 
 /// One undoable action recorded by DiffBandit.
@@ -51,7 +57,8 @@ impl UndoEntry {
             UndoTarget::WorktreeFile { path, .. }
             | UndoTarget::GitIndexBlob { path, .. }
             | UndoTarget::GitBoth { path, .. }
-            | UndoTarget::JjOp { path, .. } => path,
+            | UndoTarget::JjOp { path, .. }
+            | UndoTarget::HgFileSelect { path, .. } => path,
         }
     }
 }

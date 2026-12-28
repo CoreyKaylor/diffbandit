@@ -575,6 +575,209 @@ DbStructuredResult *db_project_structured(
 
 void db_structured_result_free(DbStructuredResult *result);
 
+/* --- Binary Detection & Hex Dump (ABI v4) --- */
+
+typedef struct {
+    uint32_t bytes_per_row; /* 0 = default 16 */
+    uint64_t max_bytes;     /* 0 = unlimited; UINT64_MAX = default 65536 */
+    uint64_t total_bytes;   /* 0 = use len */
+    uint8_t  show_ascii;
+    uint8_t  show_offsets;
+    uint8_t  _pad[6];
+} DbHexOptions;
+
+typedef struct {
+    const DbSlice *lines;
+    size_t         lines_len;
+    const DbSlice *display_numbers;
+    size_t         display_numbers_len;
+    const uint8_t *text_ptr;
+    size_t         text_len;
+    uint32_t       display_number_width;
+    uint8_t        truncated;
+    uint8_t        _pad[3];
+    uint64_t       total_bytes;
+    uint64_t       visible_bytes;
+} DbHexDumpResult;
+
+bool db_is_binary(const uint8_t *ptr, size_t len);
+
+DbHexDumpResult *db_hex_dump(
+    const uint8_t *ptr,
+    size_t len,
+    const DbHexOptions *opts
+);
+
+void db_hex_dump_free(DbHexDumpResult *result);
+
+/* --- Recursive Folder Comparison (ABI v4) --- */
+
+typedef struct {
+    const DbSlice *include;
+    size_t         include_len;
+    const DbSlice *exclude;
+    size_t         exclude_len;
+    uint8_t        compare_contents;
+    uint8_t        _pad[7];
+} DbFolderOptions;
+
+typedef struct {
+    uint8_t  present;
+    uint8_t  has_error;
+    uint8_t  has_link_target;
+    uint8_t  _pad;
+    uint32_t kind;         /* 0=file, 1=directory, 2=link, 3=other */
+    uint64_t size;
+    int64_t  mtime_secs;
+    uint32_t mtime_nanos;
+    uint32_t _pad2;
+    DbSlice  path;
+    DbSlice  link_target;
+    DbSlice  error;
+} DbFolderSide;
+
+typedef struct {
+    DbSlice      rel;
+    DbSlice      name;
+    DbSlice      parent;
+    uint32_t     depth;
+    uint32_t     kind;
+    uint32_t     direct_status; /* 0=same, 1=pending, 2=different, 3=type_mismatch, 4=left_only, 5=right_only, 6=error */
+    uint32_t     status;
+    uint32_t     diff_count;
+    uint32_t     pending_count;
+    uint32_t     child_count;
+    uint8_t      sibling_last;
+    uint8_t      _pad[3];
+    DbFolderSide left;
+    DbFolderSide right;
+} DbFolderRow;
+
+typedef struct {
+    const DbFolderRow *rows;
+    size_t             rows_len;
+    uint64_t           left_file_count;
+    uint64_t           right_file_count;
+    DbSlice            error;
+    uint8_t            ok;
+    uint8_t            _pad[7];
+} DbFolderResult;
+
+DbFolderResult *db_folder_compare(
+    const uint8_t *left_ptr,
+    size_t left_len,
+    const uint8_t *right_ptr,
+    size_t right_len,
+    const DbFolderOptions *opts
+);
+
+void db_folder_result_free(DbFolderResult *result);
+
+/* --- Unchanged-Line Fold Computation (ABI v4) --- */
+
+typedef struct {
+    uint32_t id;
+    uint32_t left_start;
+    uint32_t left_end;
+    uint32_t right_start;
+    uint32_t right_end;
+    uint32_t count;
+} DbFoldPair;
+
+typedef struct {
+    const DbFoldPair *pairs;
+    size_t            len;
+} DbFoldPairsResult;
+
+typedef struct {
+    uint32_t id;
+    uint32_t local_start;
+    uint32_t local_end;
+    uint32_t result_start;
+    uint32_t result_end;
+    uint32_t remote_start;
+    uint32_t remote_end;
+    uint32_t count;
+} DbFoldTriple;
+
+typedef struct {
+    const DbFoldTriple *triples;
+    size_t              len;
+} DbFoldTriplesResult;
+
+DbFoldPairsResult *db_compute_fold_pairs(
+    const DbSimpleHunk *hunks,
+    size_t hunks_len,
+    uint32_t left_count,
+    uint32_t right_count,
+    uint32_t context,
+    uint32_t min_lines
+);
+
+void db_fold_pairs_result_free(DbFoldPairsResult *result);
+
+DbFoldTriplesResult *db_compute_fold_triples(
+    const DbSimpleHunk *left_hunks,
+    size_t left_hunks_len,
+    const DbSimpleHunk *right_hunks,
+    size_t right_hunks_len,
+    uint32_t local_count,
+    uint32_t result_count,
+    uint32_t remote_count,
+    uint32_t context,
+    uint32_t min_lines
+);
+
+void db_fold_triples_result_free(DbFoldTriplesResult *result);
+
+/* --- Unified Diff Parser (ABI v4) --- */
+
+typedef struct {
+    uint32_t left_start;
+    uint32_t left_count;
+    uint32_t right_start;
+    uint32_t right_count;
+    DbSlice  heading;
+    uint32_t left_lines_offset;
+    uint32_t left_lines_len;
+    uint32_t right_lines_offset;
+    uint32_t right_lines_len;
+    uint8_t  left_eol;
+    uint8_t  right_eol;
+    uint8_t  _pad[2];
+} DbUnifiedHunk;
+
+typedef struct {
+    uint32_t kind;   /* 0=preamble, 1=file, 2=raw_file */
+    uint32_t status; /* 0=modified, 1=added, 2=deleted, 3=renamed, 4=copied */
+    DbSlice  old_path;
+    DbSlice  new_path;
+    DbSlice  old_mode;
+    DbSlice  new_mode;
+    DbSlice  binary_notice;
+    uint32_t lines_offset;
+    uint32_t lines_len;
+    uint32_t hunks_offset;
+    uint32_t hunks_len;
+    uint8_t  binary;
+    uint8_t  has_similarity;
+    uint8_t  similarity;
+    uint8_t  _pad;
+} DbUnifiedBlock;
+
+typedef struct {
+    const DbUnifiedBlock *blocks;
+    size_t                blocks_len;
+    const DbUnifiedHunk  *hunks;
+    size_t                hunks_len;
+    const DbSlice        *lines;
+    size_t                lines_len;
+} DbUnifiedResult;
+
+DbUnifiedResult *db_parse_unified_diff(const uint8_t *ptr, size_t len);
+
+void db_unified_result_free(DbUnifiedResult *result);
+
 #ifdef __cplusplus
 }
 #endif
