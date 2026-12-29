@@ -4,6 +4,7 @@ mod app;
 mod branches_view;
 mod cell_render;
 mod cli;
+mod completions;
 mod detect;
 mod folder_view;
 mod fuzzy;
@@ -90,6 +91,8 @@ fn main() {
             std::process::exit(pager::run_cli(pager::PagerMode::Pager, &raw_args[1..]));
         } else if first == "ext-diff" {
             std::process::exit(pager::run_cli(pager::PagerMode::ExtDiff, &raw_args[1..]));
+        } else if first == "completions" {
+            std::process::exit(completions::run_cli(&raw_args[1..]));
         }
     }
 

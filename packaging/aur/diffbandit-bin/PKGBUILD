@@ -33,4 +33,10 @@ package() {
   install -Dm644 include/diffbandit.h "${pkgdir}/usr/include/diffbandit.h"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  if [ -d completions ]; then
+    install -Dm644 completions/diffbandit.fish "${pkgdir}/usr/share/fish/vendor_completions.d/diffbandit.fish"
+    install -Dm644 completions/_diffbandit "${pkgdir}/usr/share/zsh/site-functions/_diffbandit"
+    install -Dm644 completions/diffbandit.bash "${pkgdir}/usr/share/bash-completion/completions/diffbandit"
+    install -Dm644 completions/diffbandit.usage.kdl "${pkgdir}/usr/share/diffbandit/diffbandit.usage.kdl"
+  fi
 }

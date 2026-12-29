@@ -1,0 +1,398 @@
+// usage.jdx.dev CLI specification for diffbandit
+// Generate shell completions with:
+//   usage generate completion fish diffbandit --usage-cmd "diffbandit completions usage"
+//   usage generate completion zsh  diffbandit --usage-cmd "diffbandit completions usage"
+//   usage generate completion bash diffbandit --usage-cmd "diffbandit completions usage"
+
+name diffbandit
+bin diffbandit
+about "Interactive terminal diff, 3-way merge, and Git/Jujutsu/Mercurial workbench"
+repository "https://github.com/CoreyKaylor/diffbandit"
+
+flag --staged help="Show staged changes only"
+flag --cached help="Show staged changes only (alias for --staged)"
+flag --direct help="Compare directly against BASE instead of merge-base"
+flag --renderer help="Connector renderer mode" {
+    arg <MODE> {
+        choices auto kitty cells
+    }
+}
+flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+flag --p3 help="Force Display P3 Kitty image colorspace"
+flag --srgb help="Force sRGB Kitty image colorspace"
+flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+    arg <WxH>
+}
+flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+flag --condensed help="Start in condensed view (alias for --fold)"
+flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+    arg <N>
+}
+flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+flag "-h --help" help="Show help message"
+flag "-V --version" help="Show version"
+
+arg "[REV_OR_RANGE]" help="Revision, A..B, or A...B range to compare"
+arg "[REV2]" help="Optional second revision for direct comparison"
+
+complete rev_or_range run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
+complete rev2 run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
+
+cmd compare help="Compare working tree against merge-base (or BASE)" {
+    flag --direct help="Compare directly against BASE instead of merge-base"
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg "[BASE]" help="Base revision or branch to compare against"
+    complete base run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
+}
+
+cmd show help="Review a single commit" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg "[REV]" help="Commit or revision to review (default: HEAD)"
+    complete rev run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; git log -n 20 --format='%h' 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
+}
+
+cmd log help="Open commit/change graph browser" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+}
+
+cmd pr help="Open GitHub PR browser or review a specific pull request (via gh)" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg "[NUMBER]" help="Pull request number to review directly"
+}
+
+cmd reflog help="Open Git reflog time machine" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+}
+
+cmd ops help="Open Jujutsu operation log (time machine)" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+}
+
+cmd diff help="Compare two files or folders directly (no repo needed)" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg <LEFT> help="Left file or directory"
+    arg <RIGHT> help="Right file or directory"
+    complete left type=path
+    complete right type=path
+}
+
+cmd folder help="Compare two folders recursively" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg <LEFT> help="Left directory"
+    arg <RIGHT> help="Right directory"
+    complete left type=dir
+    complete right type=dir
+}
+
+cmd edit help="Editable file/folder diff (right side editable; jj split)" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg <LEFT> help="Left file or directory (read-only)"
+    arg <RIGHT> help="Right file or directory (editable)"
+    complete left type=path
+    complete right type=path
+}
+
+cmd merge help="Open 3-way merge for a conflicted repo file or explicit files" {
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg <FILE_OR_BASE> help="Conflicted repo file, or base file for 3-way merge"
+    arg "[LOCAL]" help="Local (ours) file for 3-way merge"
+    arg "[REMOTE]" help="Remote (theirs) file for 3-way merge"
+    arg "[OUTPUT]" help="Output file path (defaults to LOCAL)"
+    complete file_or_base type=path
+    complete local type=path
+    complete remote type=path
+    complete output type=path
+}
+
+cmd pager help="ANSI + Kitty ribbon pager for Lazygit / git diff (reads stdin)" {
+    flag --dark help="Use dark color palette"
+    flag --light help="Use light color palette"
+    flag "-w --width" help="Output width in columns" {
+        arg <N>
+    }
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --kitty help="Force Kitty Graphics Bezier ribbons"
+    flag --cells help="Force Unicode cell connectors"
+    flag "-U --context" help="Unchanged context lines around hunks" default="3" {
+        arg <N>
+    }
+    flag --full help="Show full file without folding unchanged lines"
+    flag --smart help="Force structured and lockfile Smart Diff"
+    flag --no-smart help="Disable structured and lockfile Smart Diff"
+    flag --moves help="Enable within-file moved-block detection"
+    flag --no-moves help="Disable within-file moved-block detection"
+    flag --syntax help="Enable syntax highlighting"
+    flag --no-syntax help="Disable syntax highlighting"
+    flag --color help="Control ANSI color output" default="always" {
+        arg <WHEN> {
+            choices always auto never
+        }
+    }
+    flag --no-color help="Disable ANSI colors"
+    flag --tab-width help="Tab expansion width" default="4" {
+        arg <N>
+    }
+    flag --tabs help="Tab expansion width (alias for --tab-width)" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace differences"
+    flag --paging help="Delta compatibility flag (always non-paging)" {
+        arg <MODE> {
+            choices never
+        }
+    }
+    flag --side-by-side help="Delta compatibility flag (always side-by-side)"
+    flag --compact help="Compact output compatibility flag"
+    flag "-h --help" help="Show help message"
+}
+
+cmd ext-diff help="GIT_EXTERNAL_DIFF renderer for Lazygit / git diff" {
+    flag --dark help="Use dark color palette"
+    flag --light help="Use light color palette"
+    flag "-w --width" help="Output width in columns" {
+        arg <N>
+    }
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --kitty help="Force Kitty Graphics Bezier ribbons"
+    flag --cells help="Force Unicode cell connectors"
+    flag "-U --context" help="Unchanged context lines around hunks" default="3" {
+        arg <N>
+    }
+    flag --full help="Show full file without folding unchanged lines"
+    flag --smart help="Force structured and lockfile Smart Diff"
+    flag --no-smart help="Disable structured and lockfile Smart Diff"
+    flag --moves help="Enable within-file moved-block detection"
+    flag --no-moves help="Disable within-file moved-block detection"
+    flag --syntax help="Enable syntax highlighting"
+    flag --no-syntax help="Disable syntax highlighting"
+    flag --color help="Control ANSI color output" default="always" {
+        arg <WHEN> {
+            choices always auto never
+        }
+    }
+    flag --no-color help="Disable ANSI colors"
+    flag --tab-width help="Tab expansion width" default="4" {
+        arg <N>
+    }
+    flag --tabs help="Tab expansion width (alias for --tab-width)" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace differences"
+    flag --paging help="Delta compatibility flag (always non-paging)" {
+        arg <MODE> {
+            choices never
+        }
+    }
+    flag --side-by-side help="Delta compatibility flag (always side-by-side)"
+    flag --compact help="Compact output compatibility flag"
+    flag "-h --help" help="Show help message"
+    arg "[ARGS]..." help="Left/right files or 7-argument GIT_EXTERNAL_DIFF tuple"
+    complete args type=path
+}
+
+cmd completions help="Print shell completion script or usage.jdx.dev KDL spec" {
+    flag "-h --help" help="Show help message"
+    arg <TARGET> help="Shell completion script or usage KDL spec to print" {
+        choices fish bash zsh usage
+    }
+}

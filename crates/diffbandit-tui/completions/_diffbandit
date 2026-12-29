@@ -1,0 +1,175 @@
+#compdef diffbandit
+# Zsh shell completions for diffbandit
+# Install:
+#   diffbandit completions zsh > "${fpath[1]}/_diffbandit"
+#
+# Or with usage (https://usage.jdx.dev/):
+#   usage generate completion zsh diffbandit --usage-cmd "diffbandit completions usage" > "${fpath[1]}/_diffbandit"
+
+_diffbandit_vcs_revs() {
+  local -a revs
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    revs=(${(f)"$(git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null)"})
+    revs+=(HEAD)
+  elif [[ -d .jj ]] && (( $+commands[jj] )); then
+    revs=(${(f)"$(jj bookmark list -T 'name ++ "\n"' 2>/dev/null)"})
+  elif [[ -d .hg ]] && (( $+commands[hg] )); then
+    revs=(${(f)"$(hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null)"})
+  fi
+  _describe -t revisions 'revision' revs
+}
+
+_diffbandit_conflicted_files() {
+  local -a conflicts
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    conflicts=(${(f)"$(git diff --name-only --diff-filter=U 2>/dev/null)"})
+  elif [[ -d .jj ]] && (( $+commands[jj] )); then
+    conflicts=(${(f)"$(jj resolve --list 2>/dev/null | awk '{print $1}')"})
+  fi
+  if (( ${#conflicts} > 0 )); then
+    _describe -t conflicts 'conflicted file' conflicts
+  fi
+  _files
+}
+
+_diffbandit() {
+  local curcontext="$curcontext" state line
+  typeset -A opt_args
+
+  local -a tui_opts
+  tui_opts=(
+    '--renderer=[Connector renderer mode]:mode:(auto kitty cells)'
+    '--cells[Force Unicode cell connectors, rails, wedges & half-block minimaps]'
+    '--kitty[Force Kitty Graphics protocol bezier ribbons & pixel minimaps]'
+    '--cell-wedges[Use Powerline cell-fill diagonal wedges in cell mode]'
+    '--p3[Force Display P3 Kitty image colorspace]'
+    '--srgb[Force sRGB Kitty image colorspace]'
+    '--cell-px=[Override measured terminal cell pixel size (e.g. 18x36)]:WxH:'
+    '--fold[Start in condensed view (fold unchanged lines outside hunks)]'
+    '--condensed[Start in condensed view (alias for --fold)]'
+    '(-U --fold-context)'{-U,--fold-context}'=[Start folded with N context lines around each hunk]:lines:'
+    '(-b --ignore-whitespace)'{-b,--ignore-whitespace}'[Ignore whitespace-only differences]'
+    '(-h --help)'{-h,--help}'[Show help message]'
+  )
+
+  local -a pager_opts
+  pager_opts=(
+    '--dark[Use dark color palette]'
+    '--light[Use light color palette]'
+    '(-w --width)'{-w,--width}'=[Output width in columns]:columns:'
+    '--renderer=[Connector renderer mode]:mode:(auto kitty cells)'
+    '--kitty[Force Kitty Graphics bezier ribbons]'
+    '--cells[Force Unicode cell connectors]'
+    '(-U --context)'{-U,--context}'=[Unchanged context lines around hunks]:lines:'
+    '--full[Show full file without folding unchanged lines]'
+    '--smart[Force structured & lockfile Smart Diff]'
+    '--no-smart[Disable structured & lockfile Smart Diff]'
+    '--moves[Enable within-file moved-block detection]'
+    '--no-moves[Disable within-file moved-block detection]'
+    '--syntax[Enable syntax highlighting]'
+    '--no-syntax[Disable syntax highlighting]'
+    '--color=[Control ANSI color output]:when:(always auto never)'
+    '--no-color[Disable ANSI colors]'
+    '--tab-width=[Tab expansion width]:width:'
+    '--tabs=[Tab expansion width]:width:'
+    '(-b --ignore-whitespace)'{-b,--ignore-whitespace}'[Ignore whitespace differences]'
+    '--paging=[Delta compatibility flag (always non-paging)]:mode:(never)'
+    '--side-by-side[Delta compatibility flag (always side-by-side)]'
+    '--compact[Compact output compatibility flag]'
+    '(-h --help)'{-h,--help}'[Show help message]'
+  )
+
+  local -a subcommands
+  subcommands=(
+    'compare:Compare working tree against merge-base (or BASE)'
+    'show:Review a single commit'
+    'log:Open commit/change graph browser'
+    'pr:Open GitHub PR browser or review PR #NUMBER (via gh)'
+    'reflog:Open Git reflog time machine'
+    'ops:Open Jujutsu operation log (time machine)'
+    'diff:Compare two files or folders directly (no repo needed)'
+    'folder:Compare two folders recursively'
+    'edit:Editable file/folder diff (right side editable; jj split)'
+    'merge:Open 3-way merge for a conflicted file or explicit files'
+    'pager:ANSI + Kitty ribbon pager for Lazygit / git diff (stdin)'
+    'ext-diff:GIT_EXTERNAL_DIFF renderer for Lazygit / git diff'
+    'completions:Print shell completion script or usage.jdx.dev KDL spec'
+  )
+
+  _arguments -C \
+    '--staged[Staged changes only]' \
+    '--cached[Staged changes only (alias for --staged)]' \
+    '--direct[Compare directly with BASE instead of merge-base]' \
+    '(-V --version)'{-V,--version}'[Show version]' \
+    "${tui_opts[@]}" \
+    '1:command or revision:->cmd_or_rev' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd_or_rev)
+      _describe -t commands 'diffbandit command' subcommands
+      _diffbandit_vcs_revs
+      ;;
+    args)
+      case "$line[1]" in
+        compare)
+          _arguments \
+            '--direct[Compare directly with BASE instead of merge-base]' \
+            "${tui_opts[@]}" \
+            '1::base revision:_diffbandit_vcs_revs'
+          ;;
+        show)
+          _arguments \
+            "${tui_opts[@]}" \
+            '1::revision:_diffbandit_vcs_revs'
+          ;;
+        log|reflog|ops)
+          _arguments "${tui_opts[@]}"
+          ;;
+        pr)
+          _arguments \
+            "${tui_opts[@]}" \
+            '1::PR number:'
+          ;;
+        diff|edit)
+          _arguments \
+            "${tui_opts[@]}" \
+            '1:left path:_files' \
+            '2:right path:_files'
+          ;;
+        folder)
+          _arguments \
+            "${tui_opts[@]}" \
+            '1:left directory:_files -/' \
+            '2:right directory:_files -/'
+          ;;
+        merge)
+          _arguments \
+            "${tui_opts[@]}" \
+            '1:conflicted file or base:_diffbandit_conflicted_files' \
+            '2::local file:_files' \
+            '3::remote file:_files' \
+            '4::output file:_files'
+          ;;
+        pager)
+          _arguments "${pager_opts[@]}"
+          ;;
+        ext-diff)
+          _arguments \
+            "${pager_opts[@]}" \
+            '*:path:_files'
+          ;;
+        completions)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Show help message]' \
+            '1:target:((fish:"Fish shell completion script" bash:"Bash shell completion script" zsh:"Zsh shell completion script" usage:"usage.jdx.dev KDL specification"))'
+          ;;
+        *)
+          _diffbandit_vcs_revs
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_diffbandit "$@"

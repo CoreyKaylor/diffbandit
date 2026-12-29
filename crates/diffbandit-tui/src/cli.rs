@@ -117,6 +117,7 @@ USAGE:
   diffbandit merge <B> <L> <R> [OUT]   3-way merge files (git mergetool / jj merge-editor)
   diffbandit pager [OPTIONS]           ANSI + Kitty ribbon pager for Lazygit / git diff (stdin)
   diffbandit ext-diff [OPTIONS] ...    GIT_EXTERNAL_DIFF renderer for Lazygit / git diff
+  diffbandit completions <TARGET>      Print shell completions (fish, bash, zsh, usage)
 
 OPTIONS:
   --renderer MODE    Connector renderer: auto (default), kitty, or cells
@@ -161,6 +162,29 @@ KEYS (matching diffbandit.nvim):
 "
 }
 
+fn parse_renderer_mode(val: &str) -> Result<RendererMode, String> {
+    match val {
+        "auto" => Ok(RendererMode::Auto),
+        "kitty" => Ok(RendererMode::Kitty),
+        "cells" => Ok(RendererMode::Cells),
+        other => Err(format!(
+            "invalid --renderer value {other:?} (expected auto, kitty, or cells)"
+        )),
+    }
+}
+
+fn parse_cell_px(val: &str) -> Result<CellSize, String> {
+    let (w, h) = val
+        .split_once('x')
+        .ok_or_else(|| format!("invalid --cell-px value: {val}"))?;
+    let cw: u32 = w.parse().map_err(|_| format!("invalid width: {w}"))?;
+    let ch: u32 = h.parse().map_err(|_| format!("invalid height: {h}"))?;
+    if cw == 0 || ch == 0 {
+        return Err("--cell-px dimensions must be > 0".to_string());
+    }
+    Ok(CellSize::new(cw, ch))
+}
+
 pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
     let mut cli = CliArgs::default();
     let mut positional: Vec<String> = Vec::new();
@@ -187,16 +211,11 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 let val = it
                     .next()
                     .ok_or_else(|| "--renderer requires auto, kitty, or cells".to_string())?;
-                cli.renderer = match val.as_str() {
-                    "auto" => RendererMode::Auto,
-                    "kitty" => RendererMode::Kitty,
-                    "cells" => RendererMode::Cells,
-                    other => {
-                        return Err(format!(
-                            "invalid --renderer value {other:?} (expected auto, kitty, or cells)"
-                        ));
-                    }
-                };
+                cli.renderer = parse_renderer_mode(&val)?;
+            }
+            other if other.starts_with("--renderer=") => {
+                let val = &other["--renderer=".len()..];
+                cli.renderer = parse_renderer_mode(val)?;
             }
             "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
@@ -212,19 +231,23 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 cli.fold_context = ctx;
                 cli.fold_unchanged = true;
             }
+            other if other.starts_with("--fold-context=") => {
+                let val = &other["--fold-context=".len()..];
+                let ctx: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --fold-context value: {val}"))?;
+                cli.fold_context = ctx;
+                cli.fold_unchanged = true;
+            }
             "--cell-px" => {
                 let val = it
                     .next()
                     .ok_or_else(|| "--cell-px requires WxH (e.g. 18x36)".to_string())?;
-                let (w, h) = val
-                    .split_once('x')
-                    .ok_or_else(|| format!("invalid --cell-px value: {val}"))?;
-                let cw: u32 = w.parse().map_err(|_| format!("invalid width: {w}"))?;
-                let ch: u32 = h.parse().map_err(|_| format!("invalid height: {h}"))?;
-                if cw == 0 || ch == 0 {
-                    return Err("--cell-px dimensions must be > 0".to_string());
-                }
-                cli.cell_px = Some(CellSize::new(cw, ch));
+                cli.cell_px = Some(parse_cell_px(&val)?);
+            }
+            other if other.starts_with("--cell-px=") => {
+                let val = &other["--cell-px=".len()..];
+                cli.cell_px = Some(parse_cell_px(val)?);
             }
             "--" => {
                 positional.extend(it);

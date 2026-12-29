@@ -30,6 +30,9 @@ class Diffbandit < Formula
     bin.install "diffbandit"
     lib.install Dir["libdiffbandit_ffi.*"]
     include.install "include/diffbandit.h"
+    fish_completion.install "completions/diffbandit.fish" if File.exist?("completions/diffbandit.fish")
+    zsh_completion.install "completions/_diffbandit" if File.exist?("completions/_diffbandit")
+    bash_completion.install "completions/diffbandit.bash" => "diffbandit" if File.exist?("completions/diffbandit.bash")
   end
 
   test do

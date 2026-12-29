@@ -191,6 +191,35 @@ ln -sf ~/.cargo/bin/diffbandit ~/.local/bin/git-diffbandit
 
 The release build also produces `target/release/libdiffbandit_ffi.{so,dylib,dll}` for consumption by [`diffbandit.nvim`](https://github.com/CoreyKaylor/diffbandit.nvim) and other FFI hosts.
 
+### Shell Completions
+
+Homebrew and Arch Linux packages install Fish, Zsh, and Bash completions automatically. You can also generate native completion scripts (with dynamic Git/Jujutsu/Mercurial revision completion) or a [`usage`](https://usage.jdx.dev/) KDL spec directly from the binary:
+
+```sh
+# Fish
+diffbandit completions fish > ~/.config/fish/completions/diffbandit.fish
+
+# Zsh (ensure the directory is in your $fpath)
+diffbandit completions zsh > "${fpath[1]}/_diffbandit"
+
+# Bash
+mkdir -p ~/.local/share/bash-completion/completions
+diffbandit completions bash > ~/.local/share/bash-completion/completions/diffbandit
+```
+
+#### With [`usage`](https://usage.jdx.dev/) (Fish, Zsh, Bash, PowerShell, Nushell)
+
+```sh
+# Fish
+usage generate completion fish diffbandit --usage-cmd "diffbandit completions usage" --install
+
+# Zsh / Bash / PowerShell / Nushell
+usage generate completion zsh diffbandit --usage-cmd "diffbandit completions usage" --install
+usage generate completion bash diffbandit --usage-cmd "diffbandit completions usage" --install
+usage generate completion powershell diffbandit --usage-cmd "diffbandit completions usage" --install
+usage generate completion nu diffbandit --usage-cmd "diffbandit completions usage" --install
+```
+
 ## Quick Start & CLI Usage
 
 Arguments mirror `git diff` and `diffbandit.nvim`'s launcher:
@@ -214,6 +243,7 @@ diffbandit merge path/to/file.rs      # open 3-way merge for a conflicted repo f
 diffbandit merge BASE LOCAL REMOTE [OUT] # standalone 3-way merge (git mergetool / jj)
 diffbandit pager [--dark|--light]     # ANSI + Kitty ribbon pager (stdin / Lazygit)
 diffbandit ext-diff [OPTIONS] ...     # GIT_EXTERNAL_DIFF renderer (Lazygit extDiff)
+diffbandit completions <TARGET>       # print shell completions (fish, bash, zsh, usage)
 ```
 
 ### Lazygit Diff Renderer

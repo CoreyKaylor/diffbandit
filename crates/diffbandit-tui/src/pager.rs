@@ -246,6 +246,29 @@ pub fn parse_pager_args(mode: PagerMode, args: &[String]) -> Result<PagerOptions
                 opts.tab_width = v;
                 i += 2;
             }
+            "--renderer" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--renderer requires auto, kitty, or cells".to_string())?;
+                opts.renderer = match raw.as_str() {
+                    "auto" => RendererMode::Auto,
+                    "kitty" => RendererMode::Kitty,
+                    "cells" => RendererMode::Cells,
+                    v => return Err(format!("invalid --renderer value: {v}")),
+                };
+                i += 2;
+            }
+            "--color" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--color requires always, auto, or never".to_string())?;
+                opts.color = match raw.as_str() {
+                    "never" => false,
+                    "always" | "auto" => true,
+                    v => return Err(format!("invalid --color value: {v}")),
+                };
+                i += 2;
+            }
             _ if a.starts_with("--renderer=") => {
                 let v = &a["--renderer=".len()..];
                 opts.renderer = match v {

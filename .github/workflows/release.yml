@@ -103,10 +103,11 @@ jobs:
 
             # Full TUI + FFI bundle
             BUNDLE="diffbandit-${TAG}-${TARGET}"
-            mkdir -p "stage/${BUNDLE}/include"
+            mkdir -p "stage/${BUNDLE}/include" "stage/${BUNDLE}/completions"
             cp "${OUT}/${{ matrix.bin_name }}" "stage/${BUNDLE}/"
             cp "${OUT}/${{ matrix.lib_name }}" "stage/${BUNDLE}/"
             cp crates/diffbandit-ffi/include/diffbandit.h "stage/${BUNDLE}/include/"
+            cp crates/diffbandit-tui/completions/* "stage/${BUNDLE}/completions/"
             cp LICENSE README.md "stage/${BUNDLE}/"
             chmod +x "stage/${BUNDLE}/${{ matrix.bin_name }}"
             tar -C stage -czf "dist/${BUNDLE}.tar.gz" "${BUNDLE}"
@@ -135,9 +136,11 @@ jobs:
           # Full TUI + FFI bundle
           $Bundle = "diffbandit-$Tag-$Target"
           New-Item -ItemType Directory -Force -Path "stage/$Bundle/include" | Out-Null
+          New-Item -ItemType Directory -Force -Path "stage/$Bundle/completions" | Out-Null
           Copy-Item "$Out/${{ matrix.bin_name }}" "stage/$Bundle/"
           Copy-Item "$Out/${{ matrix.lib_name }}" "stage/$Bundle/"
           Copy-Item "crates/diffbandit-ffi/include/diffbandit.h" "stage/$Bundle/include/"
+          Copy-Item "crates/diffbandit-tui/completions/*" "stage/$Bundle/completions/"
           Copy-Item "LICENSE", "README.md" "stage/$Bundle/"
           Compress-Archive -Path "stage/$Bundle" -DestinationPath "dist/$Bundle.zip"
 

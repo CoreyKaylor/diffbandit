@@ -77,6 +77,9 @@ class Diffbandit < Formula
     bin.install "diffbandit"
     lib.install Dir["libdiffbandit_ffi.*"]
     include.install "include/diffbandit.h"
+    fish_completion.install "completions/diffbandit.fish" if File.exist?("completions/diffbandit.fish")
+    zsh_completion.install "completions/_diffbandit" if File.exist?("completions/_diffbandit")
+    bash_completion.install "completions/diffbandit.bash" => "diffbandit" if File.exist?("completions/diffbandit.bash")
   end
 
   test do
@@ -121,6 +124,12 @@ package() {
   install -Dm644 include/diffbandit.h "\${pkgdir}/usr/include/diffbandit.h"
   install -Dm644 LICENSE "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
   install -Dm644 README.md "\${pkgdir}/usr/share/doc/\${pkgname}/README.md"
+  if [ -d completions ]; then
+    install -Dm644 completions/diffbandit.fish "\${pkgdir}/usr/share/fish/vendor_completions.d/diffbandit.fish"
+    install -Dm644 completions/_diffbandit "\${pkgdir}/usr/share/zsh/site-functions/_diffbandit"
+    install -Dm644 completions/diffbandit.bash "\${pkgdir}/usr/share/bash-completion/completions/diffbandit"
+    install -Dm644 completions/diffbandit.usage.kdl "\${pkgdir}/usr/share/diffbandit/diffbandit.usage.kdl"
+  fi
 }
 EOF
 
