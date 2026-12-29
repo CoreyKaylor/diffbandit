@@ -49,6 +49,9 @@ _diffbandit() {
     '--condensed[Start in condensed view (alias for --fold)]'
     '(-U --fold-context)'{-U,--fold-context}'=[Start folded with N context lines around each hunk]:lines:'
     '(-b --ignore-whitespace)'{-b,--ignore-whitespace}'[Ignore whitespace-only differences]'
+    '--review-stdout[Print exported local review comments to stdout on exit]'
+    '--review-out=[Default output file for local review comment export]:file:_files'
+    '--review-format=[Export format for local review comments]:format:(markdown compact json)'
     '(-h --help)'{-h,--help}'[Show help message]'
   )
 
@@ -81,6 +84,7 @@ _diffbandit() {
 
   local -a subcommands
   subcommands=(
+    'review:Review local changes & export comments for agents'
     'compare:Compare working tree against merge-base (or BASE)'
     'show:Review a single commit'
     'log:Open commit/change graph browser'
@@ -112,7 +116,7 @@ _diffbandit() {
       ;;
     args)
       case "$line[1]" in
-        compare)
+        review|compare)
           _arguments \
             '--direct[Compare directly with BASE instead of merge-base]' \
             "${tui_opts[@]}" \

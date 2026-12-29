@@ -15,13 +15,13 @@ function __diffbandit_subcommand
             continue
         end
         switch $tok
-            case --renderer --cell-px --fold-context -U -w --width --context --tab-width --tabs --color --paging
+            case --renderer --cell-px --fold-context -U --review-out --review-format -w --width --context --tab-width --tabs --color --paging
                 set skip_next 1
             case --
                 return
             case '-*'
                 continue
-            case compare show log pr reflog ops diff folder edit merge pager ext-diff completions
+            case review compare show log pr reflog ops diff folder edit merge pager ext-diff completions
                 echo $tok
                 return
             case '*'
@@ -98,10 +98,17 @@ function __diffbandit_color_modes
     printf 'never\tDisable ANSI colors\n'
 end
 
+function __diffbandit_review_formats
+    printf 'markdown\tRich Markdown with quoted code snippets\n'
+    printf 'compact\tConcise one-line-per-comment Markdown\n'
+    printf 'json\tStructured JSON payload\n'
+end
+
 # Disable file completions by default; subcommands re-enable as appropriate
 complete -c diffbandit -f
 
 # Subcommands
+complete -c diffbandit -n __diffbandit_needs_command -a review -d "Review local changes & export comments for agents"
 complete -c diffbandit -n __diffbandit_needs_command -a compare -d "Compare working tree against merge-base (or BASE)"
 complete -c diffbandit -n __diffbandit_needs_command -a show -d "Review a single commit"
 complete -c diffbandit -n __diffbandit_needs_command -a log -d "Open commit/change graph browser"
@@ -123,7 +130,7 @@ complete -c diffbandit -n __diffbandit_needs_command -s V -l version -d "Show ve
 complete -c diffbandit -n __diffbandit_needs_command -a "(__diffbandit_vcs_range_revs)"
 
 # TUI options (top-level and TUI subcommands)
-set -l __diffbandit_tui_cond "__diffbandit_needs_command; or __diffbandit_using_command compare show log pr reflog ops diff folder edit merge"
+set -l __diffbandit_tui_cond "__diffbandit_needs_command; or __diffbandit_using_command review compare show log pr reflog ops diff folder edit merge"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l renderer -x -a "(__diffbandit_renderer_modes)" -d "Connector renderer mode"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l cells -d "Force Unicode cell connectors, rails, wedges & half-block minimaps"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l kitty -d "Force Kitty Graphics protocol bezier ribbons & pixel minimaps"
@@ -135,9 +142,14 @@ complete -c diffbandit -n "$__diffbandit_tui_cond" -l fold -d "Start in condense
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l condensed -d "Start in condensed view (alias for --fold)"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -s U -l fold-context -x -d "Start folded with N context lines around each hunk (default 3)"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -s b -l ignore-whitespace -d "Ignore whitespace-only differences"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l review-stdout -d "Print exported local review comments to stdout on exit"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l review-out -r -F -d "Default output file for local review comment export"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l review-format -x -a "(__diffbandit_review_formats)" -d "Export format for local review comments"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -s h -l help -d "Show help message"
 
 # Subcommand-specific options and arguments
+complete -c diffbandit -n "__diffbandit_using_command review" -l direct -d "Compare directly with BASE instead of merge-base"
+complete -c diffbandit -n "__diffbandit_using_command review" -a "(__diffbandit_vcs_revs)"
 complete -c diffbandit -n "__diffbandit_using_command compare" -l direct -d "Compare directly with BASE instead of merge-base"
 complete -c diffbandit -n "__diffbandit_using_command compare" -a "(__diffbandit_vcs_revs)"
 

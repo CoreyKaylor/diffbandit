@@ -40,8 +40,8 @@ _diffbandit() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-    local subcommands="compare show log pr reflog ops diff folder edit merge pager ext-diff completions"
-    local tui_opts="--renderer --cells --kitty --cell-wedges --p3 --srgb --cell-px --fold --condensed --fold-context -U -b --ignore-whitespace -h --help"
+    local subcommands="review compare show log pr reflog ops diff folder edit merge pager ext-diff completions"
+    local tui_opts="--renderer --cells --kitty --cell-wedges --p3 --srgb --cell-px --fold --condensed --fold-context -U -b --ignore-whitespace --review-stdout --review-out --review-format -h --help"
     local top_opts="--staged --cached --direct -V --version $tui_opts"
     local pager_opts="--dark --light -w --width --renderer --kitty --cells -U --context --full --smart --no-smart --moves --no-moves --syntax --no-syntax --color --no-color --tab-width --tabs -b --ignore-whitespace --paging --side-by-side --compact -h --help"
 
@@ -55,7 +55,7 @@ _diffbandit() {
             continue
         fi
         case "${COMP_WORDS[i]}" in
-            --renderer|--cell-px|--fold-context|-U|-w|--width|--context|--tab-width|--tabs|--color|--paging)
+            --renderer|--cell-px|--fold-context|-U|--review-out|--review-format|-w|--width|--context|--tab-width|--tabs|--color|--paging)
                 skip=1
                 ;;
             --)
@@ -63,7 +63,7 @@ _diffbandit() {
                 ;;
             -*)
                 ;;
-            compare|show|log|pr|reflog|ops|diff|folder|edit|merge|pager|ext-diff|completions)
+            review|compare|show|log|pr|reflog|ops|diff|folder|edit|merge|pager|ext-diff|completions)
                 subcmd="${COMP_WORDS[i]}"
                 break
                 ;;
@@ -88,12 +88,24 @@ _diffbandit() {
             COMPREPLY=( $(compgen -W "never" -P "--paging=" -- "${cur#--paging=}") )
             return 0
             ;;
+        --review-format=*)
+            COMPREPLY=( $(compgen -W "markdown compact json" -P "--review-format=" -- "${cur#--review-format=}") )
+            return 0
+            ;;
     esac
 
     # Handle value-taking flags
     case "$prev" in
         --renderer)
             COMPREPLY=( $(compgen -W "auto kitty cells" -- "$cur") )
+            return 0
+            ;;
+        --review-format)
+            COMPREPLY=( $(compgen -W "markdown compact json" -- "$cur") )
+            return 0
+            ;;
+        --review-out)
+            COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
         --color)
@@ -123,7 +135,7 @@ _diffbandit() {
                 fi
             fi
             ;;
-        compare)
+        review|compare)
             if [[ "$cur" == -* ]]; then
                 COMPREPLY=( $(compgen -W "--direct $tui_opts" -- "$cur") )
             else

@@ -121,6 +121,7 @@ mod tests {
     #[test]
     fn all_subcommands_present_in_every_completion() {
         let subcommands = [
+            "review",
             "compare",
             "show",
             "log",
@@ -166,6 +167,9 @@ mod tests {
             "fold",
             "fold-context",
             "ignore-whitespace",
+            "review-stdout",
+            "review-out",
+            "review-format",
             "dark",
             "light",
             "width",

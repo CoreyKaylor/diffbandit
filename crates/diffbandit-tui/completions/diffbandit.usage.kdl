@@ -31,6 +31,15 @@ flag "-U --fold-context" help="Start folded with N context lines around each hun
     arg <N>
 }
 flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+flag --review-stdout help="Print exported local review comments to stdout on exit"
+flag --review-out help="Default output file for local review comment export" {
+    arg <PATH>
+}
+flag --review-format help="Export format for local review comments" {
+    arg <FORMAT> {
+        choices markdown compact json
+    }
+}
 flag "-h --help" help="Show help message"
 flag "-V --version" help="Show version"
 
@@ -39,6 +48,40 @@ arg "[REV2]" help="Optional second revision for direct comparison"
 
 complete rev_or_range run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
 complete rev2 run="if git rev-parse --git-dir >/dev/null 2>&1; then git for-each-ref --format='%(refname:short)' refs/heads refs/remotes refs/tags 2>/dev/null; printf 'HEAD\n'; elif [ -d .jj ] && command -v jj >/dev/null 2>&1; then jj bookmark list -T 'name ++ \"\n\"' 2>/dev/null; elif [ -d .hg ] && command -v hg >/dev/null 2>&1; then hg bookmarks -q 2>/dev/null; hg branches -q 2>/dev/null; hg tags -q 2>/dev/null; fi"
+
+cmd review help="Review local changes and export comments for agents" {
+    flag --direct help="Compare directly against BASE instead of merge-base"
+    flag --review-stdout help="Print exported local review comments to stdout on exit"
+    flag --review-out help="Default output file for local review comment export" {
+        arg <PATH>
+    }
+    flag --review-format help="Export format for local review comments" {
+        arg <FORMAT> {
+            choices markdown compact json
+        }
+    }
+    flag --renderer help="Connector renderer mode" {
+        arg <MODE> {
+            choices auto kitty cells
+        }
+    }
+    flag --cells help="Force Unicode cell connectors, rails, wedges, and half-block minimaps"
+    flag --kitty help="Force Kitty Graphics protocol bezier ribbons and pixel minimaps"
+    flag --cell-wedges help="Use Powerline cell-fill diagonal wedges in cell mode"
+    flag --p3 help="Force Display P3 Kitty image colorspace"
+    flag --srgb help="Force sRGB Kitty image colorspace"
+    flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
+        arg <WxH>
+    }
+    flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
+    flag --condensed help="Start in condensed view (alias for --fold)"
+    flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
+        arg <N>
+    }
+    flag "-b --ignore-whitespace" help="Ignore whitespace-only differences"
+    flag "-h --help" help="Show help message"
+    arg "[BASE]" help="Optional base revision or branch to compare against"
+}
 
 cmd compare help="Compare working tree against merge-base (or BASE)" {
     flag --direct help="Compare directly against BASE instead of merge-base"

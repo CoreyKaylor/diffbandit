@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use diffbandit_gfx::{CellSize, ColorspacePreference, WedgeStyle};
-use diffbandit_vcs::DiffScope;
+use diffbandit_vcs::{DiffScope, ReviewExportFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RendererMode {
@@ -39,6 +39,9 @@ pub struct CliArgs {
     pub fold_context: usize,
     pub ignore_whitespace: bool,
     pub editable_right: bool,
+    pub review_stdout: bool,
+    pub review_out: Option<PathBuf>,
+    pub review_format: ReviewExportFormat,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -90,6 +93,9 @@ impl Default for CliArgs {
             fold_context,
             ignore_whitespace: false,
             editable_right: false,
+            review_stdout: false,
+            review_out: None,
+            review_format: ReviewExportFormat::Markdown,
             show_help: false,
             show_version: false,
         }
@@ -103,6 +109,7 @@ diffbandit — Interactive terminal diff, review, and Git/Jujutsu workbench
 USAGE:
   diffbandit                           Working tree changes (with commit panel)
   diffbandit --staged | --cached       Staged changes only
+  diffbandit review [BASE]             Review local changes & export comments for agents
   diffbandit compare [--direct] [BASE] Compare working tree against merge-base (or BASE)
   diffbandit show <REV>                Review a single commit
   diffbandit log                       Open commit/change graph browser
@@ -129,6 +136,9 @@ OPTIONS:
   --fold             Start in condensed view (fold unchanged lines outside hunks)
   --fold-context N   Start folded with N context lines around each hunk (default 3)
   -b, --ignore-whitespace  Ignore whitespace-only differences (toggle live with gzw)
+  --review-stdout    Print exported local review comments to stdout on exit
+  --review-out PATH  Default output file for local review comment export
+  --review-format F  Export format for local review comments: markdown, compact, json
   -h, --help         Show this help message
   -V, --version      Show version
 
@@ -154,6 +164,9 @@ KEYS (matching diffbandit.nvim):
     gzp / gzk / gzf  Toggle panel / Kitty vs cells / fold unchanged lines
     za/zo/zc/zR/zM   Toggle / open / close folds across panes (when folded)
     s                Toggle scroll-lock ON/OFF
+    gc / gs / V      Add local review comment / suggestion / visual line range
+    T / ]t / [t      Open local comment inbox / jump next / previous comment
+    gy / gR          Quick-copy comments to clipboard / open Export Review modal
     gf               Open file at cursor/hunk in $EDITOR
     E                Hand off live session to diffbandit.nvim (LSP editing)
     R                Refresh repository state
@@ -221,6 +234,30 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
             "--fold" | "--condensed" => cli.fold_unchanged = true,
             "-b" | "--ignore-whitespace" => cli.ignore_whitespace = true,
+            "--review-stdout" | "--print-review" => cli.review_stdout = true,
+            "--review-out" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--review-out requires a file path".to_string())?;
+                cli.review_out = Some(PathBuf::from(val));
+            }
+            other if other.starts_with("--review-out=") => {
+                let val = &other["--review-out=".len()..];
+                if val.is_empty() {
+                    return Err("--review-out requires a file path".to_string());
+                }
+                cli.review_out = Some(PathBuf::from(val));
+            }
+            "--review-format" => {
+                let val = it.next().ok_or_else(|| {
+                    "--review-format requires markdown, compact, or json".to_string()
+                })?;
+                cli.review_format = ReviewExportFormat::parse(&val)?;
+            }
+            other if other.starts_with("--review-format=") => {
+                let val = &other["--review-format=".len()..];
+                cli.review_format = ReviewExportFormat::parse(val)?;
+            }
             "--fold-context" | "-U" => {
                 let val = it
                     .next()
@@ -304,6 +341,16 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
                 base,
                 direct: direct_flag,
             };
+        }
+        Some("review") => {
+            if let Some(base) = positional.get(1).cloned() {
+                cli.scope = DiffScope::Compare {
+                    base: Some(base),
+                    direct: direct_flag,
+                };
+            } else {
+                cli.scope = DiffScope::WorkingTree;
+            }
         }
         Some("diff") => {
             let left = PathBuf::from(

@@ -4,11 +4,13 @@ mod app;
 mod branches_view;
 mod cell_render;
 mod cli;
+mod clipboard;
 mod completions;
 mod detect;
 mod folder_view;
 mod fuzzy;
 mod image_view;
+mod local_review;
 mod log_view;
 mod merge_view;
 mod ops_view;
@@ -146,6 +148,15 @@ fn main() {
 
     let cleanup = app.kitty_cleanup_seq();
     let _ = leave_tui(&cleanup);
+
+    if let Some(review_text) = app.take_stdout_review() {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(review_text.as_bytes());
+        if !review_text.ends_with('\n') {
+            let _ = stdout.write_all(b"\n");
+        }
+        let _ = stdout.flush();
+    }
 }
 
 fn run_loop(app: &mut App) -> io::Result<()> {

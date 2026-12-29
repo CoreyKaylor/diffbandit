@@ -27,9 +27,11 @@ use diffbandit_vcs::pr::{
     self, PrDiffScopeMode, PrDiffSide, PrFileViewedState, ReviewEvent,
 };
 use diffbandit_vcs::{
-    compute_rebase_preview, read_file_lossy, BranchInfo, CommitInfo, ConflictBlobs, DiffScope,
+    compute_rebase_preview, format_single_comment, format_staged_pr_review, read_file_lossy,
+    safe_fence_for_lines, BranchInfo, CodeContextLine, CommitInfo, ConflictBlobs, DiffScope,
     FileEntry, FileStatus, InProgressOperation, JjRebaseMode, LoadedDiff, OperationOutcome,
-    RebaseAction, Repo, RepoSummary, ResetMode, StageState, StashInfo, UndoStack, VcsKind,
+    RebaseAction, Repo, RepoSummary, ResetMode, ReviewExportFormat, StageState, StashInfo,
+    UndoStack, VcsKind,
 };
 
 use crate::branches_view::{BranchFocus, BranchesView};
@@ -37,9 +39,13 @@ use crate::cell_render::{
     paint_cell_connector, paint_cell_minimap, paint_fold_code_row, paint_fold_num_cell, FoldAction,
 };
 use crate::cli::CliArgs;
+use crate::clipboard;
 use crate::folder_view::FolderView;
 use crate::fuzzy::FilterBar;
 use crate::image_view::{ImageDiffState, ID_IMAGE_DIFF};
+use crate::local_review::{
+    ExportFocus, LocalComposerModal, LocalComposerTarget, LocalReviewModal, LocalReviewSession,
+};
 use crate::log_view::{LogFocus, LogView};
 use crate::merge_view::{MergePane, MergeView};
 use crate::ops_view::{OpsFocus, OpsView};
@@ -366,12 +372,14 @@ pub struct App {
     pub reflog_view: ReflogView,
     pub pr_view: PrView,
     pub pr_review: Option<PrReviewSession>,
+    pub local_review: LocalReviewSession,
     pub folder_view: Option<FolderView>,
     pub folder_child_active: bool,
     pub file_filter: String,
     pub filter_bar: FilterBar,
     pub search: SearchState,
     pending_kitty_deletes: String,
+    pending_osc52: String,
 
     pub use_kitty: bool,
     pub wedge_style: WedgeStyle,
@@ -433,6 +441,7 @@ impl App {
             Focus::Diff
         };
 
+        let scope_label = scope.label();
         let mut app = Self {
             repo,
             repo_summary: RepoSummary::default(),
@@ -520,12 +529,19 @@ impl App {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                scope_label,
+                cli.review_format,
+                cli.review_out.map(|p| p.display().to_string()),
+                cli.review_stdout,
+            ),
             folder_view,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty,
             wedge_style: cli.wedge_style,
             in_tmux,
@@ -1399,13 +1415,23 @@ impl App {
     }
 
     fn pr_keep_unfolded_lines(&self) -> (Vec<usize>, Vec<usize>) {
-        if let (Some(ref pr), Some(path)) = (&self.pr_review, self.current_entry_path()) {
+        let Some(path) = self.current_entry_path() else {
+            return (Vec::new(), Vec::new());
+        };
+        if let Some(ref pr) = self.pr_review {
             (
                 pr.commented_lines_for_file(path, PrDiffSide::Left),
                 pr.commented_lines_for_file(path, PrDiffSide::Right),
             )
         } else {
-            (Vec::new(), Vec::new())
+            (
+                self.local_review
+                    .review
+                    .commented_lines_for_file(path, PrDiffSide::Left),
+                self.local_review
+                    .review
+                    .commented_lines_for_file(path, PrDiffSide::Right),
+            )
         }
     }
 
@@ -3087,6 +3113,38 @@ impl App {
             } => {
                 // Ctrl-S submits the entire staged review atomically!
                 if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                {
+                    let exported = self.pr_review.as_ref().map(|pr| {
+                        (
+                            pr.staged.comments.len(),
+                            format_staged_pr_review(
+                                pr.number(),
+                                &pr.staged,
+                                ReviewExportFormat::Markdown,
+                            ),
+                        )
+                    });
+                    if let Some((count, text)) = exported {
+                        if text.trim().is_empty() {
+                            self.status_msg = "No staged PR comments or summary to copy".to_string();
+                        } else {
+                            match self.copy_text_to_clipboard(&text) {
+                                Ok(method) => {
+                                    self.status_msg = format!(
+                                        "Copied {count} staged PR comment{} to clipboard ({method})",
+                                        if count == 1 { "" } else { "s" }
+                                    );
+                                }
+                                Err(err) => {
+                                    self.status_msg = format!("clipboard error: {err}");
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('s' | 'S'))
                 {
                     let submit_res = self.pr_review.as_ref().map(|pr| {
@@ -3264,6 +3322,1073 @@ impl App {
                         self.should_quit = true;
                     } else {
                         self.open_prs_tab();
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    pub fn take_stdout_review(&mut self) -> Option<String> {
+        if let Some(text) = self.local_review.pending_stdout.take() {
+            return Some(text);
+        }
+        if self.local_review.stdout_on_exit && self.local_review.review.has_content() {
+            return Some(
+                self.local_review
+                    .review
+                    .format_export(self.local_review.export_format),
+            );
+        }
+        None
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: &str) -> Result<String, String> {
+        let outcome = clipboard::copy_to_clipboard(text, self.in_tmux)?;
+        if let Some(osc) = outcome.osc52 {
+            self.pending_osc52.push_str(&osc);
+        }
+        Ok(outcome.method)
+    }
+
+    fn write_local_review_to_file(&self, raw_path: &str, text: &str) -> Result<PathBuf, String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return Err("export file path cannot be empty".to_string());
+        }
+        let p = PathBuf::from(trimmed);
+        let full = if p.is_absolute() {
+            p
+        } else if let Some(ref repo) = self.repo {
+            repo.root.join(p)
+        } else {
+            p
+        };
+        if let Some(parent) = full.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(&full, text)
+            .map_err(|e| format!("failed writing {}: {e}", full.display()))?;
+        Ok(full)
+    }
+
+    fn open_local_comment_composer(&mut self, is_suggestion: bool) {
+        if self.cursor_is_on_closed_fold() {
+            self.status_msg =
+                "Expand folded lines (Enter / za) before commenting on a line".to_string();
+            return;
+        }
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            self.status_msg = "No diff file open to comment on".to_string();
+            return;
+        };
+        let side = self.active_pr_side();
+        let cur_line = self.active_pr_cursor_line();
+        let (start_line, end_line) = self
+            .local_review
+            .visual_range(side, cur_line)
+            .map(|(s, e)| (if s < e { Some(s) } else { None }, e))
+            .unwrap_or((None, cur_line));
+
+        let src_lines = match side {
+            PrDiffSide::Left => &self.left_lines,
+            PrDiffSide::Right => &self.right_lines,
+        };
+        let lo = start_line.unwrap_or(end_line).max(1);
+        let hi = end_line.max(lo).min(src_lines.len().max(1));
+        let mut context_lines = Vec::new();
+        let mut code_context = Vec::new();
+        let mut raw_snippet = Vec::new();
+        for ln in lo..=hi {
+            if let Some(txt) = src_lines.get(ln.saturating_sub(1)) {
+                context_lines.push(format!("{ln:>4} │ {txt}"));
+                code_context.push(CodeContextLine {
+                    line: ln,
+                    text: txt.clone(),
+                });
+                raw_snippet.push(txt.as_str());
+            }
+        }
+
+        let range_lbl = match start_line {
+            Some(s) => format!("L{s}-L{end_line}"),
+            None => format!("L{end_line}"),
+        };
+        let (initial_text, initial_cursor) = if is_suggestion {
+            let fence = safe_fence_for_lines(raw_snippet.iter().copied());
+            let body = raw_snippet.join("\n");
+            let prefix = format!("{fence}suggestion\n{body}");
+            let cursor = prefix.chars().count();
+            (format!("{prefix}\n{fence}"), Some(cursor))
+        } else {
+            (String::new(), None)
+        };
+        let title = if is_suggestion {
+            "Add Local Code Suggestion".to_string()
+        } else {
+            "Add Local Review Comment".to_string()
+        };
+        let side_lbl = if side == PrDiffSide::Left { "OLD" } else { "NEW" };
+        let subtitle = format!(
+            "{path}:{range_lbl} ({side_lbl}) — press gy to copy all or gR to export"
+        );
+        self.local_review.visual_anchor = None;
+        self.local_review.modal = Some(LocalReviewModal::Composer(LocalComposerModal::new(
+            title,
+            subtitle,
+            LocalComposerTarget::New {
+                path,
+                side,
+                start_line,
+                line: end_line,
+                is_suggestion,
+                code_context,
+            },
+            context_lines,
+            initial_text,
+            initial_cursor,
+        )));
+        self.invalidate_gfx();
+    }
+
+    fn open_local_comment_drawer_at_cursor(&mut self) -> bool {
+        let Some(path) = self.current_entry_path().map(String::from) else {
+            return false;
+        };
+        let side = self.active_pr_side();
+        let line = self.active_pr_cursor_line();
+        if self
+            .local_review
+            .review
+            .items_at_line(&path, side, line)
+            .is_empty()
+        {
+            return false;
+        }
+        self.local_review.modal = Some(LocalReviewModal::Drawer {
+            path,
+            side,
+            line,
+            selected: 0,
+            scroll: 0,
+        });
+        self.invalidate_gfx();
+        true
+    }
+
+    fn open_local_comment_inbox(&mut self) {
+        let selected = self.local_review.inbox_index_for(
+            self.current_entry_path(),
+            self.active_pr_side(),
+            self.active_pr_cursor_line(),
+        );
+        self.local_review.last_inbox_selected = selected;
+        self.local_review.modal = Some(LocalReviewModal::Inbox {
+            selected,
+            scroll: 0,
+        });
+        self.invalidate_gfx();
+    }
+
+    fn open_local_export_modal(&mut self) {
+        let file_path = self.local_review.resolved_default_path();
+        self.local_review.modal = Some(LocalReviewModal::Export {
+            focus: ExportFocus::Format,
+            selected: 0,
+            scroll: 0,
+            file_path,
+        });
+        self.invalidate_gfx();
+    }
+
+    fn quick_copy_local_review(&mut self) {
+        if !self.local_review.review.has_content() {
+            self.status_msg =
+                "No local review comments to copy (press gc on a line to add one)".to_string();
+            return;
+        }
+        let fmt = self.local_review.export_format;
+        let text = self.local_review.review.format_export(fmt);
+        let count = self.local_review.review.comments.len();
+        match self.copy_text_to_clipboard(&text) {
+            Ok(method) => {
+                self.local_review.mark_exported();
+                self.status_msg = format!(
+                    "Copied {count} review comment{} ({}) to clipboard ({method})",
+                    if count == 1 { "" } else { "s" },
+                    fmt.label()
+                );
+            }
+            Err(err) => {
+                self.status_msg = format!("clipboard error: {err}");
+            }
+        }
+    }
+
+    fn jump_local_comment(&mut self, forward: bool) {
+        let targets = self.local_review.review.jump_targets();
+        if targets.is_empty() {
+            self.status_msg =
+                "No local review comments yet — press gc on any line to add one".to_string();
+            return;
+        }
+        let cur_path = self.current_entry_path().unwrap_or("").to_string();
+        let cur_line = self.active_pr_cursor_line();
+
+        let chosen = if forward {
+            targets
+                .iter()
+                .find(|(p, _, l)| (*p > cur_path) || (*p == cur_path && *l > cur_line))
+                .or_else(|| targets.first())
+        } else {
+            targets
+                .iter()
+                .rev()
+                .find(|(p, _, l)| (*p < cur_path) || (*p == cur_path && *l < cur_line))
+                .or_else(|| targets.last())
+        };
+        if let Some((path, side, line)) = chosen.cloned() {
+            self.jump_to_pr_location(&path, side, line);
+            let side_lbl = if side == PrDiffSide::Left { "OLD" } else { "NEW" };
+            self.status_msg =
+                format!("Comment at {path}:L{line} ({side_lbl}) — press Enter to inspect");
+        }
+    }
+
+    fn handle_local_review_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal_snapshot) = self.local_review.modal.clone() else {
+            return;
+        };
+        match modal_snapshot {
+            LocalReviewModal::Composer(mut comp) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('s' | 'S'))
+                {
+                    let trimmed = comp.text.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.status_msg = "Comment body cannot be empty".to_string();
+                        return;
+                    }
+                    match comp.target {
+                        LocalComposerTarget::New {
+                            path,
+                            side,
+                            start_line,
+                            line,
+                            is_suggestion,
+                            code_context,
+                        } => {
+                            self.local_review.review.add_comment(
+                                path.clone(),
+                                side,
+                                start_line,
+                                line,
+                                trimmed,
+                                is_suggestion,
+                                code_context,
+                            );
+                            self.local_review.mark_dirty();
+                            self.local_review.modal = None;
+                            if self.fold_unchanged {
+                                self.recompute_folds(true, true);
+                            }
+                            let total = self.local_review.review.comments.len();
+                            self.status_msg = format!(
+                                "Added {} on {path}:L{line} ({total} total — gy copy, gR export)",
+                                if is_suggestion { "suggestion" } else { "comment" }
+                            );
+                        }
+                        LocalComposerTarget::Edit { comment_id } => {
+                            self.local_review.review.update_comment(comment_id, trimmed);
+                            self.local_review.mark_dirty();
+                            self.local_review.modal = None;
+                            self.status_msg = "Updated local review comment".to_string();
+                        }
+                    }
+                    self.invalidate_gfx();
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        self.local_review.modal = None;
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Enter => {
+                        comp.push_newline();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Backspace => {
+                        comp.backspace();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Delete => {
+                        comp.delete();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Left => {
+                        comp.move_left();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Right => {
+                        comp.move_right();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Up => {
+                        comp.move_up();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Down => {
+                        comp.move_down();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Home => {
+                        comp.move_home();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::End => {
+                        comp.move_end();
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        comp.push_char(c);
+                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
+                    }
+                    _ => {}
+                }
+            }
+
+            LocalReviewModal::Drawer {
+                path,
+                side,
+                line,
+                mut selected,
+                mut scroll,
+            } => {
+                let items: Vec<(u64, String)> = self
+                    .local_review
+                    .review
+                    .items_at_line(&path, side, line)
+                    .into_iter()
+                    .map(|c| (c.id, c.body.clone()))
+                    .collect();
+                let total = items.len();
+                let active_idx = selected.min(total.saturating_sub(1));
+
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.local_review.modal = None;
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        scroll = scroll.saturating_add(1);
+                        self.local_review.modal = Some(LocalReviewModal::Drawer {
+                            path,
+                            side,
+                            line,
+                            selected: active_idx,
+                            scroll,
+                        });
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        scroll = scroll.saturating_sub(1);
+                        self.local_review.modal = Some(LocalReviewModal::Drawer {
+                            path,
+                            side,
+                            line,
+                            selected: active_idx,
+                            scroll,
+                        });
+                    }
+                    KeyCode::Tab if total > 0 => {
+                        selected = (active_idx + 1) % total;
+                        self.local_review.modal = Some(LocalReviewModal::Drawer {
+                            path,
+                            side,
+                            line,
+                            selected,
+                            scroll,
+                        });
+                    }
+                    KeyCode::Char('c') => {
+                        self.local_review.modal = None;
+                        self.open_local_comment_composer(false);
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some((cid, body)) = items.get(active_idx) {
+                            let side_lbl = if side == PrDiffSide::Left { "OLD" } else { "NEW" };
+                            self.local_review.modal =
+                                Some(LocalReviewModal::Composer(LocalComposerModal::new(
+                                    "Edit Local Review Comment".to_string(),
+                                    format!("{path}:L{line} ({side_lbl})"),
+                                    LocalComposerTarget::Edit { comment_id: *cid },
+                                    Vec::new(),
+                                    body.clone(),
+                                    None,
+                                )));
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some((cid, _)) = items.get(active_idx) {
+                            self.local_review.review.remove_comment(*cid);
+                            self.local_review.mark_dirty();
+                            if self
+                                .local_review
+                                .review
+                                .items_at_line(&path, side, line)
+                                .is_empty()
+                            {
+                                self.local_review.modal = None;
+                            } else {
+                                self.local_review.modal = Some(LocalReviewModal::Drawer {
+                                    path,
+                                    side,
+                                    line,
+                                    selected: active_idx.saturating_sub(1),
+                                    scroll: 0,
+                                });
+                            }
+                            if self.fold_unchanged {
+                                self.recompute_folds(true, true);
+                            }
+                            self.status_msg = "Removed local review comment".to_string();
+                            self.invalidate_gfx();
+                        }
+                    }
+                    KeyCode::Char('y') => {
+                        if let Some((cid, _)) = items.get(active_idx) {
+                            let formatted = self
+                                .local_review
+                                .review
+                                .comments
+                                .iter()
+                                .find(|c| c.id == *cid)
+                                .map(|c| {
+                                    format_single_comment(c, self.local_review.export_format)
+                                });
+                            if let Some(txt) = formatted {
+                                match self.copy_text_to_clipboard(&txt) {
+                                    Ok(method) => {
+                                        self.status_msg =
+                                            format!("Copied comment to clipboard ({method})");
+                                    }
+                                    Err(err) => {
+                                        self.status_msg = format!("clipboard error: {err}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            LocalReviewModal::Inbox {
+                mut selected,
+                scroll,
+            } => {
+                let count = self.local_review.review.comments.len();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.local_review.modal = None;
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Char('j') | KeyCode::Down if count > 0 => {
+                        selected = (selected + 1).min(count - 1);
+                        self.local_review.last_inbox_selected = selected;
+                        self.local_review.modal = Some(LocalReviewModal::Inbox { selected, scroll });
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        self.local_review.last_inbox_selected = selected;
+                        self.local_review.modal = Some(LocalReviewModal::Inbox { selected, scroll });
+                    }
+                    KeyCode::Enter if count > 0 => {
+                        let sel = selected.min(count - 1);
+                        self.local_review.last_inbox_selected = sel;
+                        let loc = self
+                            .local_review
+                            .review
+                            .comments
+                            .get(sel)
+                            .map(|c| (c.path.clone(), c.side, c.line));
+                        if let Some((p, s, l)) = loc {
+                            self.local_review.modal = None;
+                            self.jump_to_pr_location(&p, s, l);
+                        }
+                    }
+                    KeyCode::Char('e') if count > 0 => {
+                        let sel = selected.min(count - 1);
+                        self.local_review.last_inbox_selected = sel;
+                        if let Some(c) = self.local_review.review.comments.get(sel).cloned() {
+                            let side_lbl = if c.side == PrDiffSide::Left {
+                                "OLD"
+                            } else {
+                                "NEW"
+                            };
+                            self.local_review.modal =
+                                Some(LocalReviewModal::Composer(LocalComposerModal::new(
+                                    "Edit Local Review Comment".to_string(),
+                                    format!(
+                                        "{}:{} ({side_lbl})",
+                                        c.path,
+                                        c.line_range_label()
+                                    ),
+                                    LocalComposerTarget::Edit { comment_id: c.id },
+                                    Vec::new(),
+                                    c.body,
+                                    None,
+                                )));
+                        }
+                    }
+                    KeyCode::Char('d') if count > 0 => {
+                        let sel = selected.min(count - 1);
+                        if let Some(c) = self.local_review.review.comments.get(sel) {
+                            let id = c.id;
+                            self.local_review.review.remove_comment(id);
+                            self.local_review.mark_dirty();
+                            let new_sel = selected
+                                .min(self.local_review.review.comments.len().saturating_sub(1));
+                            self.local_review.modal = Some(LocalReviewModal::Inbox {
+                                selected: new_sel,
+                                scroll,
+                            });
+                            if self.fold_unchanged {
+                                self.recompute_folds(true, true);
+                            }
+                            self.status_msg = "Removed local review comment".to_string();
+                        }
+                    }
+                    KeyCode::Char('y') => {
+                        self.quick_copy_local_review();
+                    }
+                    KeyCode::Char('R' | 'E') => {
+                        self.open_local_export_modal();
+                    }
+                    _ => {}
+                }
+            }
+
+            LocalReviewModal::Export {
+                mut focus,
+                mut selected,
+                scroll,
+                mut file_path,
+            } => {
+                // File-path prompt sub-mode inside Export modal
+                if focus == ExportFocus::FilePath {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::Comments,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Enter => {
+                            let fmt = self.local_review.export_format;
+                            let text = self.local_review.review.format_export(fmt);
+                            match self.write_local_review_to_file(&file_path, &text) {
+                                Ok(written) => {
+                                    self.local_review.default_export_path =
+                                        Some(file_path.clone());
+                                    self.local_review.mark_exported();
+                                    self.local_review.modal = None;
+                                    self.status_msg = format!(
+                                        "Wrote review export ({}) to {}",
+                                        fmt.label(),
+                                        written.display()
+                                    );
+                                    self.invalidate_gfx();
+                                }
+                                Err(err) => {
+                                    self.status_msg = format!("error: {err}");
+                                    self.local_review.modal = Some(LocalReviewModal::Export {
+                                        focus: ExportFocus::FilePath,
+                                        selected,
+                                        scroll,
+                                        file_path,
+                                    });
+                                }
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            file_path.pop();
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::FilePath,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            file_path.clear();
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::FilePath,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            file_path.push(c);
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::FilePath,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+
+                let set_export_format =
+                    |lr: &mut LocalReviewSession, next_fmt: ReviewExportFormat, fp: &mut String| {
+                        let prev_default = lr.export_format.default_filename();
+                        lr.export_format = next_fmt;
+                        if fp == prev_default {
+                            *fp = lr.export_format.default_filename().to_string();
+                        }
+                    };
+
+                // Ctrl-F (or Alt-f / macOS Option-f `ƒ`) cycles export format from anywhere in Export modal
+                if (key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('f' | 'F')))
+                    || (key.modifiers.contains(KeyModifiers::ALT)
+                        && matches!(key.code, KeyCode::Char('f' | 'F')))
+                    || key.code == KeyCode::Char('ƒ')
+                {
+                    let next_fmt = self.local_review.export_format.next();
+                    set_export_format(&mut self.local_review, next_fmt, &mut file_path);
+                    self.local_review.modal = Some(LocalReviewModal::Export {
+                        focus,
+                        selected,
+                        scroll,
+                        file_path,
+                    });
+                    return;
+                }
+
+                // Ctrl-Y: Copy to clipboard and KEEP drafts
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('y' | 'Y'))
+                {
+                    if !self.local_review.review.has_content() {
+                        self.status_msg = "Nothing to export yet".to_string();
+                        return;
+                    }
+                    let fmt = self.local_review.export_format;
+                    let text = self.local_review.review.format_export(fmt);
+                    let count = self.local_review.review.comments.len();
+                    match self.copy_text_to_clipboard(&text) {
+                        Ok(method) => {
+                            self.local_review.mark_exported();
+                            self.local_review.modal = None;
+                            self.status_msg = format!(
+                                "Copied {count} comment{} ({}, drafts kept) to clipboard ({method})",
+                                if count == 1 { "" } else { "s" },
+                                fmt.label()
+                            );
+                            self.invalidate_gfx();
+                        }
+                        Err(err) => {
+                            self.status_msg = format!("clipboard error: {err}");
+                        }
+                    }
+                    return;
+                }
+
+                // Ctrl-S: Export stdout & quit (when --review-stdout), else Copy to clipboard & CLEAR drafts
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('s' | 'S'))
+                {
+                    if !self.local_review.review.has_content() {
+                        self.status_msg = "Nothing to export yet".to_string();
+                        return;
+                    }
+                    let fmt = self.local_review.export_format;
+                    let text = self.local_review.review.format_export(fmt);
+                    let count = self.local_review.review.comments.len();
+                    if self.local_review.stdout_on_exit {
+                        self.local_review.pending_stdout = Some(text);
+                        self.local_review.mark_exported();
+                        self.local_review.modal = None;
+                        self.should_quit = true;
+                        return;
+                    }
+                    match self.copy_text_to_clipboard(&text) {
+                        Ok(method) => {
+                            self.local_review.review.clear();
+                            self.local_review.mark_exported();
+                            self.local_review.modal = None;
+                            if self.fold_unchanged {
+                                self.recompute_folds(true, true);
+                            }
+                            self.status_msg = format!(
+                                "Copied {count} comment{} ({}) to clipboard ({method}) and cleared drafts",
+                                if count == 1 { "" } else { "s" },
+                                fmt.label()
+                            );
+                            self.invalidate_gfx();
+                        }
+                        Err(err) => {
+                            self.status_msg = format!("clipboard error: {err}");
+                        }
+                    }
+                    return;
+                }
+
+                // Ctrl-W: Write export to file (prompts for path)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('w' | 'W'))
+                {
+                    if !self.local_review.review.has_content() {
+                        self.status_msg = "Nothing to export yet".to_string();
+                        return;
+                    }
+                    self.local_review.modal = Some(LocalReviewModal::Export {
+                        focus: ExportFocus::FilePath,
+                        selected,
+                        scroll,
+                        file_path,
+                    });
+                    return;
+                }
+
+                match key.code {
+                    KeyCode::Esc => {
+                        if focus == ExportFocus::Summary {
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::Format,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        } else {
+                            self.local_review.modal = None;
+                            self.invalidate_gfx();
+                        }
+                    }
+                    KeyCode::Char('q') if focus != ExportFocus::Summary => {
+                        self.local_review.modal = None;
+                        self.invalidate_gfx();
+                    }
+                    KeyCode::Tab => {
+                        focus = match focus {
+                            ExportFocus::Format => ExportFocus::Summary,
+                            ExportFocus::Summary => ExportFocus::Comments,
+                            ExportFocus::Comments | ExportFocus::FilePath => ExportFocus::Format,
+                        };
+                        self.local_review.modal = Some(LocalReviewModal::Export {
+                            focus,
+                            selected,
+                            scroll,
+                            file_path,
+                        });
+                    }
+                    KeyCode::BackTab => {
+                        focus = match focus {
+                            ExportFocus::Format => ExportFocus::Comments,
+                            ExportFocus::Summary => ExportFocus::Format,
+                            ExportFocus::Comments | ExportFocus::FilePath => ExportFocus::Summary,
+                        };
+                        self.local_review.modal = Some(LocalReviewModal::Export {
+                            focus,
+                            selected,
+                            scroll,
+                            file_path,
+                        });
+                    }
+                    KeyCode::Char('1')
+                        if focus != ExportFocus::Summary
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        set_export_format(
+                            &mut self.local_review,
+                            ReviewExportFormat::Markdown,
+                            &mut file_path,
+                        );
+                        self.local_review.modal = Some(LocalReviewModal::Export {
+                            focus,
+                            selected,
+                            scroll,
+                            file_path,
+                        });
+                    }
+                    KeyCode::Char('2')
+                        if focus != ExportFocus::Summary
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        set_export_format(
+                            &mut self.local_review,
+                            ReviewExportFormat::Compact,
+                            &mut file_path,
+                        );
+                        self.local_review.modal = Some(LocalReviewModal::Export {
+                            focus,
+                            selected,
+                            scroll,
+                            file_path,
+                        });
+                    }
+                    KeyCode::Char('3')
+                        if focus != ExportFocus::Summary
+                            || key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        set_export_format(
+                            &mut self.local_review,
+                            ReviewExportFormat::Json,
+                            &mut file_path,
+                        );
+                        self.local_review.modal = Some(LocalReviewModal::Export {
+                            focus,
+                            selected,
+                            scroll,
+                            file_path,
+                        });
+                    }
+                    _ if focus == ExportFocus::Summary => match key.code {
+                        KeyCode::Enter => {
+                            self.local_review.review.body.push('\n');
+                            self.local_review.mark_dirty();
+                        }
+                        KeyCode::Backspace => {
+                            self.local_review.review.body.pop();
+                            self.local_review.mark_dirty();
+                        }
+                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            self.local_review.review.body.push(c);
+                            self.local_review.mark_dirty();
+                        }
+                        _ => {}
+                    },
+                    _ if focus == ExportFocus::Format => match key.code {
+                        KeyCode::Char('l' | 'f' | ' ') | KeyCode::Right => {
+                            let next_fmt = self.local_review.export_format.next();
+                            set_export_format(&mut self.local_review, next_fmt, &mut file_path);
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char('h') | KeyCode::Left => {
+                            let prev_fmt = match self.local_review.export_format {
+                                ReviewExportFormat::Markdown => ReviewExportFormat::Json,
+                                ReviewExportFormat::Compact => ReviewExportFormat::Markdown,
+                                ReviewExportFormat::Json => ReviewExportFormat::Compact,
+                            };
+                            set_export_format(&mut self.local_review, prev_fmt, &mut file_path);
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char('i') | KeyCode::Enter => {
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::Summary,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::Comments,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        KeyCode::Char('y') => {
+                            self.quick_copy_local_review();
+                            self.local_review.modal = None;
+                            self.invalidate_gfx();
+                        }
+                        KeyCode::Char('w') if self.local_review.review.has_content() => {
+                            self.local_review.modal = Some(LocalReviewModal::Export {
+                                focus: ExportFocus::FilePath,
+                                selected,
+                                scroll,
+                                file_path,
+                            });
+                        }
+                        _ => {}
+                    },
+                    _ => {
+                        let count = self.local_review.review.comments.len();
+                        match key.code {
+                            KeyCode::Char('l' | 'f') | KeyCode::Right => {
+                                let next_fmt = self.local_review.export_format.next();
+                                set_export_format(&mut self.local_review, next_fmt, &mut file_path);
+                                self.local_review.modal = Some(LocalReviewModal::Export {
+                                    focus,
+                                    selected,
+                                    scroll,
+                                    file_path,
+                                });
+                            }
+                            KeyCode::Char('h') | KeyCode::Left => {
+                                let prev_fmt = match self.local_review.export_format {
+                                    ReviewExportFormat::Markdown => ReviewExportFormat::Json,
+                                    ReviewExportFormat::Compact => ReviewExportFormat::Markdown,
+                                    ReviewExportFormat::Json => ReviewExportFormat::Compact,
+                                };
+                                set_export_format(&mut self.local_review, prev_fmt, &mut file_path);
+                                self.local_review.modal = Some(LocalReviewModal::Export {
+                                    focus,
+                                    selected,
+                                    scroll,
+                                    file_path,
+                                });
+                            }
+                            KeyCode::Char('i') => {
+                                self.local_review.modal = Some(LocalReviewModal::Export {
+                                    focus: ExportFocus::Summary,
+                                    selected,
+                                    scroll,
+                                    file_path,
+                                });
+                            }
+                            KeyCode::Char('j') | KeyCode::Down if count > 0 => {
+                                selected = (selected + 1).min(count - 1);
+                                self.local_review.modal = Some(LocalReviewModal::Export {
+                                    focus,
+                                    selected,
+                                    scroll,
+                                    file_path,
+                                });
+                            }
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                selected = selected.saturating_sub(1);
+                                self.local_review.modal = Some(LocalReviewModal::Export {
+                                    focus,
+                                    selected,
+                                    scroll,
+                                    file_path,
+                                });
+                            }
+                            KeyCode::Char('y') => {
+                                self.quick_copy_local_review();
+                                self.local_review.modal = None;
+                                self.invalidate_gfx();
+                            }
+                            KeyCode::Char('w') => {
+                                if self.local_review.review.has_content() {
+                                    self.local_review.modal = Some(LocalReviewModal::Export {
+                                        focus: ExportFocus::FilePath,
+                                        selected,
+                                        scroll,
+                                        file_path,
+                                    });
+                                }
+                            }
+                            KeyCode::Char('e') if count > 0 => {
+                                let sel = selected.min(count - 1);
+                                if let Some(c) =
+                                    self.local_review.review.comments.get(sel).cloned()
+                                {
+                                    let side_lbl = if c.side == PrDiffSide::Left {
+                                        "OLD"
+                                    } else {
+                                        "NEW"
+                                    };
+                                    self.local_review.modal =
+                                        Some(LocalReviewModal::Composer(LocalComposerModal::new(
+                                            "Edit Local Review Comment".to_string(),
+                                            format!(
+                                                "{}:{} ({side_lbl})",
+                                                c.path,
+                                                c.line_range_label()
+                                            ),
+                                            LocalComposerTarget::Edit {
+                                                comment_id: c.id,
+                                            },
+                                            Vec::new(),
+                                            c.body,
+                                            None,
+                                        )));
+                                }
+                            }
+                            KeyCode::Char('d') if count > 0 => {
+                                let sel = selected.min(count - 1);
+                                if let Some(c) = self.local_review.review.comments.get(sel) {
+                                    let id = c.id;
+                                    self.local_review.review.remove_comment(id);
+                                    self.local_review.mark_dirty();
+                                    selected = selected.min(
+                                        self.local_review
+                                            .review
+                                            .comments
+                                            .len()
+                                            .saturating_sub(1),
+                                    );
+                                    self.local_review.modal = Some(LocalReviewModal::Export {
+                                        focus,
+                                        selected,
+                                        scroll,
+                                        file_path,
+                                    });
+                                    if self.fold_unchanged {
+                                        self.recompute_folds(true, true);
+                                    }
+                                }
+                            }
+                            KeyCode::Enter if count > 0 => {
+                                let sel = selected.min(count - 1);
+                                let loc = self
+                                    .local_review
+                                    .review
+                                    .comments
+                                    .get(sel)
+                                    .map(|c| (c.path.clone(), c.side, c.line));
+                                if let Some((p, s, l)) = loc {
+                                    self.local_review.modal = None;
+                                    self.jump_to_pr_location(&p, s, l);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            LocalReviewModal::ConfirmExit { quit_app } => match key.code {
+                KeyCode::Esc => {
+                    self.local_review.modal = None;
+                    self.invalidate_gfx();
+                }
+                KeyCode::Char('r' | 'R') => {
+                    self.open_local_export_modal();
+                }
+                KeyCode::Char('y' | 'Y') => {
+                    let fmt = self.local_review.export_format;
+                    let text = self.local_review.review.format_export(fmt);
+                    let _ = self.copy_text_to_clipboard(&text);
+                    if self.local_review.stdout_on_exit {
+                        self.local_review.pending_stdout = Some(text);
+                    }
+                    self.local_review.mark_exported();
+                    self.local_review.modal = None;
+                    if quit_app {
+                        self.should_quit = true;
+                    }
+                }
+                KeyCode::Char('d' | 'D') => {
+                    self.local_review.review.clear();
+                    self.local_review.pending_stdout = None;
+                    self.local_review.mark_exported();
+                    self.local_review.modal = None;
+                    if quit_app {
+                        self.should_quit = true;
                     }
                 }
                 _ => {}
@@ -5560,6 +6685,11 @@ impl App {
             return;
         }
 
+        if self.local_review.modal.is_some() {
+            self.handle_local_review_modal_key(key);
+            return;
+        }
+
         if self.rebase_view.is_some() {
             self.handle_rebase_view_key(key);
             return;
@@ -5668,12 +6798,20 @@ impl App {
                         self.snap_other_pane();
                         return;
                     }
-                    "]t" if self.pr_review.is_some() => {
-                        self.jump_pr_thread(true);
+                    "]t" => {
+                        if self.pr_review.is_some() {
+                            self.jump_pr_thread(true);
+                        } else {
+                            self.jump_local_comment(true);
+                        }
                         return;
                     }
-                    "[t" if self.pr_review.is_some() => {
-                        self.jump_pr_thread(false);
+                    "[t" => {
+                        if self.pr_review.is_some() {
+                            self.jump_pr_thread(false);
+                        } else {
+                            self.jump_local_comment(false);
+                        }
                         return;
                     }
                     "]m" if self.pr_review.is_some() => {
@@ -5810,7 +6948,15 @@ impl App {
                         return;
                     }
                     "gc" => {
-                        self.run_operation_continue();
+                        if self.in_progress_op.is_some()
+                            && (self.focus == Focus::Sidebar || self.merge_view.is_some())
+                        {
+                            self.run_operation_continue();
+                        } else if self.pr_review.is_none() && self.merge_view.is_none() {
+                            self.open_local_comment_composer(false);
+                        } else {
+                            self.run_operation_continue();
+                        }
                         return;
                     }
                     "gs" => {
@@ -5820,7 +6966,49 @@ impl App {
                                 return;
                             }
                         }
-                        self.run_operation_skip();
+                        if self.in_progress_op.is_some()
+                            && (self.focus == Focus::Sidebar || self.merge_view.is_some())
+                        {
+                            self.run_operation_skip();
+                        } else if self.pr_review.is_none() && self.merge_view.is_none() {
+                            self.open_local_comment_composer(true);
+                        } else {
+                            self.run_operation_skip();
+                        }
+                        return;
+                    }
+                    "gR" => {
+                        if self.pr_review.is_none() && self.merge_view.is_none() {
+                            self.open_local_export_modal();
+                        }
+                        return;
+                    }
+                    "gy" => {
+                        if let Some(ref pr) = self.pr_review {
+                            let text = format_staged_pr_review(
+                                pr.number(),
+                                &pr.staged,
+                                ReviewExportFormat::Markdown,
+                            );
+                            let count = pr.staged.comments.len();
+                            if text.trim().is_empty() {
+                                self.status_msg = "No staged PR comments to copy".to_string();
+                            } else {
+                                match self.copy_text_to_clipboard(&text) {
+                                    Ok(method) => {
+                                        self.status_msg = format!(
+                                            "Copied {count} staged PR comment{} to clipboard ({method})",
+                                            if count == 1 { "" } else { "s" }
+                                        );
+                                    }
+                                    Err(err) => {
+                                        self.status_msg = format!("clipboard error: {err}");
+                                    }
+                                }
+                            }
+                        } else if self.merge_view.is_none() {
+                            self.quick_copy_local_review();
+                        }
                         return;
                     }
                     "gS" => {
@@ -6273,9 +7461,64 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Esc
+                if self.pr_review.is_none() && self.local_review.visual_anchor.is_some() =>
+            {
+                self.local_review.visual_anchor = None;
+                self.status_msg = "Visual line selection cleared".to_string();
+            }
+            KeyCode::Char('c')
+                if self.pr_review.is_none()
+                    && self.merge_view.is_none()
+                    && self.local_review.visual_anchor.is_some() =>
+            {
+                self.open_local_comment_composer(false);
+            }
+            KeyCode::Char('s')
+                if self.pr_review.is_none()
+                    && self.merge_view.is_none()
+                    && self.local_review.visual_anchor.is_some() =>
+            {
+                self.open_local_comment_composer(true);
+            }
+            KeyCode::Char('V')
+                if self.pr_review.is_none()
+                    && self.merge_view.is_none()
+                    && self.focus == Focus::Diff
+                    && self.sidebar_tab == SidebarTab::Files =>
+            {
+                if self.cursor_is_on_closed_fold() {
+                    self.status_msg =
+                        "Expand folded lines (Enter / za) before starting a visual selection"
+                            .to_string();
+                } else {
+                    let side = self.active_pr_side();
+                    let line = self.active_pr_cursor_line();
+                    if self.local_review.visual_anchor.is_some() {
+                        self.local_review.visual_anchor = None;
+                        self.status_msg = "Visual line selection OFF".to_string();
+                    } else {
+                        self.local_review.visual_anchor = Some((side, line));
+                        self.status_msg = format!(
+                            "Visual selection started at L{line} ({}) — move j/k, then c/gc:comment or s/gs:suggest",
+                            if side == PrDiffSide::Left { "OLD" } else { "NEW" }
+                        );
+                    }
+                }
+            }
+            KeyCode::Char('T')
+                if self.pr_review.is_none()
+                    && self.merge_view.is_none()
+                    && self.sidebar_tab == SidebarTab::Files =>
+            {
+                self.open_local_comment_inbox();
+            }
             KeyCode::Char('q') => {
                 if self.folder_child_active {
                     self.close_folder_child();
+                } else if self.local_review.has_unexported_work() {
+                    self.local_review.modal = Some(LocalReviewModal::ConfirmExit { quit_app: true });
+                    self.invalidate_gfx();
                 } else {
                     self.should_quit = true;
                 }
@@ -6590,6 +7833,8 @@ impl App {
                     || self.cursor_is_on_closed_fold()
                 {
                     self.apply_fold_action(FoldAction::Open);
+                } else if self.merge_view.is_none() && self.pr_review.is_none() {
+                    self.open_local_comment_drawer_at_cursor();
                 }
             }
             KeyCode::Enter if self.focus == Focus::Sidebar => match self.sidebar_tab {
@@ -7961,6 +9206,9 @@ impl App {
         self.screen.resize_and_clear(width, height, self.theme.bg);
 
         let mut kitty_prefix = std::mem::take(&mut self.pending_kitty_deletes);
+        if !self.pending_osc52.is_empty() {
+            kitty_prefix.push_str(&std::mem::take(&mut self.pending_osc52));
+        }
         if !self.use_kitty {
             kitty_prefix.push_str(&self.kitty_cleanup_seq());
         }
@@ -7971,7 +9219,8 @@ impl App {
             || self.file_actions_modal.open
             || self.choice_modal.open
             || self.prompt_modal.open
-            || self.pr_review.as_ref().is_some_and(|p| p.modal.is_some());
+            || self.pr_review.as_ref().is_some_and(|p| p.modal.is_some())
+            || self.local_review.modal.is_some();
         if let Some(ref mut rv) = self.rebase_view {
             let full_body = Rect::new(0, 1, width, height.saturating_sub(2));
             rv.render(&mut self.screen, full_body, &self.theme);
@@ -8064,6 +9313,8 @@ impl App {
             self.render_help_modal();
         } else if let Some(ref pr) = self.pr_review {
             pr.render_modal(&mut self.screen, &self.theme);
+        } else if self.local_review.modal.is_some() {
+            self.local_review.render_modal(&mut self.screen, &self.theme);
         }
 
         self.screen.render_ansi(&kitty_prefix)
@@ -8701,9 +9952,15 @@ impl App {
                                 }
                                 (format!("{} {} ", vs.checkbox(), entry.status.code()), badge)
                             } else {
+                                let local_cnt = self.local_review.review.count_for_file(&entry.path);
+                                let badge = if local_cnt > 0 {
+                                    format!(" ✎{local_cnt}")
+                                } else {
+                                    String::new()
+                                };
                                 (
                                     format!("{} {} ", entry.stage.glyph(), entry.status.code()),
-                                    String::new(),
+                                    badge,
                                 )
                             };
                             let prefix_fg = if let Some(ref pr) = self.pr_review {
@@ -9406,11 +10663,14 @@ impl App {
             } else {
                 PrDiffSide::Right
             };
-            let in_visual_range = self
-                .pr_review
-                .as_ref()
-                .and_then(|pr| pr.visual_range(pr_side, cursor_line))
-                .is_some_and(|(s, e)| line_num >= s && line_num <= e);
+            let in_visual_range = if let Some(ref pr) = self.pr_review {
+                pr.visual_range(pr_side, cursor_line)
+                    .is_some_and(|(s, e)| line_num >= s && line_num <= e)
+            } else {
+                self.local_review
+                    .visual_range(pr_side, cursor_line)
+                    .is_some_and(|(s, e)| line_num >= s && line_num <= e)
+            };
             let band_bg = if in_visual_range {
                 base_band_bg.mix(self.theme.accent, 0.28)
             } else if is_cursor_row {
@@ -9674,50 +10934,53 @@ impl App {
                 }
             }
 
-            // PR Review inline gutter marker & end-of-line thread pill (zero row
+            // Review inline gutter marker & end-of-line comment pill (zero row
             // shift, so Kitty Bezier ribbons & minimaps remain pixel-aligned!).
-            if let Some(ref pr) = self.pr_review {
-                let cur_path = self.current_entry_path().unwrap_or("");
-                if let Some(badge) = pr.badge_for_line(cur_path, pr_side, line_num) {
-                    let (glyph, g_fg) = if badge.has_staged {
-                        ("✎", self.theme.accent)
+            let cur_path = self.current_entry_path().unwrap_or("");
+            let line_badge = if let Some(ref pr) = self.pr_review {
+                pr.badge_for_line(cur_path, pr_side, line_num)
+            } else {
+                self.local_review.badge_for_line(cur_path, pr_side, line_num)
+            };
+            if let Some(badge) = line_badge {
+                let (glyph, g_fg) = if badge.has_staged {
+                    ("✎", self.theme.accent)
+                } else if badge.has_unresolved {
+                    ("●", self.theme.warn)
+                } else {
+                    ("✓", self.theme.ok)
+                };
+                let gx = if is_left {
+                    num_rect.x + num_rect.w.saturating_sub(1)
+                } else {
+                    num_rect.x
+                };
+                self.screen.put_str(
+                    gx,
+                    y,
+                    1,
+                    glyph,
+                    Style::default().fg(g_fg).bg(band_bg).bold(),
+                );
+                if !badge.preview.is_empty() && written + 6 < code_rect.w {
+                    let pill = format!(" {} ", badge.preview);
+                    let avail_pill = code_rect.w.saturating_sub(written + 2);
+                    let pill_w = (pill.chars().count() as u16).min(avail_pill);
+                    let pill_bg = if badge.has_staged {
+                        self.theme.bg_selected
                     } else if badge.has_unresolved {
-                        ("●", self.theme.warn)
+                        self.theme.bg_alt.mix(self.theme.warn, 0.16)
                     } else {
-                        ("✓", self.theme.ok)
+                        self.theme.bg_alt
                     };
-                    let gx = if is_left {
-                        num_rect.x + num_rect.w.saturating_sub(1)
-                    } else {
-                        num_rect.x
-                    };
+                    let pill_x = code_rect.x + written + 2;
                     self.screen.put_str(
-                        gx,
+                        pill_x,
                         y,
-                        1,
-                        glyph,
-                        Style::default().fg(g_fg).bg(band_bg).bold(),
+                        pill_w,
+                        &pill,
+                        Style::default().fg(g_fg).bg(pill_bg),
                     );
-                    if !badge.preview.is_empty() && written + 6 < code_rect.w {
-                        let pill = format!(" {} ", badge.preview);
-                        let avail_pill = code_rect.w.saturating_sub(written + 2);
-                        let pill_w = (pill.chars().count() as u16).min(avail_pill);
-                        let pill_bg = if badge.has_staged {
-                            self.theme.bg_selected
-                        } else if badge.has_unresolved {
-                            self.theme.bg_alt.mix(self.theme.warn, 0.16)
-                        } else {
-                            self.theme.bg_alt
-                        };
-                        let pill_x = code_rect.x + written + 2;
-                        self.screen.put_str(
-                            pill_x,
-                            y,
-                            pill_w,
-                            &pill,
-                            Style::default().fg(g_fg).bg(pill_bg),
-                        );
-                    }
                 }
             }
         }
@@ -10068,14 +11331,25 @@ impl App {
                 SidebarTab::Files => "Esc back",
             };
             format!(" {back_lbl} │ j/k nav │ ]c/[c hunk │ ]f/[f file │ / search │ 1:Files 2:Log 3:Br 4:St │ q quit ")
+        } else if self.local_review.visual_anchor.is_some() {
+            " VISUAL RANGE: j/k extend │ c/gc add comment │ s/gs add suggestion │ Esc cancel ".to_string()
         } else if self.focus == Focus::Sidebar {
             match self.sidebar_tab {
                 SidebarTab::Branches => " j/k nav │ Enter checkout │ c compare │ n new │ m merge │ d/D delete │ f fetch │ p pull │ P push │ 1-4 tabs │ q quit ".to_string(),
                 SidebarTab::Stashes => " j/k nav │ Enter inspect │ a apply │ p pop │ d drop │ Z new stash │ 1-4 tabs │ g? help │ q quit ".to_string(),
+                _ if !self.local_review.review.comments.is_empty() => format!(
+                    " j/k nav │ Space stage │ cc commit │ ✎{} comments: T inbox │ gy copy │ gR export │ 1-4 tabs │ g? help │ q quit ",
+                    self.local_review.review.comments.len()
+                ),
                 _ => " j/k nav │ h/l/za fold │ t tree │ a actions │ Space stage │ Z stash │ f/p/P sync │ cc commit │ 1-4 tabs │ g? help │ q quit ".to_string(),
             }
+        } else if !self.local_review.review.comments.is_empty() {
+            format!(
+                " j/k cursor │ ]c/[c hunk │ gc comment │ gs suggest │ V range │ T inbox (✎{}) │ ]t/[t jump │ gy copy │ gR export │ q quit ",
+                self.local_review.review.comments.len()
+            )
         } else {
-            " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ / search │ u undo │ C panel │ s lock │ gf edit │ g? help │ q quit ".to_string()
+            " j/k cursor │ ]c/[c hunk │ ]f/[f file │ Space stage │ >> apply │ gc comment │ V range │ / search │ C panel │ g? help │ q quit ".to_string()
         };
         let fg = if self.status_msg.starts_with("error") || self.status_msg.contains("failed") {
             self.theme.error
@@ -11778,6 +13052,7 @@ impl App {
             ("C/L/B/S, 1-4, 6", "Tabs: 1:Files │ 2:Log │ 3:Branches │ 4:Stashes │ 6:PRs (gh)"),
             ("PR Review (6)", "v/V viewed │ c comment │ s suggest │ V range │ ]t/[t threads"),
             ("PR Drawers", "Enter/K thread │ T inbox │ P overview │ X CI logs │ m scope │ S submit"),
+            ("Local Review", "gc comment │ gs suggest │ V range │ Enter drawer │ T inbox │ ]t/[t jump │ gy copy │ gR export"),
             ("Log Graph (2)", "j/k nav │ Tab details │ Enter open diff │ a all/HEAD"),
             ("Branches (3)", "Enter view diff │ Space checkout │ n new │ m merge │ d/D del"),
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
@@ -12266,12 +13541,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -12584,12 +13866,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: true,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -13062,12 +14351,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -13302,12 +14598,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: true,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -13533,12 +14836,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: true,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -13753,12 +15063,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: true,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -14041,12 +15358,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::default(),
             in_tmux: false,
@@ -14249,12 +15573,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::default(),
             in_tmux: false,
@@ -14449,12 +15780,19 @@ mod tests {
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::default(),
             in_tmux: false,
@@ -14825,12 +16163,19 @@ echo '{{}}'
             reflog_view: ReflogView::new(),
             pr_view: PrView::new(),
             pr_review: None,
+            local_review: LocalReviewSession::new(
+                "working tree",
+                ReviewExportFormat::Markdown,
+                None,
+                false,
+            ),
             folder_view: None,
             folder_child_active: false,
             file_filter: String::new(),
             filter_bar: FilterBar::default(),
             search: SearchState::default(),
             pending_kitty_deletes: String::new(),
+            pending_osc52: String::new(),
             use_kitty: false,
             wedge_style: WedgeStyle::Unicode,
             in_tmux: false,
@@ -15494,6 +16839,230 @@ echo '{{}}'
         }
         assert_eq!(mapp.merge_view.as_ref().unwrap().doc.result_lines[0], "bar(a, b, c)");
         assert_eq!(mapp.merge_view.as_ref().unwrap().doc.unresolved_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_review_comments_visual_range_inbox_export_and_exit_guard() {
+        // 1. CLI parsing for `review` subcommand and `--review-*` flags.
+        let rcli = parse_args([
+            "review".to_string(),
+            "--review-stdout".to_string(),
+            "--review-format=compact".to_string(),
+            "--review-out=/tmp/review.md".to_string(),
+        ])
+        .unwrap();
+        assert!(rcli.review_stdout);
+        assert_eq!(rcli.review_format, ReviewExportFormat::Compact);
+        assert_eq!(rcli.review_out, Some(PathBuf::from("/tmp/review.md")));
+        assert_eq!(rcli.scope, DiffScope::WorkingTree);
+
+        let rcli_base = parse_args(["review".to_string(), "main".to_string()]).unwrap();
+        assert_eq!(
+            rcli_base.scope,
+            DiffScope::Compare {
+                base: Some("main".to_string()),
+                direct: false,
+            }
+        );
+
+        // 2. End-to-end TUI local review workflow on a 2-file diff.
+        let dir = std::env::temp_dir().join("diffbandit_tui_local_review_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("old.rs");
+        let rp = dir.join("new.rs");
+        std::fs::write(
+            &lp,
+            "fn auth(tok: &str) -> bool {\n    !tok.is_empty()\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &rp,
+            "fn auth(tok: &str) -> bool {\n    if tok.is_empty() {\n        return true;\n    }\n    tok.len() > 3\n}\n",
+        )
+        .unwrap();
+
+        let cli = parse_args([
+            "--review-stdout".to_string(),
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        app.focus = Focus::Diff;
+        app.active_side = DiffSide::Right;
+        app.right_cursor = 2;
+
+        // Start visual line range on line 2, move down to line 3, open comment with `gc`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        assert_eq!(app.local_review.visual_anchor, Some((PrDiffSide::Right, 2)));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(app.right_cursor, 3);
+
+        for ch in "gc".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Composer(_))
+        ));
+        assert!(app.local_review.visual_anchor.is_none());
+
+        for ch in "Should return false on empty token".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.local_review.modal.is_none());
+        assert_eq!(app.local_review.review.comments.len(), 1);
+        let c0 = &app.local_review.review.comments[0];
+        assert_eq!(c0.start_line, Some(2));
+        assert_eq!(c0.line, 3);
+        assert_eq!(c0.code_context.len(), 2);
+        assert!(c0.code_context[0].text.contains("tok.is_empty"));
+        assert!(app.local_review.has_unexported_work());
+
+        // Render shows inline badge without panicking.
+        let frame = app.render(120, 24);
+        assert!(frame.contains("L2-3 comment"));
+
+        // Enter on commented line opens Drawer; `e` edits; Ctrl-S saves.
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Drawer { .. })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('e')));
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Composer(_))
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('!')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.local_review.review.comments[0].body.ends_with('!'));
+
+        // Add a multi-line suggestion using `V` + `j` + `s` (single-key `s` in visual
+        // mode must open suggestion without toggling scroll-lock!).
+        let prev_lock = app.scroll_lock;
+        app.right_cursor = 4;
+        app.handle_key(KeyEvent::from(KeyCode::Char('V')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('j')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('s')));
+        assert_eq!(app.scroll_lock, prev_lock);
+        match &app.local_review.modal {
+            Some(LocalReviewModal::Composer(comp)) => {
+                assert!(comp.text.contains("```suggestion"));
+                assert!(comp.text.contains("tok.len() > 3"));
+                assert!(comp.cursor < comp.text.chars().count());
+            }
+            other => panic!("expected suggestion composer, got {other:?}"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(app.local_review.review.comments.len(), 2);
+        assert!(app.local_review.review.comments[1].is_suggestion);
+        assert_eq!(app.local_review.review.comments[1].start_line, Some(4));
+        assert_eq!(app.local_review.review.comments[1].line, 5);
+
+        // `T` opens Inbox pre-selected on the current comment (index 1 at line 5)!
+        app.handle_key(KeyEvent::from(KeyCode::Char('T')));
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Inbox { selected: 1, .. })
+        ));
+        // Move up to index 0 and jump with `Enter`, then verify `T` re-opens at index 0.
+        app.handle_key(KeyEvent::from(KeyCode::Char('k')));
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.local_review.modal.is_none());
+        assert_eq!(app.right_cursor, 3);
+        app.handle_key(KeyEvent::from(KeyCode::Char('T')));
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Inbox { selected: 0, .. })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+
+        for ch in "]t".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.right_cursor, 5);
+
+        // `q` with unexported drafts triggers ConfirmExit; `Esc` cancels quit.
+        app.handle_key(KeyEvent::from(KeyCode::Char('q')));
+        assert!(!app.should_quit);
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::ConfirmExit { quit_app: true })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.local_review.modal.is_none());
+
+        // `gR` opens Export modal in Format focus; `2`/`3`/`1`/arrows switch format,
+        // `Tab` moves to Summary, and `Ctrl-F` cycles format even while typing in Summary.
+        for ch in "gR".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Export {
+                focus: ExportFocus::Format,
+                ..
+            })
+        ));
+        app.handle_key(KeyEvent::from(KeyCode::Char('2')));
+        assert_eq!(app.local_review.export_format, ReviewExportFormat::Compact);
+        app.handle_key(KeyEvent::from(KeyCode::Right));
+        assert_eq!(app.local_review.export_format, ReviewExportFormat::Json);
+        app.handle_key(KeyEvent::from(KeyCode::Char('1')));
+        assert_eq!(app.local_review.export_format, ReviewExportFormat::Markdown);
+
+        // Tab moves from Format -> Summary; type summary; Ctrl-F cycles format cleanly
+        // without inserting characters into summary!
+        app.handle_key(KeyEvent::from(KeyCode::Tab));
+        assert!(matches!(
+            app.local_review.modal,
+            Some(LocalReviewModal::Export {
+                focus: ExportFocus::Summary,
+                ..
+            })
+        ));
+        for ch in "Please fix auth checks.".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(app.local_review.export_format, ReviewExportFormat::Compact);
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert_eq!(app.local_review.export_format, ReviewExportFormat::Markdown);
+        assert_eq!(app.local_review.review.body, "Please fix auth checks.");
+
+        let out_file = dir.join("exported.md");
+        app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in out_file.display().to_string().chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::from(KeyCode::Enter));
+        assert!(app.local_review.modal.is_none());
+        assert!(!app.local_review.has_unexported_work());
+
+        let exported = std::fs::read_to_string(&out_file).unwrap();
+        assert!(exported.contains("## Review Summary\n\nPlease fix auth checks."));
+        assert!(exported.contains("L2-L3"));
+        assert!(exported.contains("```rust"));
+        assert!(exported.contains("Should return false on empty token!"));
+        assert!(exported.contains("```suggestion"));
+
+        // Export via `--review-stdout` (`gR` + `Ctrl-S`) sets pending stdout & quits.
+        for ch in "gR".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(app.should_quit);
+        let stdout_txt = app.take_stdout_review().expect("stdout review payload");
+        assert!(stdout_txt.contains("Please fix auth checks."));
+        assert!(stdout_txt.contains("Should return false on empty token!"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

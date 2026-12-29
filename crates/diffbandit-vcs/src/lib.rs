@@ -8,6 +8,7 @@ pub mod hg;
 pub mod jj;
 pub mod json;
 pub mod pr;
+pub mod review;
 pub mod undo;
 
 use std::path::{Path, PathBuf};
@@ -19,6 +20,10 @@ pub use pr::{
     PrCheckItem, PrCheckState, PrComment, PrCommit, PrDetails, PrDiffScopeMode, PrDiffSide,
     PrFileInfo, PrFileViewedState, PrFilter, PrReviewDecision, PrReviewEntry, PrReviewThread,
     PrSummary, PrTimelineComment, ReviewEvent, StagedComment, StagedReview, SubmitReviewOutcome,
+};
+pub use review::{
+    format_single_comment, format_staged_pr_review, lang_for_path, safe_fence_for_lines,
+    CodeContextLine, LocalComment, LocalReview, ReviewExportFormat,
 };
 pub use undo::{UndoEntry, UndoStack, UndoTarget};
 
