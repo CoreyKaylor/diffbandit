@@ -813,12 +813,23 @@ fn is_tty_path(p: &str) -> bool {
         || (p.starts_with("/dev/tty") && p.len() > "/dev/tty".len())
 }
 
+fn select_ancestor_tty(
+    own_stdout: Option<&str>,
+    first_ancestor_tty: Option<String>,
+    lazygit_tty: Option<String>,
+) -> Option<String> {
+    lazygit_tty
+        .or(first_ancestor_tty)
+        .or_else(|| own_stdout.map(str::to_string))
+}
+
 fn inspect_ancestors(own_stdout: Option<&str>) -> (Option<String>, bool) {
     #[cfg(target_os = "linux")]
     {
         let mut cur = std::process::id();
         let mut seen = HashSet::new();
         let mut outer_tty = None;
+        let mut lazygit_tty = None;
         let mut under_lazygit = false;
         while cur > 1 && seen.insert(cur) {
             let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
@@ -826,7 +837,8 @@ fn inspect_ancestors(own_stdout: Option<&str>) -> (Option<String>, bool) {
             };
             let Some(lp) = stat.find('(') else { break };
             let Some(rp) = stat.rfind(')') else { break };
-            if stat[lp + 1..rp].eq_ignore_ascii_case("lazygit") {
+            let is_lazygit = stat[lp + 1..rp].eq_ignore_ascii_case("lazygit");
+            if is_lazygit {
                 under_lazygit = true;
             }
             let ppid = stat[rp + 2..]
@@ -834,12 +846,16 @@ fn inspect_ancestors(own_stdout: Option<&str>) -> (Option<String>, bool) {
                 .nth(1)
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
-            if outer_tty.is_none() {
+            if outer_tty.is_none() || is_lazygit {
                 for fd in [1u32, 0, 2] {
                     if let Ok(target) = std::fs::read_link(format!("/proc/{cur}/fd/{fd}")) {
                         if let Some(s) = target.to_str() {
                             if is_tty_path(s) && own_stdout != Some(s) {
-                                outer_tty = Some(s.to_string());
+                                if is_lazygit {
+                                    lazygit_tty = Some(s.to_string());
+                                } else if outer_tty.is_none() {
+                                    outer_tty = Some(s.to_string());
+                                }
                                 break;
                             }
                         }
@@ -848,13 +864,17 @@ fn inspect_ancestors(own_stdout: Option<&str>) -> (Option<String>, bool) {
             }
             cur = ppid;
         }
-        (outer_tty.or_else(|| own_stdout.map(str::to_string)), under_lazygit)
+        (
+            select_ancestor_tty(own_stdout, outer_tty, lazygit_tty),
+            under_lazygit,
+        )
     }
     #[cfg(target_os = "macos")]
     {
         let mut cur = std::process::id();
         let mut seen = HashSet::new();
         let mut outer_tty = None;
+        let mut lazygit_tty = None;
         let mut under_lazygit = false;
         while cur > 1 && seen.insert(cur) {
             let Ok(out) = std::process::Command::new("ps")
@@ -868,25 +888,36 @@ fn inspect_ancestors(own_stdout: Option<&str>) -> (Option<String>, bool) {
             }
             let line = String::from_utf8_lossy(&out.stdout);
             let mut parts = line.split_whitespace();
-            let ppid = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let ppid = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let tty = parts.next().unwrap_or("?");
             let comm: String = parts.collect::<Vec<_>>().join(" ");
-            if comm.to_ascii_lowercase().contains("lazygit") {
+            let is_lazygit = comm.to_ascii_lowercase().contains("lazygit");
+            if is_lazygit {
                 under_lazygit = true;
             }
-            if outer_tty.is_none() && tty != "?" && tty != "??" {
+            if (outer_tty.is_none() || is_lazygit) && tty != "?" && tty != "??" {
                 let full = if tty.starts_with("/dev/") {
                     tty.to_string()
                 } else {
                     format!("/dev/{tty}")
                 };
                 if is_tty_path(&full) && own_stdout != Some(full.as_str()) {
-                    outer_tty = Some(full);
+                    if is_lazygit {
+                        lazygit_tty = Some(full);
+                    } else if outer_tty.is_none() {
+                        outer_tty = Some(full);
+                    }
                 }
             }
             cur = ppid;
         }
-        (outer_tty.or_else(|| own_stdout.map(str::to_string)), under_lazygit)
+        (
+            select_ancestor_tty(own_stdout, outer_tty, lazygit_tty),
+            under_lazygit,
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -2728,6 +2759,16 @@ mod tests {
         assert!(!o.moves);
         assert_eq!(o.tab_width, 2);
         assert!(o.ignore_whitespace);
+    }
+
+    #[test]
+    fn prefers_lazygit_tty_over_intermediate_child_tty() {
+        let selected = select_ancestor_tty(
+            None,
+            Some("/dev/ttys015".to_string()),
+            Some("/dev/ttys014".to_string()),
+        );
+        assert_eq!(selected.as_deref(), Some("/dev/ttys014"));
     }
 
     #[test]
