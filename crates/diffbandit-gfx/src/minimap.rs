@@ -60,6 +60,19 @@ impl MinimapPalette {
         }
     }
 
+    pub const fn light_default() -> Self {
+        Self {
+            track_bg: None,
+            add: Rgb::from_hex(0x1a7f37),
+            delete: Rgb::from_hex(0xcf222e),
+            change: Rgb::from_hex(0x0969da),
+            active_border: Rgb::from_hex(0x9a6700),
+            viewport_fill: Rgb::from_hex(0x1f2328),
+            viewport_border: Rgb::from_hex(0x6e7781),
+            cursor: Rgb::from_hex(0x9a6700),
+        }
+    }
+
     pub fn convert(self, cs: ImageColorspace) -> Self {
         match cs {
             ImageColorspace::Srgb => self,

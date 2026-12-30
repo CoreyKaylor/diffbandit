@@ -1289,6 +1289,9 @@ pub struct ImageComposeSpec {
     pub loupe_x: u32,
     pub loupe_y: u32,
     pub theme_bg: Rgb,
+    /// When true, leave outer letterbox canvas pixels transparent (`alpha = 0`)
+    /// so the terminal's native background shows through around the image.
+    pub transparent_bg: bool,
     pub divider_color: Rgb,
     pub add_color: Rgb,
     pub delete_color: Rgb,
@@ -1324,6 +1327,7 @@ impl Default for ImageComposeSpec {
             loupe_x: 0,
             loupe_y: 0,
             theme_bg: Rgb::new(30, 30, 46),
+            transparent_bg: false,
             divider_color: Rgb::new(69, 71, 90),
             add_color: Rgb::new(166, 227, 161),
             delete_color: Rgb::new(137, 180, 250),
@@ -1710,11 +1714,13 @@ pub fn compose_image_diff(
         .unwrap_or_else(|| left.map_or(0, |i| i.height).max(right.map_or(0, |i| i.height)).max(1));
 
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-    for px in buf.chunks_exact_mut(4) {
-        px[0] = spec.theme_bg.r;
-        px[1] = spec.theme_bg.g;
-        px[2] = spec.theme_bg.b;
-        px[3] = 255;
+    if !spec.transparent_bg {
+        for px in buf.chunks_exact_mut(4) {
+            px[0] = spec.theme_bg.r;
+            px[1] = spec.theme_bg.g;
+            px[2] = spec.theme_bg.b;
+            px[3] = 255;
+        }
     }
 
     if spec.mode == ImageDiffMode::SideBySide {

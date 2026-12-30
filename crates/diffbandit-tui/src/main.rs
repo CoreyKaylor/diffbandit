@@ -6,6 +6,7 @@ mod cell_render;
 mod cli;
 mod clipboard;
 mod completions;
+mod config;
 mod detect;
 mod folder_view;
 mod fuzzy;
@@ -98,7 +99,15 @@ fn main() {
         }
     }
 
-    let parsed = match cli::parse_args(raw_args) {
+    let cfg = match config::load_config() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("diffbandit: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let parsed = match cli::parse_args_with_config(raw_args, &cfg) {
         Ok(a) => a,
         Err(err) => {
             eprintln!("diffbandit: {err}\nRun `diffbandit --help` for usage.");
@@ -114,8 +123,52 @@ fn main() {
         println!("diffbandit {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if parsed.list_themes {
+        println!("Built-in themes:");
+        for name in theme::BUILTIN_THEME_NAMES {
+            let desc = match *name {
+                "dark" => "Catppuccin Mocha-inspired dark theme (default)",
+                "light" => "GitHub-inspired light theme",
+                "terminal" => "Derive colors live from your terminal palette (OSC 10/11/4)",
+                "nvim" => "Reuse diffbandit.nvim's cached Neovim colorscheme",
+                "catppuccin-mocha" => "Catppuccin Mocha (alias for dark)",
+                "catppuccin-latte" => "Catppuccin Latte (light)",
+                "tokyo-night" => "Tokyo Night",
+                "gruvbox-dark" => "Gruvbox Dark",
+                "gruvbox-light" => "Gruvbox Light",
+                "nord" => "Nord",
+                "rose-pine" => "Rosé Pine",
+                "kanagawa" => "Kanagawa Wave",
+                "dracula" => "Dracula",
+                "one-dark" => "Atom One Dark",
+                _ => "",
+            };
+            println!("  {name:<18} {desc}");
+        }
+        let custom = config::list_custom_theme_names();
+        if !custom.is_empty() {
+            println!("\nCustom themes (~/.config/diffbandit/themes/):");
+            for name in custom {
+                println!("  {name}");
+            }
+        }
+        return;
+    }
 
-    let caps = detect::detect_terminal_caps(parsed.renderer);
+    let probe_palette = config::theme_needs_terminal_probe(parsed.theme.as_deref(), &cfg);
+    let caps = detect::detect_terminal_caps(parsed.renderer, probe_palette);
+    let resolved_theme = match config::resolve_theme(
+        parsed.theme.as_deref(),
+        parsed.transparent,
+        &cfg,
+        &caps.palette,
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("diffbandit: {err}");
+            std::process::exit(2);
+        }
+    };
     let cell = measure_cell_px(caps.tmux_cell);
 
     let mut app = match App::new(
@@ -131,6 +184,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    app.set_theme(resolved_theme);
 
     // Ensure raw mode & alternate screen are restored even on panic.
     let orig_hook = std::panic::take_hook();

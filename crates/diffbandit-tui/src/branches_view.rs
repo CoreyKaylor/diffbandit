@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
     compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, zlib,
-    CellSize, GraphCommit, GraphLayout, GraphPalette, GraphRenderSpec, ImageColorspace,
+    CellSize, GraphCommit, GraphLayout, GraphRenderSpec, ImageColorspace,
 };
 use diffbandit_vcs::{BranchDetails, BranchInfo, Repo};
 
@@ -1024,12 +1024,8 @@ impl BranchesView {
             let vis_commits = &det.divergence_commits[..graph_budget];
             let vis_graph = &graph.rows[..graph_budget.min(graph.rows.len())];
 
-            let graph_pal = GraphPalette {
-                bg: theme.bg_alt,
-                selected_bg: theme.bg_selected,
-                head_core: theme.warn,
-                lane_colors: GraphPalette::dark_default().lane_colors,
-            };
+            let mut graph_pal = theme.graph_palette();
+            graph_pal.bg = theme.bg_alt;
 
             if use_kitty && !modal_open && g_rect.w > 0 && !vis_graph.is_empty() {
                 let img_rows = vis_graph.len() as u32;
@@ -1083,7 +1079,7 @@ impl BranchesView {
                         Rect::new(g_rect.x, g_rect.y + r as u16, g_rect.w, 1),
                         ID_BRANCH_GRAPH,
                         r,
-                        theme.bg_alt,
+                        theme.surface_bg_alt(),
                     );
                 }
             } else {

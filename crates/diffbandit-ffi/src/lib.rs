@@ -1484,6 +1484,7 @@ fn convert_compose_spec(s: &DbImageComposeSpec) -> ImageComposeSpec {
         loupe_x: s.loupe_x,
         loupe_y: s.loupe_y,
         theme_bg: s.theme_bg.into(),
+        transparent_bg: false,
         divider_color: s.divider_color.into(),
         add_color: s.add_color.into(),
         delete_color: s.delete_color.into(),

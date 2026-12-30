@@ -17,9 +17,24 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use diffbandit_gfx::{kitty, CellSize};
+use diffbandit_gfx::{kitty, CellSize, Rgb};
 
 use crate::cli::RendererMode;
+
+/// Terminal color palette queried in-band via OSC 10 (fg), OSC 11 (bg), and
+/// OSC 4;0..15 (16-color ANSI palette).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalPalette {
+    pub fg: Option<Rgb>,
+    pub bg: Option<Rgb>,
+    pub ansi: [Option<Rgb>; 16],
+}
+
+impl TerminalPalette {
+    pub fn is_empty(&self) -> bool {
+        self.fg.is_none() && self.bg.is_none() && self.ansi.iter().all(Option::is_none)
+    }
+}
 
 #[cfg(any(unix, test))]
 const QUERY_ID: u32 = 0x00DB_0F01;
@@ -33,6 +48,7 @@ pub struct TerminalCaps {
     pub in_tmux: bool,
     pub outer_term: Option<String>,
     pub tmux_cell: Option<CellSize>,
+    pub palette: TerminalPalette,
     #[allow(dead_code)]
     pub reason: String,
 }
@@ -235,10 +251,119 @@ pub fn inspect_probe_buffer(buf: &str, query_id: u32) -> (Option<bool>, bool) {
     (kitty_ok, saw_da1)
 }
 
+fn parse_osc_hex_component(s: &str) -> Option<u8> {
+    let s = s.trim();
+    let len = s.len();
+    if !(1..=4).contains(&len) {
+        return None;
+    }
+    let val = u32::from_str_radix(s, 16).ok()?;
+    let max = (1u32 << (len * 4)) - 1;
+    Some(((val * 255 + max / 2) / max) as u8)
+}
+
+/// Parse an X11 `rgb:r/g/b` (1..4 hex digits per channel) or `#rrggbb` color.
+pub fn parse_osc_rgb(spec: &str) -> Option<Rgb> {
+    let s = spec.trim();
+    if let Some(rest) = s.strip_prefix("rgb:").or_else(|| s.strip_prefix("RGB:")) {
+        let mut parts = rest.split('/');
+        let r = parse_osc_hex_component(parts.next()?)?;
+        let g = parse_osc_hex_component(parts.next()?)?;
+        let b = parse_osc_hex_component(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(Rgb::new(r, g, b));
+    }
+    Rgb::from_hex_str(s)
+}
+
+/// Parse OSC 10 (foreground), OSC 11 (background), and OSC 4;0..15 (ANSI
+/// palette) replies from an accumulated terminal response buffer.
+///
+/// Accepts both ST (`ESC \`) and BEL (`0x07`) terminators.
+pub fn parse_osc_palette(buf: &str) -> TerminalPalette {
+    let mut pal = TerminalPalette::default();
+    let mut rest = buf;
+
+    while let Some(pos) = rest.find("\x1b]") {
+        let body = &rest[pos + 2..];
+        let st = body.find("\x1b\\");
+        let bel = body.find('\x07');
+        let (end, advance) = match (st, bel) {
+            (Some(s), Some(b)) if s < b => (s, s + 2),
+            (Some(_), Some(b)) => (b, b + 1),
+            (Some(s), None) => (s, s + 2),
+            (None, Some(b)) => (b, b + 1),
+            (None, None) => break,
+        };
+        let payload = &body[..end];
+        if let Some((code, val)) = payload.split_once(';') {
+            match code.trim() {
+                "10" => {
+                    if let Some(c) = parse_osc_rgb(val) {
+                        pal.fg = Some(c);
+                    }
+                }
+                "11" => {
+                    if let Some(c) = parse_osc_rgb(val) {
+                        pal.bg = Some(c);
+                    }
+                }
+                "4" => {
+                    let mut parts = val.split(';');
+                    while let (Some(idx_str), Some(col_str)) = (parts.next(), parts.next()) {
+                        if let Ok(idx) = idx_str.trim().parse::<usize>() {
+                            if idx < 16 {
+                                if let Some(c) = parse_osc_rgb(col_str) {
+                                    pal.ansi[idx] = Some(c);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &body[advance..];
+    }
+
+    pal
+}
+
+/// Build an in-band OSC query sequence for foreground (10), background (11),
+/// and ANSI palette indices 0..15 (4).
 #[cfg(unix)]
-fn probe_kitty_in_band(timeout: Duration) -> Option<(bool, String)> {
+fn osc_palette_query() -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    for i in 0..16 {
+        use std::fmt::Write;
+        let _ = write!(out, "\x1b]4;{i};?\x1b\\");
+    }
+    out
+}
+
+/// Fallback dark/light detection via `$COLORFGBG` (e.g. `15;0` = dark, `0;15` = light).
+pub fn detect_colorfgbg_is_dark() -> Option<bool> {
+    let raw = std::env::var("COLORFGBG").ok()?;
+    let bg_str = raw.rsplit(';').next()?.trim();
+    let bg: u8 = bg_str.parse().ok()?;
+    Some(matches!(bg, 0..=6 | 8))
+}
+
+#[cfg(unix)]
+fn probe_in_band(
+    probe_kitty: bool,
+    probe_palette: bool,
+    timeout: Duration,
+) -> Option<(Option<(bool, String)>, TerminalPalette)> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
+
+    if !probe_kitty && !probe_palette {
+        return None;
+    }
 
     #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0x800;
@@ -256,15 +381,24 @@ fn probe_kitty_in_band(timeout: Duration) -> Option<(bool, String)> {
         return None;
     }
 
-    let result = (|| -> (bool, String) {
-        let payload = format!("{}{}", kitty::query(QUERY_ID, None), kitty::DA1);
+    let result = (|| -> (Option<(bool, String)>, TerminalPalette) {
+        let mut payload = String::new();
+        if probe_palette {
+            payload.push_str(&osc_palette_query());
+        }
+        if probe_kitty {
+            payload.push_str(&kitty::query(QUERY_ID, None));
+        }
+        payload.push_str(kitty::DA1);
+
         if tty.write_all(payload.as_bytes()).is_err() || tty.flush().is_err() {
-            return (false, "tty write failed".to_string());
+            let k = probe_kitty.then(|| (false, "tty write failed".to_string()));
+            return (k, TerminalPalette::default());
         }
 
         let start = Instant::now();
         let mut buf = String::new();
-        let mut tmp = [0u8; 256];
+        let mut tmp = [0u8; 1024];
         let mut da1_seen_at: Option<Instant> = None;
 
         while start.elapsed() < timeout {
@@ -272,37 +406,60 @@ fn probe_kitty_in_band(timeout: Duration) -> Option<(bool, String)> {
                 Ok(n) if n > 0 => {
                     buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
                     let (kitty_ok, saw_da1) = inspect_probe_buffer(&buf, QUERY_ID);
-                    if let Some(ok) = kitty_ok {
-                        // Drain trailing DA1 reply briefly so it doesn't leak into crossterm.
-                        if !saw_da1 {
-                            let drain_start = Instant::now();
-                            while drain_start.elapsed() < Duration::from_millis(25) {
-                                match tty.read(&mut tmp) {
-                                    Ok(m) if m > 0 => {
-                                        buf.push_str(&String::from_utf8_lossy(&tmp[..m]));
-                                        if inspect_probe_buffer(&buf, QUERY_ID).1 {
-                                            break;
-                                        }
-                                    }
-                                    _ => std::thread::sleep(Duration::from_millis(2)),
-                                }
-                            }
-                        }
-                        return if ok {
-                            (true, "in-band Kitty graphics probe OK".to_string())
-                        } else {
-                            (false, "terminal rejected Kitty graphics query".to_string())
-                        };
-                    }
+
+                    // When OSC queries precede Kitty + DA1, seeing DA1 means
+                    // all earlier OSC replies have been flushed by the terminal.
                     if saw_da1 && da1_seen_at.is_none() {
                         da1_seen_at = Some(Instant::now());
+                    }
+
+                    if probe_kitty {
+                        if let Some(ok) = kitty_ok {
+                            // Drain trailing DA1 briefly so it never leaks into crossterm.
+                            if !saw_da1 {
+                                let drain_start = Instant::now();
+                                while drain_start.elapsed() < Duration::from_millis(35) {
+                                    match tty.read(&mut tmp) {
+                                        Ok(m) if m > 0 => {
+                                            buf.push_str(&String::from_utf8_lossy(&tmp[..m]));
+                                            if inspect_probe_buffer(&buf, QUERY_ID).1 {
+                                                break;
+                                            }
+                                        }
+                                        _ => std::thread::sleep(Duration::from_millis(2)),
+                                    }
+                                }
+                            }
+                            let k = if ok {
+                                (true, "in-band Kitty graphics probe OK".to_string())
+                            } else {
+                                (false, "terminal rejected Kitty graphics query".to_string())
+                            };
+                            let pal = if probe_palette {
+                                parse_osc_palette(&buf)
+                            } else {
+                                TerminalPalette::default()
+                            };
+                            return (Some(k), pal);
+                        }
+                    } else if saw_da1 {
+                        // Palette-only probe finished cleanly at DA1 sentinel.
+                        return (None, parse_osc_palette(&buf));
                     }
                 }
                 Ok(_) => std::thread::sleep(Duration::from_millis(2)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if let Some(t) = da1_seen_at {
-                        if t.elapsed() >= Duration::from_millis(30) {
-                            return (false, "no Kitty reply before DA1".to_string());
+                        let wait = if probe_kitty { 30 } else { 10 };
+                        if t.elapsed() >= Duration::from_millis(wait) {
+                            let k = probe_kitty
+                                .then(|| (false, "no Kitty reply before DA1".to_string()));
+                            let pal = if probe_palette {
+                                parse_osc_palette(&buf)
+                            } else {
+                                TerminalPalette::default()
+                            };
+                            return (k, pal);
                         }
                     }
                     std::thread::sleep(Duration::from_millis(2));
@@ -312,13 +469,21 @@ fn probe_kitty_in_band(timeout: Duration) -> Option<(bool, String)> {
         }
 
         let (kitty_ok, saw_da1) = inspect_probe_buffer(&buf, QUERY_ID);
-        if kitty_ok == Some(true) {
-            (true, "in-band Kitty graphics probe OK".to_string())
-        } else if saw_da1 {
-            (false, "no Kitty reply before DA1".to_string())
+        let k = probe_kitty.then(|| {
+            if kitty_ok == Some(true) {
+                (true, "in-band Kitty graphics probe OK".to_string())
+            } else if saw_da1 {
+                (false, "no Kitty reply before DA1".to_string())
+            } else {
+                (false, "Kitty graphics probe timed out".to_string())
+            }
+        });
+        let pal = if probe_palette {
+            parse_osc_palette(&buf)
         } else {
-            (false, "Kitty graphics probe timed out".to_string())
-        }
+            TerminalPalette::default()
+        };
+        (k, pal)
     })();
 
     let _ = crossterm::terminal::disable_raw_mode();
@@ -326,7 +491,11 @@ fn probe_kitty_in_band(timeout: Duration) -> Option<(bool, String)> {
 }
 
 #[cfg(not(unix))]
-fn probe_kitty_in_band(_timeout: Duration) -> Option<(bool, String)> {
+fn probe_in_band(
+    _probe_kitty: bool,
+    _probe_palette: bool,
+    _timeout: Duration,
+) -> Option<(Option<(bool, String)>, TerminalPalette)> {
     None
 }
 
@@ -346,8 +515,9 @@ fn env_heuristic_kitty() -> bool {
     false
 }
 
-/// Detect Kitty Graphics support and tmux transport parameters at startup.
-pub fn detect_terminal_caps(mode: RendererMode) -> TerminalCaps {
+/// Detect Kitty Graphics support, tmux transport parameters, and (optionally)
+/// the terminal's live OSC 10/11/4 color palette at startup.
+pub fn detect_terminal_caps(mode: RendererMode, probe_palette: bool) -> TerminalCaps {
     let tmux_info = query_tmux();
     let in_tmux = tmux_info.is_some();
     let outer_term = tmux_info.as_ref().and_then(|info| {
@@ -361,12 +531,22 @@ pub fn detect_terminal_caps(mode: RendererMode) -> TerminalCaps {
     });
     let tmux_cell = tmux_info.as_ref().and_then(|i| i.cell);
 
+    let probe_only_palette = || -> TerminalPalette {
+        if !probe_palette {
+            return TerminalPalette::default();
+        }
+        probe_in_band(false, true, Duration::from_millis(150))
+            .map(|(_, pal)| pal)
+            .unwrap_or_default()
+    };
+
     match mode {
         RendererMode::Cells => TerminalCaps {
             use_kitty: false,
             in_tmux,
             outer_term,
             tmux_cell,
+            palette: probe_only_palette(),
             reason: "forced cells mode".to_string(),
         },
         RendererMode::Kitty => TerminalCaps {
@@ -374,16 +554,19 @@ pub fn detect_terminal_caps(mode: RendererMode) -> TerminalCaps {
             in_tmux,
             outer_term,
             tmux_cell,
+            palette: probe_only_palette(),
             reason: "forced kitty mode".to_string(),
         },
         RendererMode::Auto => {
             if let Some(info) = tmux_info {
+                let palette = probe_only_palette();
                 match evaluate_tmux_info(&info) {
                     Ok(()) => TerminalCaps {
                         use_kitty: true,
                         in_tmux: true,
                         outer_term,
                         tmux_cell,
+                        palette,
                         reason: "tmux client supports Kitty graphics + passthrough".to_string(),
                     },
                     Err(reason) => TerminalCaps {
@@ -391,15 +574,19 @@ pub fn detect_terminal_caps(mode: RendererMode) -> TerminalCaps {
                         in_tmux: true,
                         outer_term,
                         tmux_cell,
+                        palette,
                         reason,
                     },
                 }
-            } else if let Some((ok, reason)) = probe_kitty_in_band(Duration::from_millis(150)) {
+            } else if let Some((Some((ok, reason)), palette)) =
+                probe_in_band(true, probe_palette, Duration::from_millis(180))
+            {
                 TerminalCaps {
                     use_kitty: ok,
                     in_tmux: false,
                     outer_term,
                     tmux_cell,
+                    palette,
                     reason,
                 }
             } else {
@@ -409,6 +596,7 @@ pub fn detect_terminal_caps(mode: RendererMode) -> TerminalCaps {
                     in_tmux: false,
                     outer_term,
                     tmux_cell,
+                    palette: TerminalPalette::default(),
                     reason: if ok {
                         "terminal env indicates Kitty graphics".to_string()
                     } else {
@@ -459,5 +647,26 @@ mod tests {
 
         let err_seq = format!("\x1b_Gi={QUERY_ID};ENOTSUP:nope\x1b\\\x1b[?62c");
         assert_eq!(inspect_probe_buffer(&err_seq, QUERY_ID), (Some(false), true));
+    }
+
+    #[test]
+    fn parses_osc_terminal_palette_with_st_and_bel() {
+        let raw = concat!(
+            "\x1b]10;rgb:cdcd/d6d6/f4f4\x1b\\",
+            "\x1b]11;rgb:1e1e/1e1e/2e2e\x07",
+            "\x1b]4;1;rgb:f3/8b/a8\x1b\\",
+            "\x1b]4;2;rgb:a6a6/e3e3/a1a1\x07",
+            "\x1b]4;4;rgb:8989/b4b4/fafa\x1b\\",
+            "\x1b]4;8;rgb:6c6c/7070/8686\x1b\\",
+            "\x1b_Gi=14356225;OK\x1b\\\x1b[?62;22c",
+        );
+        let pal = parse_osc_palette(raw);
+        assert_eq!(pal.fg, Some(Rgb::from_hex(0xcdd6f4)));
+        assert_eq!(pal.bg, Some(Rgb::from_hex(0x1e1e2e)));
+        assert_eq!(pal.ansi[1], Some(Rgb::from_hex(0xf38ba8)));
+        assert_eq!(pal.ansi[2], Some(Rgb::from_hex(0xa6e3a1)));
+        assert_eq!(pal.ansi[4], Some(Rgb::from_hex(0x89b4fa)));
+        assert_eq!(pal.ansi[8], Some(Rgb::from_hex(0x6c7086)));
+        assert_eq!(pal.ansi[0], None);
     }
 }

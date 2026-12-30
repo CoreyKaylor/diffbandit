@@ -142,7 +142,8 @@ pub fn paint_cell_connector(
     if gutter.w == 0 || gutter.h == 0 {
         return;
     }
-    screen.fill_rect(gutter, Style::default().bg(theme.bg));
+    let default_bg = theme.surface_bg();
+    screen.fill_rect(gutter, Style::default().bg_opt(default_bg));
 
     let rows = (gutter.h as usize).min(frame.rows);
     let cols = (gutter.w as usize).min(frame.total_width);
@@ -152,11 +153,8 @@ pub fn paint_cell_connector(
             let Some(cell) = frame.cell(r, c) else {
                 continue;
             };
-            let bg = cell
-                .bg_kind
-                .map(|k| band_fill(k, theme))
-                .unwrap_or(theme.bg);
-            let mut st = Style::default().bg(bg);
+            let bg = cell.bg_kind.map(|k| band_fill(k, theme)).or(default_bg);
+            let mut st = Style::default().bg_opt(bg);
             if let Some(fk) = cell.fg_kind {
                 let fg = if cell.glyph == '│' && cell.bg_kind.is_some() {
                     band_fill(fk, theme).mix(band_accent(fk, theme), 0.45)
@@ -216,7 +214,8 @@ pub fn paint_cell_minimap(
     let vp_start = topline.max(1);
     let vp_end = vp_start.saturating_add(viewport_rows.saturating_sub(1));
 
-    let mut sub_colors = vec![theme.bg_alt; sub_rows];
+    let track_bg = theme.surface_bg_alt();
+    let mut sub_colors: Vec<Option<Rgb>> = vec![track_bg; sub_rows];
     for (sr, slot) in sub_colors.iter_mut().enumerate() {
         let line_lo = ((sr * total) / sub_rows + 1).min(total);
         let line_hi = (((sr + 1) * total).saturating_sub(1) / sub_rows + 1)
@@ -239,19 +238,19 @@ pub fn paint_cell_minimap(
         }
 
         *slot = if is_cursor {
-            theme.warn
+            Some(theme.warn)
         } else if let Some(m) = best_mark {
             let fill = band_fill(m.kind, theme);
             let accent = band_accent(m.kind, theme);
             if m.active {
-                accent
+                Some(accent)
             } else {
-                fill.mix(accent, 0.55)
+                Some(fill.mix(accent, 0.55))
             }
         } else if in_vp {
-            theme.bg_selected
+            Some(theme.bg_selected)
         } else {
-            theme.bg_alt
+            track_bg
         };
     }
 
@@ -260,11 +259,64 @@ pub fn paint_cell_minimap(
         let top = sub_colors[r * 2];
         let bot = sub_colors[r * 2 + 1];
         for c in 0..rect.w {
-            if top == bot {
-                screen.set_cell(rect.x + c, y, " ", Style::default().bg(top));
-            } else {
-                screen.set_cell(rect.x + c, y, "▀", Style::default().fg(top).bg(bot));
+            match (top, bot) {
+                (t, b) if t == b => {
+                    screen.set_cell(rect.x + c, y, " ", Style::default().bg_opt(t));
+                }
+                (None, Some(b)) => {
+                    // Keep transparent track in the cell background (terminals
+                    // cannot render transparent foregrounds).
+                    screen.set_cell(rect.x + c, y, "▄", Style::default().fg(b));
+                }
+                (Some(t), b) => {
+                    screen.set_cell(rect.x + c, y, "▀", Style::default().fg(t).bg_opt(b));
+                }
+                (None, None) => unreachable!(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparent_cell_minimap_flips_half_block_for_bottom_only_marks() {
+        let mut theme = Theme::dark();
+        theme.transparent = true;
+        let mut screen = Screen::new(4, 4);
+        screen.resize_and_clear(4, 4, theme.surface_bg());
+
+        // 8 total lines across 4 rows (8 sub-rows):
+        // viewport covers lines 1..=2 (row 0), mark on line 4 (row 1 bottom half).
+        let marks = vec![MinimapMark {
+            kind: HunkKind::Add,
+            start_line: 4,
+            line_count: 1,
+            active: true,
+        }];
+        paint_cell_minimap(
+            &mut screen,
+            Rect::new(0, 0, 1, 4),
+            &marks,
+            8,
+            1,
+            2,
+            None,
+            &theme,
+        );
+
+        // Row 1 has top sub-row (line 3) transparent and bottom sub-row (line 4) colored:
+        // must use lower half block `▄` with transparent bg rather than `▀`.
+        let cell = screen.cell_at(0, 1).unwrap();
+        assert_eq!(cell.glyph, "▄");
+        assert_eq!(cell.style.fg, Some(theme.ok));
+        assert_eq!(cell.style.bg, None);
+
+        // Unmarked rows below stay completely transparent.
+        let empty = screen.cell_at(0, 3).unwrap();
+        assert_eq!(empty.glyph, " ");
+        assert_eq!(empty.style.bg, None);
     }
 }

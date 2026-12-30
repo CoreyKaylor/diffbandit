@@ -109,7 +109,50 @@ Environment variables:
 
 - `DIFFBANDIT_CONNECTOR_RENDERER=auto|kitty|cells`
 - `DIFFBANDIT_CELL_WEDGES=1`
+- `DIFFBANDIT_THEME=<name|path>` (e.g. `terminal`, `tokyo-night`, `gruvbox-dark`, `light`, `nvim`)
+- `DIFFBANDIT_TRANSPARENT=1`
+- `DIFFBANDIT_CONFIG=/path/to/config.toml`
 - `DIFFBANDIT_VCS=auto|git|jj|hg` (force Git, jj, or Mercurial in a colocated repo)
+
+## Themes, Transparent Background & Configuration
+
+DiffBandit ships with built-in color themes, live terminal palette inheritance, transparent background support, and an optional XDG config file (`~/.config/diffbandit/config.toml`):
+
+```sh
+diffbandit --transparent             # inherit your terminal's native background (toggle live with gzt)
+diffbandit --theme terminal          # derive colors live from your terminal palette (OSC 10/11/4)
+diffbandit --theme terminal --transparent
+diffbandit --theme tokyo-night       # use a built-in theme preset
+diffbandit --theme nvim              # reuse diffbandit.nvim's cached Neovim colorscheme
+diffbandit --list-themes             # list all built-in and custom themes
+```
+
+Built-in presets: `dark` (`catppuccin-mocha`), `light`, `terminal`, `nvim`, `catppuccin-latte`, `tokyo-night`, `gruvbox-dark`, `gruvbox-light`, `nord`, `rose-pine`, `kanagawa`, `dracula`, and `one-dark`.
+
+When `--theme terminal` is selected, DiffBandit queries your terminal's live foreground (`OSC 10`), background (`OSC 11`), and 16-color ANSI palette (`OSC 4`) at startup, detects dark vs light automatically, and blends readable diff bands, word emphasis, Kitty Bezier ribbons, commit graph lanes, and syntax highlights to match your terminal theme.
+
+Persist preferences or override individual colors in `~/.config/diffbandit/config.toml` (or place standalone theme files in `~/.config/diffbandit/themes/<name>.toml` with an optional `base = "dark"`):
+
+```toml
+renderer = "auto"            # "auto" | "kitty" | "cells"
+fold = false
+fold_context = 3
+
+[theme]
+name = "terminal"            # built-in preset, "terminal", "nvim", or custom theme name/path
+transparent = true
+
+[theme.colors]               # optional per-token overrides on top of the selected theme
+accent = "#7aa2f7"
+bg_selected = "#292e42"
+
+[theme.ribbons]              # optional diff band & Kitty ribbon overrides
+add = "#1f4d3a"
+delete = "#5e2e3d"
+change = "#2a4365"
+```
+
+Precedence is `CLI flags` > `DIFFBANDIT_*` environment variables > `config.toml` > defaults.
 
 ## Install
 
@@ -341,7 +384,7 @@ Press `?` or `g?` in any view for the live keybinding overlay.
 | `u` | Undo last DiffBandit action (or `jj undo` in Jujutsu repos) |
 | `/` / `n` / `N` | Live fuzzy filter (in panels/workspaces) or incremental search (in diff) |
 | `s` | Toggle scroll-lock ON/OFF |
-| `gzp` / `gzk` | Toggle sidebar panel / toggle Kitty Graphics vs Unicode cell renderer |
+| `gzp` / `gzk` / `gzt` | Toggle sidebar panel / Kitty Graphics vs cell renderer / transparent background |
 | `1`–`4` / `C` `L` `B` `S` `O` | Switch workspaces: Files, Log, Branches/Bookmarks, Stashes/Ops, Time Machine |
 | `cc` | Open commit message modal (`Ctrl-A` toggles amend) |
 | `gf` / `E` | Open file at cursor in `$EDITOR` / hand off live session to `diffbandit.nvim` |

@@ -1890,8 +1890,8 @@ impl MergeView {
                         screen.recolor_row_bg(
                             self.layout.left_gutter,
                             row as u16,
-                            theme.bg,
-                            theme.fold_bg,
+                            theme.surface_bg(),
+                            Some(theme.fold_bg),
                         );
                     }
                     if matches!(
@@ -1901,8 +1901,8 @@ impl MergeView {
                         screen.recolor_row_bg(
                             self.layout.right_gutter,
                             row as u16,
-                            theme.bg,
-                            theme.fold_bg,
+                            theme.surface_bg(),
+                            Some(theme.fold_bg),
                         );
                     }
                 }
@@ -2362,7 +2362,7 @@ impl MergeView {
             *cache_key = key;
             self.gfx.transmitted_any = true;
         }
-        screen.put_kitty_placeholders(gutter, image_id, theme.bg);
+        screen.put_kitty_placeholders(gutter, image_id, theme.surface_bg());
     }
 }
 

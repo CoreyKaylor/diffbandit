@@ -537,6 +537,7 @@ impl ImageDiffState {
             loupe_x: self.loupe_x,
             loupe_y: self.loupe_y,
             theme_bg: theme.bg,
+            transparent_bg: theme.transparent,
             divider_color: theme.border,
             add_color: theme.ok,
             delete_color: theme.accent,
@@ -547,7 +548,7 @@ impl ImageDiffState {
         };
 
         let key = format!(
-            "{}|{}x{}|{}x{}|{:?}|{:.3}|{}|{}|{}|{:?}|{:.2}|{}|{:?}|{}|{}|{},{}|{}|{:.2},{:.2}|{:?}|{:.3}|{}",
+            "{}|{}x{}|{}x{}|{:?}|{:.3}|{}|{}|{}|{:?}|{:.2}|{}|{:?}|{}|{}|{},{}|{}|{:.2},{:.2}|{:?}|{:.3}|{}|{}",
             self.generation,
             img_w,
             img_h,
@@ -572,6 +573,7 @@ impl ImageDiffState {
             self.active_region,
             self.threshold,
             self.ignore_aa,
+            theme.transparent,
         );
 
         if key != self.last_key {
@@ -598,7 +600,7 @@ impl ImageDiffState {
             self.last_key = key;
         }
 
-        screen.put_kitty_placeholders(img_rect, ID_IMAGE_DIFF, theme.bg);
+        screen.put_kitty_placeholders(img_rect, ID_IMAGE_DIFF, theme.surface_bg());
 
         // Render compact 1-2 row Telemetry & Mode HUD at bottom of diff area
         if hud_h >= 1 {

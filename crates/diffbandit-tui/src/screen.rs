@@ -54,6 +54,11 @@ impl Style {
         self
     }
 
+    pub const fn bg_opt(mut self, c: Option<Rgb>) -> Self {
+        self.bg = c;
+        self
+    }
+
     pub const fn ul(mut self, c: Rgb) -> Self {
         self.ul = Some(c);
         self
@@ -104,7 +109,7 @@ impl Screen {
         }
     }
 
-    pub fn resize_and_clear(&mut self, width: u16, height: u16, bg: Rgb) {
+    pub fn resize_and_clear(&mut self, width: u16, height: u16, bg: Option<Rgb>) {
         self.width = width;
         self.height = height;
         let len = (width as usize) * (height as usize);
@@ -113,9 +118,22 @@ impl Screen {
             len,
             Cell {
                 glyph: " ".to_string(),
-                style: Style::default().bg(bg),
+                style: Style::default().bg_opt(bg),
             },
         );
+    }
+
+    /// Clear `style.bg` to `None` on every cell whose background matches one of
+    /// the theme's surface colors so the terminal's native background shows
+    /// through consistently across all views, modals, and Kitty placeholders.
+    pub fn apply_transparent_surfaces(&mut self, surfaces: &[Rgb]) {
+        for cell in &mut self.cells {
+            if let Some(bg) = cell.style.bg {
+                if surfaces.contains(&bg) {
+                    cell.style.bg = None;
+                }
+            }
+        }
     }
 
     #[inline]
@@ -141,7 +159,13 @@ impl Screen {
     /// Recolor cells in `rect` at relative row `rel_row` whose background equals
     /// `from_bg` to `to_bg` (preserves glyphs, Kitty placeholders, and active
     /// connector/ribbon fills).
-    pub fn recolor_row_bg(&mut self, rect: Rect, rel_row: u16, from_bg: Rgb, to_bg: Rgb) {
+    pub fn recolor_row_bg(
+        &mut self,
+        rect: Rect,
+        rel_row: u16,
+        from_bg: Option<Rgb>,
+        to_bg: Option<Rgb>,
+    ) {
         if rel_row >= rect.h {
             return;
         }
@@ -151,8 +175,8 @@ impl Screen {
         }
         for col in rect.x..(rect.x + rect.w).min(self.width) {
             let idx = (y as usize) * (self.width as usize) + (col as usize);
-            if self.cells[idx].style.bg == Some(from_bg) {
-                self.cells[idx].style.bg = Some(to_bg);
+            if self.cells[idx].style.bg == from_bg {
+                self.cells[idx].style.bg = to_bg;
             }
         }
     }
@@ -185,7 +209,7 @@ impl Screen {
     }
 
     /// Paint a rectangular region of Kitty Graphics Unicode placeholder cells.
-    pub fn put_kitty_placeholders(&mut self, rect: Rect, image_id: u32, bg: Rgb) {
+    pub fn put_kitty_placeholders(&mut self, rect: Rect, image_id: u32, bg: Option<Rgb>) {
         self.put_kitty_placeholders_at_offset(rect, image_id, 0, bg);
     }
 
@@ -197,10 +221,10 @@ impl Screen {
         rect: Rect,
         image_id: u32,
         row_offset: usize,
-        bg: Rgb,
+        bg: Option<Rgb>,
     ) {
         let fg = kitty::id_to_rgb(image_id);
-        let style = Style::default().fg(fg).bg(bg);
+        let style = Style::default().fg(fg).bg_opt(bg);
         for r in 0..rect.h {
             for c in 0..rect.w {
                 if let Some(ph) = kitty::placeholder(row_offset + r as usize, c as usize) {

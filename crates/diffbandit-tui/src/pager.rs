@@ -52,6 +52,9 @@ or any terminal pager.
 
 Options:
   --dark | --light          Color palette (matches Lazygit's --{{colorScheme}})
+  --theme NAME|PATH         Built-in preset, terminal, nvim, or custom theme file
+  --transparent             Use terminal's native background color (omit header bg)
+  --no-transparent          Force opaque header background
   --width N, -w N           Output width in columns (matches Lazygit's --width={{width}})
   --renderer=auto|kitty|cells
                             Connector renderer: auto-detect Kitty Bezier ribbons (default),
@@ -87,6 +90,9 @@ pub enum SmartMode {
 #[derive(Debug, Clone)]
 pub struct PagerOptions {
     pub dark: bool,
+    pub dark_explicit: bool,
+    pub theme: Option<String>,
+    pub transparent: Option<bool>,
     pub width: usize,
     pub renderer: RendererMode,
     pub context: isize,
@@ -120,6 +126,9 @@ impl Default for PagerOptions {
         };
         Self {
             dark: true,
+            dark_explicit: false,
+            theme: None,
+            transparent: None,
             width,
             renderer,
             context: 3,
@@ -157,10 +166,35 @@ pub fn parse_pager_args(mode: PagerMode, args: &[String]) -> Result<PagerOptions
             }
             "--dark" => {
                 opts.dark = true;
+                opts.dark_explicit = true;
                 i += 1;
             }
             "--light" => {
                 opts.dark = false;
+                opts.dark_explicit = true;
+                i += 1;
+            }
+            "--transparent" => {
+                opts.transparent = Some(true);
+                i += 1;
+            }
+            "--no-transparent" => {
+                opts.transparent = Some(false);
+                i += 1;
+            }
+            "--theme" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--theme requires a theme name or path".to_string())?;
+                opts.theme = Some(raw.clone());
+                i += 2;
+            }
+            _ if a.starts_with("--theme=") => {
+                let val = &a["--theme=".len()..];
+                if val.is_empty() {
+                    return Err("--theme requires a theme name or path".to_string());
+                }
+                opts.theme = Some(val.to_string());
                 i += 1;
             }
             "--compact" | "--side-by-side" | "--paging=never" => {
@@ -355,7 +389,39 @@ pub fn run_cli(mode: PagerMode, args: &[String]) -> i32 {
         return 0;
     }
 
-    let theme = Theme::load_pager(opts.dark);
+    let cfg = crate::config::load_config().unwrap_or_default();
+    let has_custom_theme = opts.theme.is_some()
+        || (!opts.dark_explicit
+            && (std::env::var("DIFFBANDIT_THEME")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty())
+                || cfg.theme_name.is_some()));
+    let mut theme = if has_custom_theme {
+        match crate::config::resolve_theme(
+            opts.theme.as_deref(),
+            opts.transparent,
+            &cfg,
+            &crate::detect::TerminalPalette::default(),
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("diffbandit: {err}");
+                return 2;
+            }
+        }
+    } else {
+        let mut t = Theme::load_pager(opts.dark);
+        cfg.theme_overrides.apply_to(&mut t);
+        t.transparent = opts
+            .transparent
+            .or_else(|| crate::config::parse_env_bool("DIFFBANDIT_TRANSPARENT"))
+            .or(cfg.transparent)
+            .unwrap_or(false);
+        t
+    };
+    if let Some(tr) = opts.transparent {
+        theme.transparent = tr;
+    }
     let mut ksess = if opts.color && opts.renderer != RendererMode::Cells {
         KittyPagerSession::detect(opts.renderer)
     } else {
@@ -622,6 +688,7 @@ impl KittyPagerSession {
             show_boxes: true,
             display_p3: self.display_p3,
             theme_bg: theme.bg,
+            transparent_bg: theme.transparent,
             divider_color: theme.border,
             ..ImageComposeSpec::default()
         };
@@ -1250,11 +1317,12 @@ fn render_file_header(h: &HeaderInfo<'_>, opts: &PagerOptions, theme: &Theme, ou
     let (clipped, title_w) = truncate_plain(&title, avail);
     let pad_w = opts.width.saturating_sub(1 + title_w + badges_w);
 
+    let bar_bg = theme.surface_bg_bar();
     let mut line = paint(
         &format!(" {clipped}"),
         opts.color,
         Some(theme.fg),
-        Some(theme.bg_bar),
+        bar_bg,
         true,
         false,
         false,
@@ -1264,7 +1332,7 @@ fn render_file_header(h: &HeaderInfo<'_>, opts: &PagerOptions, theme: &Theme, ou
             &format!(" {text}"),
             opts.color,
             Some(*fg),
-            Some(theme.bg_bar),
+            bar_bg,
             false,
             false,
             false,
@@ -1275,7 +1343,7 @@ fn render_file_header(h: &HeaderInfo<'_>, opts: &PagerOptions, theme: &Theme, ou
             &" ".repeat(pad_w),
             opts.color,
             None,
-            Some(theme.bg_bar),
+            bar_bg,
             false,
             false,
             false,

@@ -15,7 +15,7 @@ function __diffbandit_subcommand
             continue
         end
         switch $tok
-            case --renderer --cell-px --fold-context -U --review-out --review-format -w --width --context --tab-width --tabs --color --paging
+            case --renderer --cell-px --theme --fold-context -U --review-out --review-format -w --width --context --tab-width --tabs --color --paging
                 set skip_next 1
             case --
                 return
@@ -104,6 +104,23 @@ function __diffbandit_review_formats
     printf 'json\tStructured JSON payload\n'
 end
 
+function __diffbandit_themes
+    printf 'dark\tCatppuccin Mocha-inspired dark theme (default)\n'
+    printf 'light\tGitHub-inspired light theme\n'
+    printf 'terminal\tDerive colors live from your terminal palette (OSC 10/11/4)\n'
+    printf 'nvim\tReuse diffbandit.nvim cached Neovim colorscheme\n'
+    printf 'catppuccin-mocha\tCatppuccin Mocha\n'
+    printf 'catppuccin-latte\tCatppuccin Latte (light)\n'
+    printf 'tokyo-night\tTokyo Night\n'
+    printf 'gruvbox-dark\tGruvbox Dark\n'
+    printf 'gruvbox-light\tGruvbox Light\n'
+    printf 'nord\tNord\n'
+    printf 'rose-pine\tRosé Pine\n'
+    printf 'kanagawa\tKanagawa Wave\n'
+    printf 'dracula\tDracula\n'
+    printf 'one-dark\tAtom One Dark\n'
+end
+
 # Disable file completions by default; subcommands re-enable as appropriate
 complete -c diffbandit -f
 
@@ -138,6 +155,10 @@ complete -c diffbandit -n "$__diffbandit_tui_cond" -l cell-wedges -d "Use Powerl
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l p3 -d "Force Display P3 Kitty image colorspace"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l srgb -d "Force sRGB Kitty image colorspace"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l cell-px -x -d "Override measured terminal cell pixel size (e.g. 18x36)"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l theme -x -a "(__diffbandit_themes)" -d "Color theme preset, terminal, nvim, or custom theme path"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l transparent -d "Use terminal's native background color (toggle live with gzt)"
+complete -c diffbandit -n "$__diffbandit_tui_cond" -l no-transparent -d "Force opaque theme background"
+complete -c diffbandit -n __diffbandit_needs_command -l list-themes -d "Print available built-in and custom themes and exit"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l fold -d "Start in condensed view (fold unchanged lines outside hunks)"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -l condensed -d "Start in condensed view (alias for --fold)"
 complete -c diffbandit -n "$__diffbandit_tui_cond" -s U -l fold-context -x -d "Start folded with N context lines around each hunk (default 3)"
@@ -165,6 +186,9 @@ complete -c diffbandit -n "__diffbandit_using_command merge" -a "(__diffbandit_c
 set -l __diffbandit_pager_cond "__diffbandit_using_command pager ext-diff"
 complete -c diffbandit -n "$__diffbandit_pager_cond" -l dark -d "Use dark color palette"
 complete -c diffbandit -n "$__diffbandit_pager_cond" -l light -d "Use light color palette"
+complete -c diffbandit -n "$__diffbandit_pager_cond" -l theme -x -a "(__diffbandit_themes)" -d "Color theme preset, terminal, nvim, or custom theme path"
+complete -c diffbandit -n "$__diffbandit_pager_cond" -l transparent -d "Use terminal's native background color"
+complete -c diffbandit -n "$__diffbandit_pager_cond" -l no-transparent -d "Force opaque header background"
 complete -c diffbandit -n "$__diffbandit_pager_cond" -s w -l width -x -d "Output width in columns"
 complete -c diffbandit -n "$__diffbandit_pager_cond" -l renderer -x -a "(__diffbandit_renderer_modes)" -d "Connector renderer mode"
 complete -c diffbandit -n "$__diffbandit_pager_cond" -l kitty -d "Force Kitty Graphics bezier ribbons"

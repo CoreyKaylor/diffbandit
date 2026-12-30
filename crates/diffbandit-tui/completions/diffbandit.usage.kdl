@@ -25,6 +25,14 @@ flag --srgb help="Force sRGB Kitty image colorspace"
 flag --cell-px help="Override measured terminal cell pixel size (e.g. 18x36)" {
     arg <WxH>
 }
+flag --theme help="Color theme preset, terminal, nvim, or custom theme path" {
+    arg <THEME> {
+        choices dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark
+    }
+}
+flag --transparent help="Use terminal's native background color (toggle live with gzt)"
+flag --no-transparent help="Force opaque theme background"
+flag --list-themes help="Print available built-in and custom themes and exit"
 flag --fold help="Start in condensed view (fold unchanged lines outside hunks)"
 flag --condensed help="Start in condensed view (alias for --fold)"
 flag "-U --fold-context" help="Start folded with N context lines around each hunk" default="3" {
@@ -342,6 +350,13 @@ cmd merge help="Open 3-way merge for a conflicted repo file or explicit files" {
 cmd pager help="ANSI + Kitty ribbon pager for Lazygit / git diff (reads stdin)" {
     flag --dark help="Use dark color palette"
     flag --light help="Use light color palette"
+    flag --theme help="Color theme preset, terminal, nvim, or custom theme path" {
+        arg <THEME> {
+            choices dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark
+        }
+    }
+    flag --transparent help="Use terminal's native background color"
+    flag --no-transparent help="Force opaque header background"
     flag "-w --width" help="Output width in columns" {
         arg <N>
     }
@@ -388,6 +403,13 @@ cmd pager help="ANSI + Kitty ribbon pager for Lazygit / git diff (reads stdin)" 
 cmd ext-diff help="GIT_EXTERNAL_DIFF renderer for Lazygit / git diff" {
     flag --dark help="Use dark color palette"
     flag --light help="Use light color palette"
+    flag --theme help="Color theme preset, terminal, nvim, or custom theme path" {
+        arg <THEME> {
+            choices dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark
+        }
+    }
+    flag --transparent help="Use terminal's native background color"
+    flag --no-transparent help="Force opaque header background"
     flag "-w --width" help="Output width in columns" {
         arg <N>
     }

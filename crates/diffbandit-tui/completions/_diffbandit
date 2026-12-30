@@ -45,6 +45,9 @@ _diffbandit() {
     '--p3[Force Display P3 Kitty image colorspace]'
     '--srgb[Force sRGB Kitty image colorspace]'
     '--cell-px=[Override measured terminal cell pixel size (e.g. 18x36)]:WxH:'
+    '--theme=[Color theme preset, terminal, nvim, or custom theme path]:theme:(dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark)'
+    '--transparent[Use terminal native background color (toggle live with gzt)]'
+    '--no-transparent[Force opaque theme background]'
     '--fold[Start in condensed view (fold unchanged lines outside hunks)]'
     '--condensed[Start in condensed view (alias for --fold)]'
     '(-U --fold-context)'{-U,--fold-context}'=[Start folded with N context lines around each hunk]:lines:'
@@ -59,6 +62,9 @@ _diffbandit() {
   pager_opts=(
     '--dark[Use dark color palette]'
     '--light[Use light color palette]'
+    '--theme=[Color theme preset, terminal, nvim, or custom theme path]:theme:(dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark)'
+    '--transparent[Use terminal native background color]'
+    '--no-transparent[Force opaque header background]'
     '(-w --width)'{-w,--width}'=[Output width in columns]:columns:'
     '--renderer=[Connector renderer mode]:mode:(auto kitty cells)'
     '--kitty[Force Kitty Graphics bezier ribbons]'
@@ -104,6 +110,7 @@ _diffbandit() {
     '--staged[Staged changes only]' \
     '--cached[Staged changes only (alias for --staged)]' \
     '--direct[Compare directly with BASE instead of merge-base]' \
+    '--list-themes[Print available built-in and custom themes and exit]' \
     '(-V --version)'{-V,--version}'[Show version]' \
     "${tui_opts[@]}" \
     '1:command or revision:->cmd_or_rev' \

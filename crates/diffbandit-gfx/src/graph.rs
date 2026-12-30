@@ -233,6 +233,24 @@ impl GraphPalette {
         }
     }
 
+    pub const fn light_default() -> Self {
+        Self {
+            bg: Rgb::from_hex(0xffffff),
+            selected_bg: Rgb::from_hex(0xddf4ff),
+            head_core: Rgb::from_hex(0x9a6700),
+            lane_colors: [
+                Rgb::from_hex(0x0969da), // Blue (main)
+                Rgb::from_hex(0x1a7f37), // Green
+                Rgb::from_hex(0x8250df), // Purple
+                Rgb::from_hex(0xbc4c00), // Orange
+                Rgb::from_hex(0x0550ae), // Deep Blue
+                Rgb::from_hex(0xcf222e), // Red
+                Rgb::from_hex(0x9a6700), // Amber
+                Rgb::from_hex(0x1b7c83), // Teal
+            ],
+        }
+    }
+
     pub fn convert(self, cs: ImageColorspace) -> Self {
         let conv = |c: Rgb| match cs {
             ImageColorspace::DisplayP3 => srgb_to_display_p3(c),
@@ -442,6 +460,46 @@ fn draw_aa_circle(
     }
 }
 
+/// Erase pixels inside an anti-aliased disc centered at `(cx, cy)` using
+/// Porter-Duff destination-out so underlying cell backgrounds (including
+/// transparent terminal backgrounds and selected-row highlights) show through.
+fn clear_aa_circle(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+) {
+    let pad = radius + 1.5;
+    let min_x = ((cx - pad).floor() as i32).max(0);
+    let max_x = ((cx + pad).ceil() as i32).min(width as i32 - 1);
+    let min_y = ((cy - pad).floor() as i32).max(0);
+    let max_y = ((cy + pad).ceil() as i32).min(height as i32 - 1);
+
+    for py in min_y..=max_y {
+        let fy = py as f64 + 0.5;
+        for px in min_x..=max_x {
+            let fx = px as f64 + 0.5;
+            let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let cov = (radius + 0.65 - dist).clamp(0.0, 1.0);
+            if cov > 0.001 {
+                let idx = (((py as u32) * width + (px as u32)) * 4) as usize;
+                if idx + 3 < pixels.len() {
+                    let keep = 1.0 - cov;
+                    let new_a = (pixels[idx + 3] as f64 * keep).round().clamp(0.0, 255.0) as u8;
+                    pixels[idx + 3] = new_a;
+                    if new_a == 0 {
+                        pixels[idx] = 0;
+                        pixels[idx + 1] = 0;
+                        pixels[idx + 2] = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Rasterize visible commit-graph rows into a transparent RGBA image ready for
 /// Kitty Graphics transmission.
 pub fn render_graph_rgba(rows: &[GraphRow], spec: &GraphRenderSpec) -> RgbaImage {
@@ -472,11 +530,6 @@ pub fn render_graph_rgba(rows: &[GraphRow], spec: &GraphRenderSpec) -> RgbaImage
         let y_mid = y_top + ch * 0.5;
         let y_bot = y_top + ch;
         let is_selected = spec.selected_row == Some(r_idx);
-        let row_bg = if is_selected {
-            spec.palette.selected_bg
-        } else {
-            spec.palette.bg
-        };
 
         // 1. Pass-through vertical rails.
         for &(lane, col_id) in &row.pass_through {
@@ -534,21 +587,14 @@ pub fn render_graph_rgba(rows: &[GraphRow], spec: &GraphRenderSpec) -> RgbaImage
             );
         }
 
-        // 5. Commit node on top with clean background halo cutout.
+        // 5. Commit node on top with transparent alpha halo cutout so the
+        //    cell background (opaque, selected, or transparent terminal) shows
+        //    through cleanly without baking a hardcoded background color.
         let r = if is_selected { base_r * 1.18 } else { base_r };
-        draw_aa_circle(&mut pixels, width, height, nx, y_mid, r + 1.8, row_bg, 1.0);
+        clear_aa_circle(&mut pixels, width, height, nx, y_mid, r + 1.8);
         draw_aa_circle(&mut pixels, width, height, nx, y_mid, r, ncolor, 1.0);
         if row.is_head {
-            draw_aa_circle(
-                &mut pixels,
-                width,
-                height,
-                nx,
-                y_mid,
-                r * 0.56,
-                row_bg,
-                1.0,
-            );
+            clear_aa_circle(&mut pixels, width, height, nx, y_mid, r * 0.56);
             draw_aa_circle(
                 &mut pixels,
                 width,
@@ -560,16 +606,7 @@ pub fn render_graph_rgba(rows: &[GraphRow], spec: &GraphRenderSpec) -> RgbaImage
                 1.0,
             );
         } else if row.is_merge {
-            draw_aa_circle(
-                &mut pixels,
-                width,
-                height,
-                nx,
-                y_mid,
-                r * 0.45,
-                row_bg,
-                1.0,
-            );
+            clear_aa_circle(&mut pixels, width, height, nx, y_mid, r * 0.45);
         }
     }
 

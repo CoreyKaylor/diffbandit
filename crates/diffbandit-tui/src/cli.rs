@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use diffbandit_gfx::{CellSize, ColorspacePreference, WedgeStyle};
 use diffbandit_vcs::{DiffScope, ReviewExportFormat};
 
+use crate::config::AppConfig;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RendererMode {
     #[default]
@@ -35,6 +37,9 @@ pub struct CliArgs {
     pub wedge_style: WedgeStyle,
     pub colorspace: ColorspacePreference,
     pub cell_px: Option<CellSize>,
+    pub theme: Option<String>,
+    pub transparent: Option<bool>,
+    pub list_themes: bool,
     pub fold_unchanged: bool,
     pub fold_context: usize,
     pub ignore_whitespace: bool,
@@ -48,6 +53,14 @@ pub struct CliArgs {
 
 impl Default for CliArgs {
     fn default() -> Self {
+        Self::from_config(&AppConfig::default())
+    }
+}
+
+impl CliArgs {
+    /// Build baseline CLI options from `config.toml` overlaid with `DIFFBANDIT_*`
+    /// environment variables (CLI flags parsed later take highest precedence).
+    pub fn from_config(cfg: &AppConfig) -> Self {
         let renderer = match std::env::var("DIFFBANDIT_CONNECTOR_RENDERER")
             .ok()
             .as_deref()
@@ -55,7 +68,8 @@ impl Default for CliArgs {
         {
             Some("kitty") => RendererMode::Kitty,
             Some("cells") => RendererMode::Cells,
-            _ => RendererMode::Auto,
+            Some("auto") => RendererMode::Auto,
+            _ => cfg.renderer.unwrap_or(RendererMode::Auto),
         };
         let wedge_style = match std::env::var("DIFFBANDIT_CELL_WEDGES")
             .ok()
@@ -63,18 +77,28 @@ impl Default for CliArgs {
             .map(str::trim)
         {
             Some("1" | "true") => WedgeStyle::CellFill,
-            _ => WedgeStyle::Unicode,
+            Some("0" | "false") => WedgeStyle::Unicode,
+            _ => {
+                if cfg.cell_wedges.unwrap_or(false) {
+                    WedgeStyle::CellFill
+                } else {
+                    WedgeStyle::Unicode
+                }
+            }
         };
-        let fold_unchanged = matches!(
-            std::env::var("DIFFBANDIT_FOLD")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "on")
-        );
+        let fold_unchanged = match std::env::var("DIFFBANDIT_FOLD")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "true" | "on") => true,
+            Some("0" | "false" | "off") => false,
+            _ => cfg.fold.unwrap_or(false),
+        };
         let fold_context = std::env::var("DIFFBANDIT_FOLD_CONTEXT")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
+            .or(cfg.fold_context)
             .unwrap_or(3);
         Self {
             scope: DiffScope::WorkingTree,
@@ -89,9 +113,12 @@ impl Default for CliArgs {
             wedge_style,
             colorspace: ColorspacePreference::Auto,
             cell_px: None,
+            theme: None,
+            transparent: None,
+            list_themes: false,
             fold_unchanged,
             fold_context,
-            ignore_whitespace: false,
+            ignore_whitespace: cfg.ignore_whitespace.unwrap_or(false),
             editable_right: false,
             review_stdout: false,
             review_out: None,
@@ -133,6 +160,10 @@ OPTIONS:
   --cell-wedges      Use Powerline cell-fill diagonal wedges in cell mode
   --p3 | --srgb      Force Kitty image colorspace (default: auto)
   --cell-px WxH      Override measured terminal cell pixel size (e.g. 18x36)
+  --theme NAME|PATH  Color theme: built-in preset, terminal, nvim, or custom theme file
+  --transparent      Use terminal's native background color (toggle live with gzt)
+  --no-transparent   Force opaque theme background (overrides config/env)
+  --list-themes      Print available built-in and custom themes and exit
   --fold             Start in condensed view (fold unchanged lines outside hunks)
   --fold-context N   Start folded with N context lines around each hunk (default 3)
   -b, --ignore-whitespace  Ignore whitespace-only differences (toggle live with gzw)
@@ -161,7 +192,7 @@ KEYS (matching diffbandit.nvim):
     >>               Apply left hunk to right working-tree file
     Space            Stage / unstage active hunk (in diff) or file (in panel)
     C / L            Focus commit panel / focus log
-    gzp / gzk / gzf  Toggle panel / Kitty vs cells / fold unchanged lines
+    gzp / gzk / gzf / gzt  Toggle panel / Kitty vs cells / fold / transparent bg
     za/zo/zc/zR/zM   Toggle / open / close folds across panes (when folded)
     s                Toggle scroll-lock ON/OFF
     gc / gs / V      Add local review comment / suggestion / visual line range
@@ -198,8 +229,16 @@ fn parse_cell_px(val: &str) -> Result<CellSize, String> {
     Ok(CellSize::new(cw, ch))
 }
 
+#[allow(dead_code)]
 pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, String> {
-    let mut cli = CliArgs::default();
+    parse_args_with_config(iter, &AppConfig::default())
+}
+
+pub fn parse_args_with_config<I: IntoIterator<Item = String>>(
+    iter: I,
+    cfg: &AppConfig,
+) -> Result<CliArgs, String> {
+    let mut cli = CliArgs::from_config(cfg);
     let mut positional: Vec<String> = Vec::new();
     let mut direct_flag = false;
     let mut staged_flag = false;
@@ -232,6 +271,28 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<CliArgs, St
             }
             "--p3" => cli.colorspace = ColorspacePreference::DisplayP3,
             "--srgb" => cli.colorspace = ColorspacePreference::Srgb,
+            "--transparent" => cli.transparent = Some(true),
+            "--no-transparent" => cli.transparent = Some(false),
+            "--list-themes" => {
+                cli.list_themes = true;
+                return Ok(cli);
+            }
+            "--theme" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--theme requires a theme name or path".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--theme requires a theme name or path".to_string());
+                }
+                cli.theme = Some(val);
+            }
+            other if other.starts_with("--theme=") => {
+                let val = &other["--theme=".len()..];
+                if val.trim().is_empty() {
+                    return Err("--theme requires a theme name or path".to_string());
+                }
+                cli.theme = Some(val.to_string());
+            }
             "--fold" | "--condensed" => cli.fold_unchanged = true,
             "-b" | "--ignore-whitespace" => cli.ignore_whitespace = true,
             "--review-stdout" | "--print-review" => cli.review_stdout = true,

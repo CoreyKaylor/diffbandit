@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
     compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, zlib,
-    CellSize, GraphCommit, GraphLayout, GraphPalette, GraphRenderSpec, ImageColorspace,
+    CellSize, GraphCommit, GraphLayout, GraphRenderSpec, ImageColorspace,
 };
 use diffbandit_vcs::{CommitDetails, CommitInfo, Repo};
 
@@ -562,12 +562,7 @@ impl LogView {
         let author_w = (table_w / 6).clamp(8, 16);
         let show_author = table_w >= 68;
 
-        let graph_pal = GraphPalette {
-            bg: theme.bg,
-            selected_bg: theme.bg_selected,
-            head_core: theme.warn,
-            lane_colors: GraphPalette::dark_default().lane_colors,
-        };
+        let graph_pal = theme.graph_palette();
 
         // 1. Render Commit Graph column (Kitty Bezier DAG when unfiltered, or clean dots when filtered).
         let sel_offset = (self.selected >= self.scroll && self.selected < end_idx)
@@ -658,9 +653,9 @@ impl LogView {
                 }
                 for r in 0..vis_graph.len() {
                     let row_bg = if sel_offset == Some(r) {
-                        theme.bg_selected
+                        Some(theme.bg_selected)
                     } else {
-                        theme.bg
+                        theme.surface_bg()
                     };
                     screen.put_kitty_placeholders_at_offset(
                         Rect::new(g_rect.x, g_rect.y + r as u16, g_rect.w, 1),

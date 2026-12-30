@@ -627,6 +627,21 @@ impl App {
         self.repo.as_ref().is_some_and(Repo::is_hg)
     }
 
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+        self.invalidate_gfx();
+    }
+
+    pub fn toggle_transparent_bg(&mut self) {
+        self.theme.transparent = !self.theme.transparent;
+        self.status_msg = if self.theme.transparent {
+            "Background: transparent (gzt for opaque)".to_string()
+        } else {
+            "Background: opaque (gzt for transparent)".to_string()
+        };
+        self.invalidate_gfx();
+    }
+
     pub fn invalidate_gfx(&mut self) {
         self.gfx_cache.ribbon_key.clear();
         self.gfx_cache.left_mm_key.clear();
@@ -7061,6 +7076,10 @@ impl App {
                         self.toggle_ignore_whitespace();
                         return;
                     }
+                    "gzt" => {
+                        self.toggle_transparent_bg();
+                        return;
+                    }
                     "gzh" => {
                         if let Some(ref mut mv) = self.merge_view {
                             self.status_msg = mv.toggle_local_pane();
@@ -7899,6 +7918,10 @@ impl App {
                         self.invalidate_gfx();
                         return;
                     }
+                    "gzt" => {
+                        self.toggle_transparent_bg();
+                        return;
+                    }
                     "\x17h" => {
                         self.log_view.focus = LogFocus::Commits;
                         return;
@@ -8132,6 +8155,10 @@ impl App {
                             "Renderer: Unicode cell fork diagram".to_string()
                         };
                         self.invalidate_gfx();
+                        return;
+                    }
+                    "gzt" => {
+                        self.toggle_transparent_bg();
                         return;
                     }
                     "\x17h" => {
@@ -9203,7 +9230,8 @@ impl App {
     /// Render the complete frame and return the atomic ANSI + Kitty Graphics byte string.
     pub fn render(&mut self, width: u16, height: u16) -> String {
         self.compute_layout(width, height);
-        self.screen.resize_and_clear(width, height, self.theme.bg);
+        self.screen
+            .resize_and_clear(width, height, self.theme.surface_bg());
 
         let mut kitty_prefix = std::mem::take(&mut self.pending_kitty_deletes);
         if !self.pending_osc52.is_empty() {
@@ -9315,6 +9343,14 @@ impl App {
             pr.render_modal(&mut self.screen, &self.theme);
         } else if self.local_review.modal.is_some() {
             self.local_review.render_modal(&mut self.screen, &self.theme);
+        }
+
+        if self.theme.transparent {
+            self.screen.apply_transparent_surfaces(&[
+                self.theme.bg,
+                self.theme.bg_alt,
+                self.theme.bg_bar,
+            ]);
         }
 
         self.screen.render_ansi(&kitty_prefix)
@@ -9570,21 +9606,26 @@ impl App {
         let mut x = 0u16;
         if self.use_kitty && bar.w >= 4 {
             if !self.gfx_cache.logo_transmitted {
-                // Alpha-composite the 64x64 emblem over `theme.bg_bar` so it blends
-                // cleanly into the top bar with crisp edges and accurate colorspace.
+                // In transparent mode preserve straight alpha so Kitty/Ghostty
+                // composites the emblem directly over the terminal's true
+                // background; in opaque mode pre-composite over `theme.bg_bar`.
                 let bg = self.theme.bg_bar;
                 let mut pixels = Vec::with_capacity(TITLE_LOGO_RGBA.len());
                 for px in TITLE_LOGO_RGBA.chunks_exact(4) {
-                    let a = px[3] as f64 / 255.0;
-                    let r = ((px[0] as f64) * a + (bg.r as f64) * (1.0 - a)).round() as u8;
-                    let g = ((px[1] as f64) * a + (bg.g as f64) * (1.0 - a)).round() as u8;
-                    let b = ((px[2] as f64) * a + (bg.b as f64) * (1.0 - a)).round() as u8;
-                    let raw = Rgb::new(r, g, b);
+                    let (raw, alpha) = if self.theme.transparent {
+                        (Rgb::new(px[0], px[1], px[2]), px[3])
+                    } else {
+                        let a = px[3] as f64 / 255.0;
+                        let r = ((px[0] as f64) * a + (bg.r as f64) * (1.0 - a)).round() as u8;
+                        let g = ((px[1] as f64) * a + (bg.g as f64) * (1.0 - a)).round() as u8;
+                        let b = ((px[2] as f64) * a + (bg.b as f64) * (1.0 - a)).round() as u8;
+                        (Rgb::new(r, g, b), 255)
+                    };
                     let c = match self.colorspace {
                         ImageColorspace::DisplayP3 => diffbandit_gfx::srgb_to_display_p3(raw),
                         ImageColorspace::Srgb => raw,
                     };
-                    pixels.extend_from_slice(&[c.r, c.g, c.b, 255]);
+                    pixels.extend_from_slice(&[c.r, c.g, c.b, alpha]);
                 }
                 let compressed = zlib::compress_zlib(&pixels);
                 let chunks = kitty::transmit_virtual(&TransmitOptions::direct(
@@ -9610,7 +9651,7 @@ impl App {
             self.screen.put_kitty_placeholders(
                 Rect::new(x, 0, 2, 1),
                 ID_TITLE_LOGO,
-                self.theme.bg_bar,
+                self.theme.surface_bg_bar(),
             );
             x += 3; // 2 logo cols + 1 breathing-room space
         }
@@ -10537,8 +10578,8 @@ impl App {
                     self.screen.recolor_row_bg(
                         self.layout.gutter,
                         row as u16,
-                        self.theme.bg,
-                        self.theme.fold_bg,
+                        self.theme.surface_bg(),
+                        Some(self.theme.fold_bg),
                     );
                 }
             }
@@ -11031,7 +11072,7 @@ impl App {
             self.gfx_cache.transmitted_any = true;
         }
         self.screen
-            .put_kitty_placeholders(g, ID_RIBBONS, self.theme.bg);
+            .put_kitty_placeholders(g, ID_RIBBONS, self.theme.surface_bg());
 
         // Left & right pixel-resolution overview minimaps
         let mm_pal = self.theme.minimap.convert(self.colorspace);
@@ -11117,7 +11158,7 @@ impl App {
                 self.gfx_cache.transmitted_any = true;
             }
             self.screen
-                .put_kitty_placeholders(rect, img_id, self.theme.bg);
+                .put_kitty_placeholders(rect, img_id, self.theme.surface_bg());
         }
     }
 
@@ -13058,7 +13099,7 @@ impl App {
             ("Stashes (4)", "Enter inspect │ a apply │ p pop │ d drop │ Z new stash"),
             ("f / p / P", "Panel: fetch (--prune) │ pull │ push (auto -u origin)"),
             ("t / za / h / l", "Panel: toggle tree/list │ collapse/expand folder"),
-            ("gzp / gzk / gzf / gzw", "Toggle panel │ Kitty vs cells │ fold │ ignore whitespace"),
+            ("gzp / gzk / gzf / gzw / gzt", "Toggle panel │ Kitty vs cells │ fold │ whitespace │ transparent bg"),
             ("za/zo/zc/zR/zM", "Diff/Merge: toggle/open/close folds (Enter opens fold)"),
             ("Space / >> / g> / u", "Stage │ apply left hunk │ keep only this hunk │ undo"),
             ("a", "Panel: file actions (discard, delete untracked, ignore)"),
@@ -17063,6 +17104,82 @@ echo '{{}}'
         let stdout_txt = app.take_stdout_review().expect("stdout review payload");
         assert!(stdout_txt.contains("Please fix auth checks."));
         assert!(stdout_txt.contains("Should return false on empty token!"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transparent_mode_omits_surface_bgs_and_toggles_live_with_gzt() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit-transparent-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = dir.join("left.rs");
+        let right = dir.join("right.rs");
+        std::fs::write(&left, "fn main() {\n    let a = 1;\n}\n").unwrap();
+        std::fs::write(
+            &right,
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+        )
+        .unwrap();
+
+        let cli = crate::cli::parse_args(vec![
+            "diff".into(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), true, false, None).unwrap();
+
+        // Opaque by default: bottom bar & empty canvas cells paint explicit bg.
+        let opaque_ansi = app.render(100, 24);
+        assert!(!app.theme.transparent);
+        let bottom_cell = app.screen.cell_at(99, 23).unwrap();
+        assert_eq!(bottom_cell.style.bg, Some(app.theme.bg_bar));
+        assert!(opaque_ansi.contains("\x1b[0;"));
+
+        // Toggle transparent live with `gzt`.
+        for ch in "gzt".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.theme.transparent);
+        let trans_ansi = app.render(100, 24);
+
+        // Surface cells (bottom bar, empty canvas below file, Kitty gutter) have no bg!
+        assert_eq!(app.screen.cell_at(99, 23).unwrap().style.bg, None);
+        let empty_y = app.layout.left_code.y + 10;
+        assert_eq!(
+            app.screen.cell_at(app.layout.left_code.x + 2, empty_y).unwrap().style.bg,
+            None
+        );
+        assert_eq!(
+            app.screen.cell_at(app.layout.gutter.x, empty_y).unwrap().style.bg,
+            None
+        );
+
+        // Semantic diff add band on right line 4 (non-cursor) & DiffBandit badge stay opaque!
+        let added_y = app.layout.right_code.y + 3;
+        assert_eq!(
+            app.screen
+                .cell_at(app.layout.right_code.x + 2, added_y)
+                .unwrap()
+                .style
+                .bg,
+            Some(app.theme.ribbons.add.fill)
+        );
+        let badge_cell = app.screen.cell_at(5, 0).unwrap();
+        assert_eq!(badge_cell.style.bg, Some(app.theme.accent));
+        assert_eq!(badge_cell.style.fg, Some(app.theme.bg_bar));
+        // Transparent logo + ribbons re-transmitted on toggle.
+        assert!(trans_ansi.contains("\x1b_G"));
+
+        // Toggle back off with `gzt`.
+        for ch in "gzt".chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(!app.theme.transparent);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

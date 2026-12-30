@@ -26,6 +26,31 @@ impl Rgb {
         }
     }
 
+    /// Parse a hex color string (`"#rrggbb"`, `"rrggbb"`, or `"#rgb"`).
+    pub fn from_hex_str(s: &str) -> Option<Self> {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        match hex.len() {
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Self::new(r, g, b))
+            }
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
+                Some(Self::new(r * 17, g * 17, b * 17))
+            }
+            _ => None,
+        }
+    }
+
+    /// Relative perceptual luminance in `[0.0, 1.0]` (ITU-R BT.709 / sRGB).
+    pub fn luminance(self) -> f64 {
+        0.2126 * linearize(self.r) + 0.7152 * linearize(self.g) + 0.0722 * linearize(self.b)
+    }
+
     /// Convert to `#rrggbb` lowercase hex string.
     pub fn to_hex_string(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)

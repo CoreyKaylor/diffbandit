@@ -41,9 +41,10 @@ _diffbandit() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local subcommands="review compare show log pr reflog ops diff folder edit merge pager ext-diff completions"
-    local tui_opts="--renderer --cells --kitty --cell-wedges --p3 --srgb --cell-px --fold --condensed --fold-context -U -b --ignore-whitespace --review-stdout --review-out --review-format -h --help"
-    local top_opts="--staged --cached --direct -V --version $tui_opts"
-    local pager_opts="--dark --light -w --width --renderer --kitty --cells -U --context --full --smart --no-smart --moves --no-moves --syntax --no-syntax --color --no-color --tab-width --tabs -b --ignore-whitespace --paging --side-by-side --compact -h --help"
+    local themes="dark light terminal nvim catppuccin-mocha catppuccin-latte tokyo-night gruvbox-dark gruvbox-light nord rose-pine kanagawa dracula one-dark"
+    local tui_opts="--renderer --cells --kitty --cell-wedges --p3 --srgb --cell-px --theme --transparent --no-transparent --fold --condensed --fold-context -U -b --ignore-whitespace --review-stdout --review-out --review-format -h --help"
+    local top_opts="--staged --cached --direct --list-themes -V --version $tui_opts"
+    local pager_opts="--dark --light --theme --transparent --no-transparent -w --width --renderer --kitty --cells -U --context --full --smart --no-smart --moves --no-moves --syntax --no-syntax --color --no-color --tab-width --tabs -b --ignore-whitespace --paging --side-by-side --compact -h --help"
 
     # Find active subcommand (ignoring leading flags and their values)
     local subcmd=""
@@ -55,7 +56,7 @@ _diffbandit() {
             continue
         fi
         case "${COMP_WORDS[i]}" in
-            --renderer|--cell-px|--fold-context|-U|--review-out|--review-format|-w|--width|--context|--tab-width|--tabs|--color|--paging)
+            --renderer|--cell-px|--theme|--fold-context|-U|--review-out|--review-format|-w|--width|--context|--tab-width|--tabs|--color|--paging)
                 skip=1
                 ;;
             --)
@@ -88,6 +89,10 @@ _diffbandit() {
             COMPREPLY=( $(compgen -W "never" -P "--paging=" -- "${cur#--paging=}") )
             return 0
             ;;
+        --theme=*)
+            COMPREPLY=( $(compgen -W "$themes" -P "--theme=" -- "${cur#--theme=}") )
+            return 0
+            ;;
         --review-format=*)
             COMPREPLY=( $(compgen -W "markdown compact json" -P "--review-format=" -- "${cur#--review-format=}") )
             return 0
@@ -98,6 +103,10 @@ _diffbandit() {
     case "$prev" in
         --renderer)
             COMPREPLY=( $(compgen -W "auto kitty cells" -- "$cur") )
+            return 0
+            ;;
+        --theme)
+            COMPREPLY=( $(compgen -W "$themes" -- "$cur") $(compgen -f -- "$cur") )
             return 0
             ;;
         --review-format)
