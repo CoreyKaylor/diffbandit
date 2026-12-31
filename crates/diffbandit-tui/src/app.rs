@@ -2216,10 +2216,12 @@ impl App {
             Some(s) => format!("L{s}-L{end_line}"),
             None => format!("L{end_line}"),
         };
-        let initial_text = if is_suggestion {
-            format!("```suggestion\n{}\n```", raw_snippet.join("\n"))
+        let (initial_text, initial_cursor) = if is_suggestion {
+            let prefix = format!("```suggestion\n{}", raw_snippet.join("\n"));
+            let cursor = prefix.chars().count();
+            (format!("{prefix}\n```"), cursor)
         } else {
-            String::new()
+            (String::new(), 0)
         };
         let title = if is_suggestion {
             "Stage Code Suggestion".to_string()
@@ -2244,6 +2246,7 @@ impl App {
                 },
                 context_lines,
                 text: initial_text,
+                cursor: initial_cursor,
             }));
         }
         self.invalidate_gfx();
@@ -2668,7 +2671,21 @@ impl App {
                             pr.modal = Some(PrModal::Composer(comp));
                         }
                     }
-                    _ => {}
+                    code => {
+                        match code {
+                            KeyCode::Delete => comp.delete(),
+                            KeyCode::Left => comp.move_left(),
+                            KeyCode::Right => comp.move_right(),
+                            KeyCode::Up => comp.move_up(),
+                            KeyCode::Down => comp.move_down(),
+                            KeyCode::Home => comp.move_home(),
+                            KeyCode::End => comp.move_end(),
+                            _ => return,
+                        }
+                        if let Some(ref mut pr) = self.pr_review {
+                            pr.modal = Some(PrModal::Composer(comp));
+                        }
+                    }
                 }
             }
 
@@ -2750,6 +2767,7 @@ impl App {
                                     },
                                     context_lines: Vec::new(),
                                     text: String::new(),
+                                    cursor: 0,
                                 }));
                             }
                         } else {
@@ -2792,6 +2810,7 @@ impl App {
                                     target: ComposerTarget::EditStaged { staged_id: *sid },
                                     context_lines: Vec::new(),
                                     text: body.clone(),
+                                    cursor: body.chars().count(),
                                 }));
                             }
                         } else {
@@ -2958,6 +2977,7 @@ impl App {
                                 target: ComposerTarget::PrTimelineComment,
                                 context_lines: Vec::new(),
                                 text: String::new(),
+                                cursor: 0,
                             }));
                         }
                     }
@@ -16292,6 +16312,14 @@ echo '{{}}'
             app.pr_review.as_ref().unwrap().modal,
             Some(PrModal::Composer(_))
         ));
+        // The cursor starts inside the fence and moves up; long lines wrap instead of being clipped.
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        let long_line = format!("// {}wrapped-tail", "word ".repeat(20));
+        for ch in long_line.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.render(160, 36).contains("wrapped-tail"));
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(app.pr_review.as_ref().unwrap().staged.comments.len(), 2);
         let sug = &app.pr_review.as_ref().unwrap().staged.comments[1];
@@ -16299,6 +16327,7 @@ echo '{{}}'
         assert_eq!(sug.start_line, Some(2));
         assert_eq!(sug.line, 3);
         assert!(sug.body.contains("```suggestion"));
+        assert!(sug.body.starts_with(&format!("```suggestion\n{long_line}")), "{}", sug.body);
 
         // 7. Cycle PR diff scopes (`m`): Full PR -> Commit 1/2 -> Since My Last Review -> Full PR.
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));

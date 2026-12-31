@@ -26,21 +26,21 @@ pub enum LocalComposerTarget {
 }
 
 #[derive(Debug, Clone)]
-pub struct LocalComposerModal {
+pub struct LocalComposerModal<T = LocalComposerTarget> {
     pub title: String,
     pub subtitle: String,
-    pub target: LocalComposerTarget,
+    pub target: T,
     pub context_lines: Vec<String>,
     pub text: String,
     /// Character index into `self.text` (`0..=self.text.chars().count()`).
     pub cursor: usize,
 }
 
-impl LocalComposerModal {
+impl<T> LocalComposerModal<T> {
     pub fn new(
         title: String,
         subtitle: String,
-        target: LocalComposerTarget,
+        target: T,
         context_lines: Vec<String>,
         text: String,
         cursor: Option<usize>,
@@ -350,7 +350,17 @@ impl LocalReviewSession {
             return;
         };
         match modal {
-            LocalReviewModal::Composer(c) => render_composer(screen, theme, c),
+            LocalReviewModal::Composer(c) => {
+                let action_hint = match c.target {
+                    LocalComposerTarget::Edit { .. } => {
+                        "Ctrl-S: save edit   Arrows: move cursor   Enter: newline   Esc: cancel"
+                    }
+                    LocalComposerTarget::New { .. } => {
+                        "Ctrl-S: add comment   Arrows: move cursor   Enter: newline   Esc: cancel"
+                    }
+                };
+                render_composer(screen, theme, c, action_hint)
+            }
             LocalReviewModal::Drawer {
                 path,
                 side,
@@ -389,7 +399,27 @@ fn side_label(side: PrDiffSide) -> &'static str {
     }
 }
 
-fn render_composer(screen: &mut Screen, theme: &Theme, c: &LocalComposerModal) {
+/// Split `line` into rows of at most `width` columns, breaking after spaces and
+/// keeping indentation (unlike `wrap_lines`, which collapses whitespace).
+fn wrap_editor_line(line: &str, width: usize) -> Vec<String> {
+    let chars: Vec<char> = line.replace('\t', "    ").chars().collect();
+    let mut rest = chars.as_slice();
+    let mut rows = Vec::new();
+    while rest.len() > width {
+        let cut = rest[..=width].iter().rposition(|&c| c == ' ').map_or(width, |i| i + 1);
+        rows.push(rest[..cut].iter().collect());
+        rest = &rest[cut..];
+    }
+    rows.push(rest.iter().collect());
+    rows
+}
+
+pub fn render_composer<T>(
+    screen: &mut Screen,
+    theme: &Theme,
+    c: &LocalComposerModal<T>,
+    action_hint: &str,
+) {
     let rect = centered_rect(screen, 86, 24);
     let bg = theme.bg_alt;
     screen.fill_rect(rect, Style::default().bg(bg));
@@ -436,47 +466,34 @@ fn render_composer(screen: &mut Screen, theme: &Theme, c: &LocalComposerModal) {
     let ed_h = footer_y.saturating_sub(y);
     if ed_h > 0 {
         screen.fill_rect(Rect::new(x, y, inner_w, ed_h), Style::default().bg(theme.bg));
-        let raw_lines: Vec<&str> = if c.text.is_empty() {
-            vec![""]
-        } else {
-            c.text.split('\n').collect()
-        };
         let (cur_line, cur_col) = c.cursor_line_col();
+        let mut rows = Vec::new();
+        let mut cur_row = 0;
+        for (i, line) in c.text.split('\n').enumerate() {
+            let mut display: Vec<char> = line.chars().collect();
+            if i == cur_line {
+                display.insert(cur_col, '█');
+            }
+            let wrapped =
+                wrap_editor_line(&String::from_iter(display), inner_w.saturating_sub(2) as usize);
+            if i == cur_line {
+                cur_row = rows.len() + wrapped.iter().position(|r| r.contains('█')).unwrap_or(0);
+            }
+            rows.extend(wrapped);
+        }
         let visible = ed_h as usize;
-        let start = if cur_line >= visible {
-            cur_line + 1 - visible
-        } else {
-            0
-        };
-        for (i, line) in raw_lines.iter().skip(start).take(visible).enumerate() {
-            let line_idx = start + i;
-            let display = if line_idx == cur_line {
-                let chars: Vec<char> = line.chars().collect();
-                let split = cur_col.min(chars.len());
-                let before: String = chars[..split].iter().collect();
-                let after: String = chars[split..].iter().collect();
-                format!("{before}█{after}")
-            } else {
-                (*line).to_string()
-            };
+        let start = (cur_row + 1).saturating_sub(visible);
+        for (i, display) in rows.iter().skip(start).take(visible).enumerate() {
             screen.put_str(
                 x + 1,
                 y + i as u16,
                 inner_w.saturating_sub(2),
-                &display,
+                display,
                 Style::default().fg(theme.fg).bg(theme.bg),
             );
         }
     }
 
-    let action_hint = match c.target {
-        LocalComposerTarget::Edit { .. } => {
-            "Ctrl-S: save edit   Arrows: move cursor   Enter: newline   Esc: cancel"
-        }
-        LocalComposerTarget::New { .. } => {
-            "Ctrl-S: add comment   Arrows: move cursor   Enter: newline   Esc: cancel"
-        }
-    };
     screen.put_str(
         x,
         footer_y,

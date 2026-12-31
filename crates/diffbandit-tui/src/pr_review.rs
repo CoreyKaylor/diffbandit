@@ -7,6 +7,7 @@ use diffbandit_vcs::pr::{
     PrReviewThread, ReviewEvent, StagedComment, StagedReview,
 };
 
+use crate::local_review::{render_composer, LocalComposerModal};
 use crate::pr_view::wrap_lines;
 use crate::screen::{Rect, Screen, Style};
 use crate::theme::Theme;
@@ -35,28 +36,7 @@ pub enum ComposerTarget {
     PrTimelineComment,
 }
 
-#[derive(Debug, Clone)]
-pub struct ComposerModal {
-    pub title: String,
-    pub subtitle: String,
-    pub target: ComposerTarget,
-    pub context_lines: Vec<String>,
-    pub text: String,
-}
-
-impl ComposerModal {
-    pub fn push_char(&mut self, c: char) {
-        self.text.push(c);
-    }
-
-    pub fn push_newline(&mut self) {
-        self.text.push('\n');
-    }
-
-    pub fn backspace(&mut self) {
-        self.text.pop();
-    }
-}
+pub type ComposerModal = LocalComposerModal<ComposerTarget>;
 
 /// Filter tabs inside the PR-wide Thread Inbox modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,90 +477,12 @@ fn centered_rect(screen: &Screen, max_w: u16, max_h: u16) -> Rect {
 }
 
 fn render_composer_modal(screen: &mut Screen, theme: &Theme, c: &ComposerModal) {
-    let rect = centered_rect(screen, 86, 24);
-    let bg = theme.bg_alt;
-    screen.fill_rect(rect, Style::default().bg(bg));
-    screen.draw_box(
-        rect,
-        &c.title,
-        Style::default().fg(theme.border_focused).bg(bg),
-        Style::default().fg(theme.accent).bg(bg).bold(),
-    );
-
-    let x = rect.x + 2;
-    let inner_w = rect.w.saturating_sub(4);
-    let mut y = rect.y + 1;
-    let footer_y = rect.y + rect.h - 2;
-
-    screen.put_str(
-        x,
-        y,
-        inner_w,
-        &c.subtitle,
-        Style::default().fg(theme.fg_muted).bg(bg),
-    );
-    y += 1;
-
-    // Context code snippet preview (up to 4 lines)
-    if !c.context_lines.is_empty() {
-        let max_ctx = 4.min(c.context_lines.len());
-        for ctx in c.context_lines.iter().take(max_ctx) {
-            if y + 4 >= footer_y {
-                break;
-            }
-            screen.fill_rect(Rect::new(x, y, inner_w, 1), Style::default().bg(theme.bg));
-            screen.put_str(
-                x + 1,
-                y,
-                inner_w.saturating_sub(2),
-                ctx,
-                Style::default().fg(theme.fg_dim).bg(theme.bg),
-            );
-            y += 1;
-        }
-        y += 1;
-    }
-
-    // Multiline editor box
-    let ed_h = footer_y.saturating_sub(y);
-    if ed_h > 0 {
-        screen.fill_rect(Rect::new(x, y, inner_w, ed_h), Style::default().bg(theme.bg));
-        let raw_lines: Vec<&str> = if c.text.is_empty() {
-            vec![""]
-        } else {
-            c.text.split('\n').collect()
-        };
-        let visible = ed_h as usize;
-        let start = raw_lines.len().saturating_sub(visible);
-        for (i, line) in raw_lines.iter().skip(start).take(visible).enumerate() {
-            let is_last = start + i + 1 == raw_lines.len();
-            let display = if is_last {
-                format!("{line}█")
-            } else {
-                (*line).to_string()
-            };
-            screen.put_str(
-                x + 1,
-                y + i as u16,
-                inner_w.saturating_sub(2),
-                &display,
-                Style::default().fg(theme.fg).bg(theme.bg),
-            );
-        }
-    }
-
     let action_hint = match c.target {
-        ComposerTarget::PrTimelineComment => "Ctrl-S: post PR comment   Enter: newline   Esc: cancel",
-        ComposerTarget::EditStaged { .. } => "Ctrl-S: save edit   Enter: newline   Esc: cancel",
-        _ => "Ctrl-S: stage for review   Enter: newline   Esc: cancel",
+        ComposerTarget::PrTimelineComment => "Ctrl-S: post PR comment   Arrows: move cursor   Enter: newline   Esc: cancel",
+        ComposerTarget::EditStaged { .. } => "Ctrl-S: save edit   Arrows: move cursor   Enter: newline   Esc: cancel",
+        _ => "Ctrl-S: stage for review   Arrows: move cursor   Enter: newline   Esc: cancel",
     };
-    screen.put_str(
-        x,
-        footer_y,
-        inner_w,
-        action_hint,
-        Style::default().fg(theme.accent).bg(bg),
-    );
+    render_composer(screen, theme, c, action_hint);
 }
 
 #[allow(clippy::too_many_arguments)]
