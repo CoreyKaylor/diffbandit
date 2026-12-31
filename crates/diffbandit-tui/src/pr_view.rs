@@ -843,45 +843,19 @@ impl PrView {
     }
 }
 
+/// Wrap each line to `max_width` columns, breaking after spaces and keeping indentation.
 pub fn wrap_lines(text: &str, max_width: usize) -> Vec<String> {
     let w = max_width.max(8);
     let mut out = Vec::new();
     for raw_line in text.lines() {
-        if raw_line.is_empty() {
-            out.push(String::new());
-            continue;
+        let chars: Vec<char> = raw_line.replace('\t', "    ").chars().collect();
+        let mut rest = chars.as_slice();
+        while rest.len() > w {
+            let cut = rest[..=w].iter().rposition(|&c| c == ' ').map_or(w, |i| i + 1);
+            out.push(rest[..cut].iter().collect());
+            rest = &rest[cut..];
         }
-        let mut cur = String::new();
-        let mut cur_len = 0usize;
-        for word in raw_line.split_whitespace() {
-            let wl = word.chars().count();
-            if cur_len > 0 && cur_len + 1 + wl > w {
-                out.push(cur);
-                cur = String::new();
-                cur_len = 0;
-            }
-            if cur_len > 0 {
-                cur.push(' ');
-                cur_len += 1;
-            }
-            if wl > w {
-                for ch in word.chars() {
-                    if cur_len >= w {
-                        out.push(cur);
-                        cur = String::new();
-                        cur_len = 0;
-                    }
-                    cur.push(ch);
-                    cur_len += 1;
-                }
-            } else {
-                cur.push_str(word);
-                cur_len += wl;
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
+        out.push(rest.iter().collect());
     }
     out
 }

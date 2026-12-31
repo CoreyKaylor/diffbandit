@@ -2653,35 +2653,8 @@ impl App {
                         }
                         self.invalidate_gfx();
                     }
-                    KeyCode::Enter => {
-                        comp.push_newline();
-                        if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(comp));
-                        }
-                    }
-                    KeyCode::Backspace => {
-                        comp.backspace();
-                        if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(comp));
-                        }
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        comp.push_char(c);
-                        if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(comp));
-                        }
-                    }
-                    code => {
-                        match code {
-                            KeyCode::Delete => comp.delete(),
-                            KeyCode::Left => comp.move_left(),
-                            KeyCode::Right => comp.move_right(),
-                            KeyCode::Up => comp.move_up(),
-                            KeyCode::Down => comp.move_down(),
-                            KeyCode::Home => comp.move_home(),
-                            KeyCode::End => comp.move_end(),
-                            _ => return,
-                        }
+                    _ => {
+                        comp.handle_key(key);
                         if let Some(ref mut pr) = self.pr_review {
                             pr.modal = Some(PrModal::Composer(comp));
                         }
@@ -3651,47 +3624,10 @@ impl App {
                         self.local_review.modal = None;
                         self.invalidate_gfx();
                     }
-                    KeyCode::Enter => {
-                        comp.push_newline();
+                    _ => {
+                        comp.handle_key(key);
                         self.local_review.modal = Some(LocalReviewModal::Composer(comp));
                     }
-                    KeyCode::Backspace => {
-                        comp.backspace();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Delete => {
-                        comp.delete();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Left => {
-                        comp.move_left();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Right => {
-                        comp.move_right();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Up => {
-                        comp.move_up();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Down => {
-                        comp.move_down();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Home => {
-                        comp.move_home();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::End => {
-                        comp.move_end();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        comp.push_char(c);
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    _ => {}
                 }
             }
 

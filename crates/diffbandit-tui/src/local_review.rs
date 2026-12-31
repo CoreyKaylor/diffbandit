@@ -2,6 +2,7 @@
 //! review-wide inbox, multi-format export modal (clipboard / file / stdout),
 //! and unexported-drafts exit guard.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use diffbandit_vcs::{CodeContextLine, LocalReview, PrDiffSide, ReviewExportFormat};
 
 use crate::pr_review::{compact_snippet, LineThreadBadge};
@@ -171,6 +172,23 @@ impl<T> LocalComposerModal<T> {
     pub fn move_end(&mut self) {
         let (line, _) = self.cursor_line_col();
         self.cursor = self.char_index_for_line_col(line, usize::MAX);
+    }
+
+    /// Apply an editing or cursor key. Other keys are ignored.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.push_newline(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Up => self.move_up(),
+            KeyCode::Down => self.move_down(),
+            KeyCode::Home => self.move_home(),
+            KeyCode::End => self.move_end(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => self.push_char(c),
+            _ => {}
+        }
     }
 }
 
@@ -399,21 +417,6 @@ fn side_label(side: PrDiffSide) -> &'static str {
     }
 }
 
-/// Split `line` into rows of at most `width` columns, breaking after spaces and
-/// keeping indentation (unlike `wrap_lines`, which collapses whitespace).
-fn wrap_editor_line(line: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = line.replace('\t', "    ").chars().collect();
-    let mut rest = chars.as_slice();
-    let mut rows = Vec::new();
-    while rest.len() > width {
-        let cut = rest[..=width].iter().rposition(|&c| c == ' ').map_or(width, |i| i + 1);
-        rows.push(rest[..cut].iter().collect());
-        rest = &rest[cut..];
-    }
-    rows.push(rest.iter().collect());
-    rows
-}
-
 pub fn render_composer<T>(
     screen: &mut Screen,
     theme: &Theme,
@@ -466,21 +469,10 @@ pub fn render_composer<T>(
     let ed_h = footer_y.saturating_sub(y);
     if ed_h > 0 {
         screen.fill_rect(Rect::new(x, y, inner_w, ed_h), Style::default().bg(theme.bg));
-        let (cur_line, cur_col) = c.cursor_line_col();
-        let mut rows = Vec::new();
-        let mut cur_row = 0;
-        for (i, line) in c.text.split('\n').enumerate() {
-            let mut display: Vec<char> = line.chars().collect();
-            if i == cur_line {
-                display.insert(cur_col, '█');
-            }
-            let wrapped =
-                wrap_editor_line(&String::from_iter(display), inner_w.saturating_sub(2) as usize);
-            if i == cur_line {
-                cur_row = rows.len() + wrapped.iter().position(|r| r.contains('█')).unwrap_or(0);
-            }
-            rows.extend(wrapped);
-        }
+        let mut text = c.text.clone();
+        text.insert(c.byte_index_of(c.cursor), '█');
+        let rows = wrap_lines(&text, inner_w.saturating_sub(2) as usize);
+        let cur_row = rows.iter().position(|r| r.contains('█')).unwrap_or(0);
         let visible = ed_h as usize;
         let start = (cur_row + 1).saturating_sub(visible);
         for (i, display) in rows.iter().skip(start).take(visible).enumerate() {
