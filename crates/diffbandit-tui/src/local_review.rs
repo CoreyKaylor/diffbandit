@@ -417,6 +417,26 @@ fn side_label(side: PrDiffSide) -> &'static str {
     }
 }
 
+/// Wrapped editor text with the cursor glyph inserted, and the row that holds the cursor.
+fn editor_rows<T>(c: &LocalComposerModal<T>, width: usize) -> (Vec<String>, usize) {
+    let cursor = c.byte_index_of(c.cursor);
+    let mut text = c.text.clone();
+    text.insert(cursor, '█');
+    let mut rows = wrap_lines(&text, width);
+    if text.ends_with('\n') {
+        rows.push(String::new());
+    }
+    // The text can contain the glyph too, so skip the ones before the cursor.
+    let glyphs_before = c.text[..cursor].matches('█').count();
+    let cur_row = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.matches('█').map(move |_| i))
+        .nth(glyphs_before)
+        .unwrap_or(0);
+    (rows, cur_row)
+}
+
 pub fn render_composer<T>(
     screen: &mut Screen,
     theme: &Theme,
@@ -469,10 +489,7 @@ pub fn render_composer<T>(
     let ed_h = footer_y.saturating_sub(y);
     if ed_h > 0 {
         screen.fill_rect(Rect::new(x, y, inner_w, ed_h), Style::default().bg(theme.bg));
-        let mut text = c.text.clone();
-        text.insert(c.byte_index_of(c.cursor), '█');
-        let rows = wrap_lines(&text, inner_w.saturating_sub(2) as usize);
-        let cur_row = rows.iter().position(|r| r.contains('█')).unwrap_or(0);
+        let (rows, cur_row) = editor_rows(c, inner_w.saturating_sub(2) as usize);
         let visible = ed_h as usize;
         let start = (cur_row + 1).saturating_sub(visible);
         for (i, display) in rows.iter().skip(start).take(visible).enumerate() {
@@ -947,4 +964,34 @@ fn render_confirm_exit(
         &format!("[D] Discard drafts & continue {dest}   [Esc] Keep reviewing"),
         Style::default().fg(theme.fg_muted).bg(bg),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composer(text: &str, cursor: Option<usize>) -> LocalComposerModal<()> {
+        LocalComposerModal::new(
+            String::new(),
+            String::new(),
+            (),
+            Vec::new(),
+            text.to_string(),
+            cursor,
+        )
+    }
+
+    #[test]
+    fn editor_rows_finds_cursor_after_block_glyphs_in_text() {
+        let (rows, cur_row) = editor_rows(&composer("██\nfoo\nbar", None), 20);
+        assert_eq!(rows, ["██", "foo", "bar█"]);
+        assert_eq!(cur_row, 2);
+    }
+
+    #[test]
+    fn editor_rows_keeps_trailing_blank_line() {
+        let (rows, cur_row) = editor_rows(&composer("foo\n", Some(3)), 20);
+        assert_eq!(rows, ["foo█", ""]);
+        assert_eq!(cur_row, 0);
+    }
 }

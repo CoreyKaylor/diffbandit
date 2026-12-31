@@ -2234,10 +2234,10 @@ impl App {
         );
         if let Some(ref mut pr) = self.pr_review {
             pr.visual_anchor = None;
-            pr.modal = Some(PrModal::Composer(ComposerModal {
+            pr.modal = Some(PrModal::Composer(ComposerModal::new(
                 title,
                 subtitle,
-                target: ComposerTarget::NewInline {
+                ComposerTarget::NewInline {
                     path,
                     side,
                     start_line,
@@ -2245,9 +2245,9 @@ impl App {
                     is_suggestion,
                 },
                 context_lines,
-                text: initial_text,
-                cursor: initial_cursor,
-            }));
+                initial_text,
+                Some(initial_cursor),
+            )));
         }
         self.invalidate_gfx();
     }
@@ -2729,19 +2729,19 @@ impl App {
                         if let Some((tid, _)) = thread_ids.get(selected_item).or_else(|| thread_ids.first()) {
                             let tid = tid.clone();
                             if let Some(ref mut pr) = self.pr_review {
-                                pr.modal = Some(PrModal::Composer(ComposerModal {
-                                    title: "Stage Reply to Review Thread".to_string(),
-                                    subtitle: format!("{path}:L{line} ({}) — staged until Submit", side.short_label()),
-                                    target: ComposerTarget::StageReply {
+                                pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                    "Stage Reply to Review Thread".to_string(),
+                                    format!("{path}:L{line} ({}) — staged until Submit", side.short_label()),
+                                    ComposerTarget::StageReply {
                                         thread_id: tid,
                                         path,
                                         side,
                                         line,
                                     },
-                                    context_lines: Vec::new(),
-                                    text: String::new(),
-                                    cursor: 0,
-                                }));
+                                    Vec::new(),
+                                    String::new(),
+                                    None,
+                                )));
                             }
                         } else {
                             self.status_msg = "No GitHub thread selected to reply to".to_string();
@@ -2777,14 +2777,14 @@ impl App {
                             .or_else(|| staged_ids.first());
                         if let Some((sid, body)) = staged_pick {
                             if let Some(ref mut pr) = self.pr_review {
-                                pr.modal = Some(PrModal::Composer(ComposerModal {
-                                    title: "Edit Staged Comment".to_string(),
-                                    subtitle: format!("{path}:L{line} ({})", side.short_label()),
-                                    target: ComposerTarget::EditStaged { staged_id: *sid },
-                                    context_lines: Vec::new(),
-                                    text: body.clone(),
-                                    cursor: body.chars().count(),
-                                }));
+                                pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                    "Edit Staged Comment".to_string(),
+                                    format!("{path}:L{line} ({})", side.short_label()),
+                                    ComposerTarget::EditStaged { staged_id: *sid },
+                                    Vec::new(),
+                                    body.clone(),
+                                    None,
+                                )));
                             }
                         } else {
                             self.status_msg = "No staged comment on this line to edit".to_string();
@@ -2944,14 +2944,14 @@ impl App {
                     KeyCode::Char('c') => {
                         let num = self.pr_review.as_ref().map(PrReviewSession::number).unwrap_or(0);
                         if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(ComposerModal {
-                                title: format!("Add PR #{num} Conversation Comment"),
-                                subtitle: "Posts immediately to the PR timeline via `gh pr comment`".to_string(),
-                                target: ComposerTarget::PrTimelineComment,
-                                context_lines: Vec::new(),
-                                text: String::new(),
-                                cursor: 0,
-                            }));
+                            pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                format!("Add PR #{num} Conversation Comment"),
+                                "Posts immediately to the PR timeline via `gh pr comment`".to_string(),
+                                ComposerTarget::PrTimelineComment,
+                                Vec::new(),
+                                String::new(),
+                                None,
+                            )));
                         }
                     }
                     KeyCode::Char('x') => {
