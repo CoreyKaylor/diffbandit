@@ -1201,7 +1201,7 @@ fn render_submit_modal(
         x,
         footer_y,
         inner_w,
-        "Ctrl-S:submit review  Ctrl-Y:copy  Ctrl-1/2/3 (or Alt-v):verdict  Tab:focus  Esc:cancel",
+        "Ctrl-S:submit review  Ctrl-Y:copy  Alt-v (or Ctrl-1/2/3):verdict  Tab:focus  Esc:cancel",
         Style::default().fg(theme.accent).bg(bg),
     );
 }

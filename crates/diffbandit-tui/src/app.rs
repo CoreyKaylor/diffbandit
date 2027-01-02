@@ -6606,9 +6606,22 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.kind == KeyEventKind::Release {
+    pub fn handle_key(&mut self, mut key: KeyEvent) {
+        // The keyboard protocol also reports Cmd/Super keys, which have no bindings here.
+        if key.kind == KeyEventKind::Release || key.modifiers.contains(KeyModifiers::SUPER) {
             return;
+        }
+        // The keyboard protocol reports these apart from the keys they have always stood for.
+        if key.modifiers == KeyModifiers::CONTROL {
+            let alias = match key.code {
+                KeyCode::Char('[') => Some(KeyCode::Esc),
+                KeyCode::Char('i') => Some(KeyCode::Tab),
+                KeyCode::Char('m') => Some(KeyCode::Enter),
+                _ => None,
+            };
+            if let Some(code) = alias {
+                key = KeyEvent::from(code);
+            }
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
@@ -17521,6 +17534,45 @@ echo '{{}}'
             KeyEventKind::Release,
         ));
         assert_eq!(app.search.query, "x");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyboard_protocol_keeps_ctrl_aliases_and_ignores_super_keys() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_keyboard_protocol_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("left.txt");
+        let rp = dir.join("right.txt");
+        std::fs::write(&lp, "line1\nline2\n").unwrap();
+        std::fs::write(&rp, "line1\nLINE2\n").unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        let _ = app.render(120, 36);
+
+        // Cmd-x must not type `x`.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        app.handle_key(KeyEvent::from(KeyCode::Char('l')));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SUPER));
+        assert_eq!(app.search.query, "l");
+
+        // Ctrl-m is Enter: it closes the input and keeps the query.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL));
+        assert!(!app.search.input_open);
+        assert_eq!(app.search.query, "l");
+
+        // Ctrl-[ is Esc: it closes the input.
+        app.handle_key(KeyEvent::from(KeyCode::Char('/')));
+        assert!(app.search.input_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL));
+        assert!(!app.search.input_open);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
