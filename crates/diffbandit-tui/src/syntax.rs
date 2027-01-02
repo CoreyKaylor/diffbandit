@@ -1530,7 +1530,7 @@ fn lex_html_css_line(line: &str, state: &mut LexState) -> Vec<TokenKind> {
 
     while i < n {
         let b = bytes[i];
-        if line[i..].starts_with("<!--") {
+        if bytes[i..].starts_with(b"<!--") {
             if let Some(rel) = line[i + 4..].find("-->") {
                 let end = i + 4 + rel + 3;
                 out[i..end].fill(TokenKind::Comment);
@@ -1764,5 +1764,58 @@ mod tests {
         assert_eq!(ttoks[1][0], TokenKind::Property);
         let tv_pos = toml[1].find("\"diffbandit\"").unwrap();
         assert_eq!(ttoks[1][tv_pos], TokenKind::String);
+    }
+
+    #[test]
+    fn html_css_and_all_languages_handle_non_ascii_utf8() {
+        let html = vec![
+            "<p>a ≤ b</p>",
+            "<div>café 中文 🎉 <!-- 注释 ≤ --> #ff00aa</div>",
+            "<!-- multi-line ≤",
+            "     中文 --> <span>ok</span>",
+            ".btn::after { content: '→'; color: #123abc; /* ≤ */ }",
+        ];
+        let toks = highlight_document(&html, Lang::HtmlCss);
+        assert_eq!(toks[0].len(), html[0].len());
+        assert_eq!(toks[0][0], TokenKind::Operator); // '<'
+        assert_eq!(toks[0][1], TokenKind::Keyword); // 'p'
+        let c_pos = html[1].find("<!--").unwrap();
+        assert_eq!(toks[1][c_pos], TokenKind::Comment);
+        let hex_pos = html[1].find("#ff00aa").unwrap();
+        assert_eq!(toks[1][hex_pos], TokenKind::Number);
+        assert_eq!(toks[2][0], TokenKind::Comment);
+        let span_pos = html[3].find("span").unwrap();
+        assert_eq!(toks[3][span_pos], TokenKind::Keyword);
+
+        // Sweep every language grammar with 2-, 3-, and 4-byte UTF-8 characters.
+        let sample = vec![
+            "café a ≤ b 中文 🎉",
+            "foo = \"café ≤ 中文 🎉\" # 注释",
+            "[link ≤](https://example.com/中文) `code ≤`",
+            "<tag attr=\"≤\">a ≤ b <!-- ≤ --> #abc</tag>",
+        ];
+        for lang in [
+            Lang::Rust,
+            Lang::Lua,
+            Lang::JsTs,
+            Lang::Python,
+            Lang::Go,
+            Lang::CCpp,
+            Lang::JavaKotlin,
+            Lang::Shell,
+            Lang::Json,
+            Lang::Toml,
+            Lang::Yaml,
+            Lang::Markdown,
+            Lang::HtmlCss,
+            Lang::Sql,
+            Lang::Plain,
+        ] {
+            let out = highlight_document(&sample, lang);
+            assert_eq!(out.len(), sample.len());
+            for (line, line_toks) in sample.iter().zip(out.iter()) {
+                assert_eq!(line_toks.len(), line.len());
+            }
+        }
     }
 }
