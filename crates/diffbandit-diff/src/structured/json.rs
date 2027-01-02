@@ -351,10 +351,12 @@ fn format_canonical(val: &JsonVal, peer: Option<&JsonVal>, indent: usize, out: &
             if entries.is_empty() {
                 out.push_str("{}");
             } else {
-                let mut sorted: BTreeMap<&str, &JsonVal> = BTreeMap::new();
-                for (k, v) in entries {
-                    sorted.insert(k.as_str(), v);
-                }
+                // Stable sort by key so duplicate keys are all kept, in
+                // their original relative order, instead of the last one
+                // silently replacing the rest in a map.
+                let mut sorted: Vec<(&String, &JsonVal)> =
+                    entries.iter().map(|(k, v)| (k, v)).collect();
+                sorted.sort_by(|a, b| a.0.cmp(b.0));
                 let peer_map = peer.and_then(|p| p.as_obj_map());
                 out.push_str("{\n");
                 let total = sorted.len();
@@ -364,7 +366,12 @@ fn format_canonical(val: &JsonVal, peer: Option<&JsonVal>, indent: usize, out: &
                     }
                     escape_json_str(k, out);
                     out.push_str(": ");
-                    format_canonical(v, peer_map.as_ref().and_then(|m| m.get(k).copied()), indent + 2, out);
+                    format_canonical(
+                        v,
+                        peer_map.as_ref().and_then(|m| m.get(k.as_str()).copied()),
+                        indent + 2,
+                        out,
+                    );
                     if idx + 1 < total {
                         out.push(',');
                     }
