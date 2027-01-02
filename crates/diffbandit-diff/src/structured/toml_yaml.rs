@@ -48,6 +48,40 @@ fn set_path(root: &mut Vec<(String, Node)>, path: &[String], val: Node) -> Optio
     }
 }
 
+/// Create the table at `path` if it does not exist yet, preserving any
+/// children already parsed. A super-table header may legally appear after
+/// its sub-tables (`[a.b]` then `[a]`), and must not wipe them.
+fn ensure_table_path(root: &mut Vec<(String, Node)>, path: &[String]) -> Option<()> {
+    if path.is_empty() {
+        return None;
+    }
+    let pos = root.iter().position(|(k, _)| k == &path[0]);
+    let idx = match pos {
+        Some(i) => i,
+        None => {
+            root.push((path[0].clone(), Node::Table(Vec::new())));
+            root.len() - 1
+        }
+    };
+    if path.len() == 1 {
+        return match &root[idx].1 {
+            Node::Table(_) | Node::Array(_) => Some(()),
+            Node::Scalar(_) => None,
+        };
+    }
+    match &mut root[idx].1 {
+        Node::Table(children) => ensure_table_path(children, &path[1..]),
+        Node::Array(items) => {
+            if let Some(Node::Table(children)) = items.last_mut() {
+                ensure_table_path(children, &path[1..])
+            } else {
+                None
+            }
+        }
+        Node::Scalar(_) => None,
+    }
+}
+
 fn push_array_table(root: &mut Vec<(String, Node)>, path: &[String]) -> Option<()> {
     if path.is_empty() {
         return None;
@@ -277,8 +311,9 @@ pub fn parse_toml(src: &str) -> Option<Node> {
             cur_section = path;
         } else if stripped.starts_with('[') && stripped.ends_with(']') {
             let path = parse_key_path(&stripped[1..stripped.len() - 1])?;
-            // Ensure empty section exists
-            let _ = set_path(&mut root, &path, Node::Table(Vec::new()));
+            // Ensure the section exists without dropping children that a
+            // sub-table header already created under it.
+            let _ = ensure_table_path(&mut root, &path);
             cur_section = path;
         } else {
             let eq = find_top_eq(stripped)?;
