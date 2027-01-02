@@ -11630,7 +11630,7 @@ impl App {
         } else {
             "Commit Message (Enter commit, Ctrl-A amend, Esc cancel)"
         };
-        self.render_input_modal(title, &self.commit_modal.message.clone());
+        Self::render_input_modal(&mut self.screen, &self.theme, title, &self.commit_modal.message);
     }
 
     fn render_prompt_modal(&mut self) {
@@ -11665,37 +11665,43 @@ impl App {
             }
             None => "Input".to_string(),
         };
-        self.render_input_modal(&title, &self.prompt_modal.input.clone());
+        Self::render_input_modal(&mut self.screen, &self.theme, &title, &self.prompt_modal.input);
     }
 
     /// Centered text input box. Long input wraps and the box grows to fit it.
-    fn render_input_modal(&mut self, title: &str, input: &str) {
-        let w = (self.screen.width * 3 / 5).clamp(42, 76).min(self.screen.width);
+    fn render_input_modal(screen: &mut Screen, theme: &Theme, title: &str, input: &str) {
+        let w = (screen.width * 3 / 5).clamp(42, 76).min(screen.width);
         let text_w = w.saturating_sub(6);
-        let rows = wrap_lines(&format!("{}▌", input), text_w as usize);
+        let rows = wrap_lines(&format!("{input}▌"), text_w as usize);
         // Grow with the input up to the screen height, then show its end, where the cursor is.
-        let visible = rows.len().min(self.screen.height.saturating_sub(6).max(1) as usize);
-        let h = (visible as u16 + 6).min(self.screen.height);
-        let x = (self.screen.width.saturating_sub(w)) / 2;
-        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let visible = rows.len().min(screen.height.saturating_sub(6).max(1) as usize);
+        let h = (visible as u16 + 6).min(screen.height);
+        let x = (screen.width.saturating_sub(w)) / 2;
+        let y = (screen.height.saturating_sub(h)) / 2;
         let rect = Rect::new(x, y, w, h);
-        let bg = Style::default().bg(self.theme.bg_alt);
-        self.screen.fill_rect(rect, bg);
-        self.screen.draw_box(
+        let bg = Style::default().bg(theme.bg_alt);
+        screen.fill_rect(rect, bg);
+        screen.draw_box(
             rect,
             title,
-            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
-            Style::default()
-                .fg(self.theme.warn)
-                .bg(self.theme.bg_alt)
-                .bold(),
+            Style::default().fg(theme.accent).bg(theme.bg_alt),
+            Style::default().fg(theme.warn).bg(theme.bg_alt).bold(),
         );
-        let style = Style::default().fg(self.theme.fg).bg(self.theme.bg_selected);
-        for (i, row) in rows[rows.len() - visible..].iter().enumerate() {
+        let style = Style::default().fg(theme.fg).bg(theme.bg_selected);
+        let start = rows.len() - visible;
+        for (i, row) in rows[start..].iter().enumerate() {
             let y = rect.y + 3 + i as u16;
-            let prefix = if i == 0 { "> " } else { "  " };
-            self.screen.put_str(rect.x + 2, y, 2, prefix, style);
-            self.screen.put_str(rect.x + 4, y, text_w, row, style);
+            let prefix = if i == 0 {
+                if start == 0 {
+                    "> "
+                } else {
+                    "… "
+                }
+            } else {
+                "  "
+            };
+            screen.put_str(rect.x + 2, y, 2, prefix, style);
+            screen.put_str(rect.x + 4, y, text_w, row, style);
         }
     }
 
@@ -13514,6 +13520,7 @@ mod tests {
         }
         let _ = app.render(80, 12);
         let text = screen_text(&app);
+        assert!(text.contains("… "), "{text}");
         assert!(text.contains("end▌"), "{text}");
         assert!(text.contains("Commit Message"), "{text}");
 
