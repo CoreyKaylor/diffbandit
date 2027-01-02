@@ -181,25 +181,275 @@ pub fn parse_package_lock_json(src: &str) -> Option<PkgMap> {
     Some(map)
 }
 
-/// Parse `pnpm-lock.yaml` (`packages:` section, v6 & v9 keys like `/foo@1.2.3:` or `foo@1.2.3:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PnpmSection {
+    None,
+    Packages,
+    Snapshots,
+}
+
+/// Split a top-level YAML mapping line (`key:` or `key: value`) into `(key, value)`,
+/// respecting quoted keys and ignoring colons inside unquoted URLs (`https://`).
+fn split_yaml_header_key(t: &str) -> Option<(&str, &str)> {
+    let bytes = t.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'\'' || bytes[0] == b'"' {
+        let q = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                let rest = t[i + 1..].trim_start();
+                let val = rest.strip_prefix(':')?;
+                return Some((&t[..=i], val.trim()));
+            }
+            i += 1;
+        }
+        return None;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t')) {
+            return Some((t[..i].trim(), t[i + 1..].trim()));
+        }
+    }
+    None
+}
+
+/// Parse a flat YAML flow mapping such as `{integrity: sha512-abc==, tarball: https://...}`
+/// into `(key, value)` pairs.
+fn parse_yaml_flow_map(raw: &str) -> Vec<(String, String)> {
+    let s = raw.trim();
+    let Some(start) = s.find('{') else {
+        return Vec::new();
+    };
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut quote: Option<u8> = None;
+    let mut depth = 1usize;
+    let mut end = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(end) = end else {
+        return Vec::new();
+    };
+    let inner = &s[start + 1..end];
+    let ibytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut j = 0usize;
+    quote = None;
+    depth = 0;
+
+    let mut push_pair = |seg: &str| {
+        let pair = seg.trim();
+        if pair.is_empty() {
+            return;
+        }
+        let pbytes = pair.as_bytes();
+        let split_at = if pbytes[0] == b'\'' || pbytes[0] == b'"' {
+            let q = pbytes[0];
+            let mut k = 1;
+            let mut found = None;
+            while k < pbytes.len() {
+                let b = pbytes[k];
+                if q == b'"' && b == b'\\' {
+                    k += 2;
+                    continue;
+                }
+                if b == q {
+                    if q == b'\'' && k + 1 < pbytes.len() && pbytes[k + 1] == b'\'' {
+                        k += 2;
+                        continue;
+                    }
+                    if let Some(rel) = pair[k + 1..].find(':') {
+                        found = Some(k + 1 + rel);
+                    }
+                    break;
+                }
+                k += 1;
+            }
+            found
+        } else {
+            pair.find(':')
+        };
+        if let Some(colon) = split_at {
+            let k = unquote(&pair[..colon]);
+            let v = unquote(&pair[colon + 1..]);
+            if !k.is_empty() {
+                out.push((k, v));
+            }
+        }
+    };
+
+    while j < ibytes.len() {
+        let b = ibytes[j];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                j += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && j + 1 < ibytes.len() && ibytes[j + 1] == b'\'' {
+                    j += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    push_pair(&inner[seg_start..j]);
+                    seg_start = j + 1;
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    push_pair(&inner[seg_start..]);
+    out
+}
+
+/// Parse `pnpm-lock.yaml` (`packages:` and `snapshots:` sections, v6 & v9 keys
+/// like `/foo@1.2.3:` or `foo@1.2.3:`).
 pub fn parse_pnpm_lock_yaml(src: &str) -> PkgMap {
     let mut map = PkgMap::new();
-    let mut in_packages = false;
+    let mut section = PnpmSection::None;
+    let mut in_resolution = false;
     let mut cur_name = String::new();
     let mut cur_ver = String::new();
+    let mut cur_src = String::new();
+    let mut cur_repo = String::new();
+    let mut cur_commit = String::new();
     let mut cur_hash = String::new();
 
-    let flush = |map: &mut PkgMap, n: &mut String, v: &mut String, h: &mut String| {
+    #[allow(clippy::too_many_arguments)]
+    let flush = |map: &mut PkgMap,
+                 sec: PnpmSection,
+                 n: &mut String,
+                 v: &mut String,
+                 s: &mut String,
+                 repo: &mut String,
+                 commit: &mut String,
+                 h: &mut String| {
         if !n.is_empty() {
-            insert_pkg(
-                map,
-                std::mem::take(n),
-                PkgEntry {
-                    version: std::mem::take(v),
-                    source: String::new(),
-                    checksum: std::mem::take(h),
-                },
-            );
+            let name = std::mem::take(n);
+            let version = std::mem::take(v);
+            let mut source = std::mem::take(s);
+            let r = std::mem::take(repo);
+            let c = std::mem::take(commit);
+            let checksum = std::mem::take(h);
+            if source.is_empty() {
+                if !r.is_empty() && !c.is_empty() {
+                    source = format!("{r}#{c}");
+                } else if !r.is_empty() {
+                    source = r;
+                } else if !c.is_empty() {
+                    source = c;
+                }
+            }
+            match sec {
+                PnpmSection::Packages => {
+                    if !source.is_empty() || !checksum.is_empty() {
+                        if let Some(list) = map.get_mut(&name) {
+                            list.retain(|e| {
+                                !(e.version == version
+                                    && e.source.is_empty()
+                                    && e.checksum.is_empty())
+                            });
+                        }
+                    }
+                    insert_pkg(
+                        map,
+                        name,
+                        PkgEntry {
+                            version,
+                            source,
+                            checksum,
+                        },
+                    );
+                }
+                PnpmSection::Snapshots => {
+                    let already_present = map
+                        .get(&name)
+                        .is_some_and(|list| list.iter().any(|e| e.version == version));
+                    if !already_present {
+                        insert_pkg(
+                            map,
+                            name,
+                            PkgEntry {
+                                version,
+                                source,
+                                checksum,
+                            },
+                        );
+                    }
+                }
+                PnpmSection::None => {}
+            }
+        } else {
+            v.clear();
+            s.clear();
+            repo.clear();
+            commit.clear();
+            h.clear();
+        }
+    };
+
+    let apply_resolution_field = |k: &str,
+                                  v: String,
+                                  cur_src: &mut String,
+                                  cur_repo: &mut String,
+                                  cur_commit: &mut String,
+                                  cur_hash: &mut String| {
+        match k {
+            "integrity" => *cur_hash = v,
+            "tarball" => *cur_src = v,
+            "directory" if cur_src.is_empty() => *cur_src = format!("directory:{v}"),
+            "repo" => *cur_repo = v,
+            "commit" => *cur_commit = v,
+            _ => {}
         }
     };
 
@@ -210,30 +460,98 @@ pub fn parse_pnpm_lock_yaml(src: &str) -> PkgMap {
             continue;
         }
         if indent == 0 {
-            flush(&mut map, &mut cur_name, &mut cur_ver, &mut cur_hash);
-            in_packages = t == "packages:" || t == "snapshots:";
+            flush(
+                &mut map,
+                section,
+                &mut cur_name,
+                &mut cur_ver,
+                &mut cur_src,
+                &mut cur_repo,
+                &mut cur_commit,
+                &mut cur_hash,
+            );
+            in_resolution = false;
+            section = match t {
+                "packages:" => PnpmSection::Packages,
+                "snapshots:" => PnpmSection::Snapshots,
+                _ => PnpmSection::None,
+            };
             continue;
         }
-        if !in_packages {
+        if section == PnpmSection::None {
             continue;
         }
-        if indent == 2 && t.ends_with(':') {
-            flush(&mut map, &mut cur_name, &mut cur_ver, &mut cur_hash);
-            let key = unquote(t.trim_end_matches(':'));
-            let clean = key.trim_start_matches('/');
-            // Strip peer-dep suffix `(react@18.2.0)`
-            let base = clean.split('(').next().unwrap_or(clean);
-            if let Some(at) = base.rfind('@') {
-                if at > 0 {
-                    cur_name = base[..at].to_string();
-                    cur_ver = base[at + 1..].to_string();
+        if indent == 2 {
+            if let Some((raw_key, _)) = split_yaml_header_key(t) {
+                flush(
+                    &mut map,
+                    section,
+                    &mut cur_name,
+                    &mut cur_ver,
+                    &mut cur_src,
+                    &mut cur_repo,
+                    &mut cur_commit,
+                    &mut cur_hash,
+                );
+                in_resolution = false;
+                let key = unquote(raw_key);
+                let clean = key.trim_start_matches('/');
+                // Strip peer-dep suffix `(react@18.2.0)`
+                let base = clean.split('(').next().unwrap_or(clean);
+                if let Some(at) = base.rfind('@') {
+                    if at > 0 {
+                        cur_name = base[..at].to_string();
+                        cur_ver = base[at + 1..].to_string();
+                    }
                 }
             }
-        } else if t.starts_with("integrity:") {
-            cur_hash = unquote(t.trim_start_matches("integrity:"));
+            continue;
+        }
+        if cur_name.is_empty() {
+            continue;
+        }
+        if indent <= 4 {
+            in_resolution = false;
+        }
+        if indent == 4 && t.starts_with("resolution:") {
+            let rest = t.trim_start_matches("resolution:").trim();
+            if rest.is_empty() || rest.starts_with('#') {
+                in_resolution = true;
+            } else {
+                for (k, v) in parse_yaml_flow_map(rest) {
+                    apply_resolution_field(
+                        &k,
+                        v,
+                        &mut cur_src,
+                        &mut cur_repo,
+                        &mut cur_commit,
+                        &mut cur_hash,
+                    );
+                }
+            }
+        } else if in_resolution && indent > 4 {
+            if let Some((k, v)) = split_yaml_header_key(t) {
+                apply_resolution_field(
+                    &unquote(k),
+                    unquote(v),
+                    &mut cur_src,
+                    &mut cur_repo,
+                    &mut cur_commit,
+                    &mut cur_hash,
+                );
+            }
         }
     }
-    flush(&mut map, &mut cur_name, &mut cur_ver, &mut cur_hash);
+    flush(
+        &mut map,
+        section,
+        &mut cur_name,
+        &mut cur_ver,
+        &mut cur_src,
+        &mut cur_repo,
+        &mut cur_commit,
+        &mut cur_hash,
+    );
     map
 }
 

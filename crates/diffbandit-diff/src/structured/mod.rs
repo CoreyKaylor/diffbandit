@@ -312,4 +312,129 @@ version = "0.45.0"
         let sp = project_structured("data.csv", "a,a\n1,2\n", "a\n1\n").expect("csv dup header");
         assert!(sp.left_text.contains("-col:a"), "{}", sp.left_text);
     }
+
+    #[test]
+    fn pnpm_lock_v9_inline_resolution_integrity_and_snapshots_dedup() {
+        let left = r#"
+lockfileVersion: '9.0'
+packages:
+  ms@2.0.0:
+    resolution: {integrity: sha512-AAAAoldhash==}
+  express@4.18.2:
+    resolution: {integrity: 'sha512-EXPROLD=='}
+  '@types/node@20.11.0':
+    resolution: {integrity: "sha512-NODE20=="}
+snapshots:
+  ms@2.0.0: {}
+  express@4.18.2:
+    dependencies:
+      ms: 2.0.0
+  '@types/node@20.11.0(undici-types@5.26.5)': {}
+"#;
+        let right = r#"
+lockfileVersion: '9.0'
+packages:
+  ms@2.0.0:
+    resolution: {integrity: sha512-BBBBnewhash==}
+  express@5.0.0:
+    resolution: {integrity: 'sha512-EXPRNEW=='}
+  '@types/node@20.11.0':
+    resolution: {integrity: "sha512-NODE20=="}
+snapshots:
+  ms@2.0.0: {}
+  express@5.0.0:
+    dependencies:
+      ms: 2.0.0
+  '@types/node@20.11.0(undici-types@5.26.5)': {}
+"#;
+        let p = project_structured("pnpm-lock.yaml", left, right).expect("pnpm v9 projection");
+        assert!(p.default_smart);
+        assert!(
+            p.right_text
+                .contains("Checksum / Source Changed (same version) (1)"),
+            "{}",
+            p.right_text
+        );
+        assert!(
+            p.right_text.contains("ms") && p.right_text.contains("hash/source changed"),
+            "{}",
+            p.right_text
+        );
+        // snapshots must not create a duplicate empty-checksum entry for express
+        assert!(p.right_text.contains("[MAJOR]"), "{}", p.right_text);
+        assert!(!p.right_text.contains("[multi]"), "{}", p.right_text);
+        assert!(!p.right_text.contains("4.18.2, 4.18.2"), "{}", p.left_text);
+        assert!(p.summary.contains("⚠1") && p.summary.contains("↑1"), "{}", p.summary);
+        // @types/node is unchanged
+        assert!(p.right_text.contains("Unchanged: 1 packages"), "{}", p.right_text);
+    }
+
+    #[test]
+    fn pnpm_lock_v6_tarball_git_block_resolution_and_integrity_dep() {
+        let left = r#"
+lockfileVersion: '6.0'
+packages:
+  /foo@1.0.0:
+    resolution: {integrity: sha512-SAME==, tarball: 'https://registry.example.com/a,b/foo-1.0.0.tgz'}
+  /gitpkg@1.0.0:
+    resolution: {commit: 1111111, repo: https://github.com/org/gitpkg.git, type: git}
+  /blockpkg@1.0.0:
+    resolution:
+      integrity: sha512-BLOCK1==
+    dependencies:
+      integrity: 1.0.0
+"#;
+        let right = r#"
+lockfileVersion: '6.0'
+packages:
+  /foo@1.0.0:
+    resolution: {integrity: sha512-SAME==, tarball: 'https://evil.example.com/a,b/foo-1.0.0.tgz'}
+  /gitpkg@1.0.0:
+    resolution: {commit: 2222222, repo: https://github.com/org/gitpkg.git, type: git}
+  /blockpkg@1.0.0:
+    resolution:
+      integrity: sha512-BLOCK2==
+    dependencies:
+      integrity: 1.0.0
+"#;
+        let parsed_left = lockfile::parse_pnpm_lock_yaml(left);
+        assert_eq!(
+            parsed_left["foo"][0].source,
+            "https://registry.example.com/a,b/foo-1.0.0.tgz"
+        );
+        assert_eq!(parsed_left["foo"][0].checksum, "sha512-SAME==");
+        assert_eq!(
+            parsed_left["gitpkg"][0].source,
+            "https://github.com/org/gitpkg.git#1111111"
+        );
+        assert_eq!(parsed_left["blockpkg"][0].checksum, "sha512-BLOCK1==");
+
+        let p = project_structured("pnpm-lock.yaml", left, right).expect("pnpm v6 projection");
+        assert!(
+            p.right_text
+                .contains("Checksum / Source Changed (same version) (3)"),
+            "{}",
+            p.right_text
+        );
+        assert!(p.summary.contains("⚠3"), "{}", p.summary);
+    }
+
+    #[test]
+    fn pnpm_lock_snapshots_only_or_before_packages() {
+        let snap_only = "snapshots:\n  solo@1.2.3: {}\n";
+        let m = lockfile::parse_pnpm_lock_yaml(snap_only);
+        assert_eq!(m["solo"].len(), 1);
+        assert_eq!(m["solo"][0].version, "1.2.3");
+
+        let snap_first = "\
+snapshots:
+  ms@2.0.0: {}
+packages:
+  ms@2.0.0:
+    resolution: {integrity: sha512-REAL==}
+";
+        let m2 = lockfile::parse_pnpm_lock_yaml(snap_first);
+        assert_eq!(m2["ms"].len(), 1);
+        assert_eq!(m2["ms"][0].checksum, "sha512-REAL==");
+    }
 }
