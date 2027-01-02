@@ -2216,10 +2216,12 @@ impl App {
             Some(s) => format!("L{s}-L{end_line}"),
             None => format!("L{end_line}"),
         };
-        let initial_text = if is_suggestion {
-            format!("```suggestion\n{}\n```", raw_snippet.join("\n"))
+        let (initial_text, initial_cursor) = if is_suggestion {
+            let prefix = format!("```suggestion\n{}", raw_snippet.join("\n"));
+            let cursor = prefix.chars().count();
+            (format!("{prefix}\n```"), cursor)
         } else {
-            String::new()
+            (String::new(), 0)
         };
         let title = if is_suggestion {
             "Stage Code Suggestion".to_string()
@@ -2232,10 +2234,10 @@ impl App {
         );
         if let Some(ref mut pr) = self.pr_review {
             pr.visual_anchor = None;
-            pr.modal = Some(PrModal::Composer(ComposerModal {
+            pr.modal = Some(PrModal::Composer(ComposerModal::new(
                 title,
                 subtitle,
-                target: ComposerTarget::NewInline {
+                ComposerTarget::NewInline {
                     path,
                     side,
                     start_line,
@@ -2243,8 +2245,9 @@ impl App {
                     is_suggestion,
                 },
                 context_lines,
-                text: initial_text,
-            }));
+                initial_text,
+                Some(initial_cursor),
+            )));
         }
         self.invalidate_gfx();
     }
@@ -2650,25 +2653,12 @@ impl App {
                         }
                         self.invalidate_gfx();
                     }
-                    KeyCode::Enter => {
-                        comp.push_newline();
+                    _ => {
+                        comp.handle_key(key);
                         if let Some(ref mut pr) = self.pr_review {
                             pr.modal = Some(PrModal::Composer(comp));
                         }
                     }
-                    KeyCode::Backspace => {
-                        comp.backspace();
-                        if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(comp));
-                        }
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        comp.push_char(c);
-                        if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(comp));
-                        }
-                    }
-                    _ => {}
                 }
             }
 
@@ -2739,18 +2729,19 @@ impl App {
                         if let Some((tid, _)) = thread_ids.get(selected_item).or_else(|| thread_ids.first()) {
                             let tid = tid.clone();
                             if let Some(ref mut pr) = self.pr_review {
-                                pr.modal = Some(PrModal::Composer(ComposerModal {
-                                    title: "Stage Reply to Review Thread".to_string(),
-                                    subtitle: format!("{path}:L{line} ({}) — staged until Submit", side.short_label()),
-                                    target: ComposerTarget::StageReply {
+                                pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                    "Stage Reply to Review Thread".to_string(),
+                                    format!("{path}:L{line} ({}) — staged until Submit", side.short_label()),
+                                    ComposerTarget::StageReply {
                                         thread_id: tid,
                                         path,
                                         side,
                                         line,
                                     },
-                                    context_lines: Vec::new(),
-                                    text: String::new(),
-                                }));
+                                    Vec::new(),
+                                    String::new(),
+                                    None,
+                                )));
                             }
                         } else {
                             self.status_msg = "No GitHub thread selected to reply to".to_string();
@@ -2786,13 +2777,14 @@ impl App {
                             .or_else(|| staged_ids.first());
                         if let Some((sid, body)) = staged_pick {
                             if let Some(ref mut pr) = self.pr_review {
-                                pr.modal = Some(PrModal::Composer(ComposerModal {
-                                    title: "Edit Staged Comment".to_string(),
-                                    subtitle: format!("{path}:L{line} ({})", side.short_label()),
-                                    target: ComposerTarget::EditStaged { staged_id: *sid },
-                                    context_lines: Vec::new(),
-                                    text: body.clone(),
-                                }));
+                                pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                    "Edit Staged Comment".to_string(),
+                                    format!("{path}:L{line} ({})", side.short_label()),
+                                    ComposerTarget::EditStaged { staged_id: *sid },
+                                    Vec::new(),
+                                    body.clone(),
+                                    None,
+                                )));
                             }
                         } else {
                             self.status_msg = "No staged comment on this line to edit".to_string();
@@ -2952,13 +2944,14 @@ impl App {
                     KeyCode::Char('c') => {
                         let num = self.pr_review.as_ref().map(PrReviewSession::number).unwrap_or(0);
                         if let Some(ref mut pr) = self.pr_review {
-                            pr.modal = Some(PrModal::Composer(ComposerModal {
-                                title: format!("Add PR #{num} Conversation Comment"),
-                                subtitle: "Posts immediately to the PR timeline via `gh pr comment`".to_string(),
-                                target: ComposerTarget::PrTimelineComment,
-                                context_lines: Vec::new(),
-                                text: String::new(),
-                            }));
+                            pr.modal = Some(PrModal::Composer(ComposerModal::new(
+                                format!("Add PR #{num} Conversation Comment"),
+                                "Posts immediately to the PR timeline via `gh pr comment`".to_string(),
+                                ComposerTarget::PrTimelineComment,
+                                Vec::new(),
+                                String::new(),
+                                None,
+                            )));
                         }
                     }
                     KeyCode::Char('x') => {
@@ -3631,47 +3624,10 @@ impl App {
                         self.local_review.modal = None;
                         self.invalidate_gfx();
                     }
-                    KeyCode::Enter => {
-                        comp.push_newline();
+                    _ => {
+                        comp.handle_key(key);
                         self.local_review.modal = Some(LocalReviewModal::Composer(comp));
                     }
-                    KeyCode::Backspace => {
-                        comp.backspace();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Delete => {
-                        comp.delete();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Left => {
-                        comp.move_left();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Right => {
-                        comp.move_right();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Up => {
-                        comp.move_up();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Down => {
-                        comp.move_down();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Home => {
-                        comp.move_home();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::End => {
-                        comp.move_end();
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        comp.push_char(c);
-                        self.local_review.modal = Some(LocalReviewModal::Composer(comp));
-                    }
-                    _ => {}
                 }
             }
 
@@ -16292,6 +16248,14 @@ echo '{{}}'
             app.pr_review.as_ref().unwrap().modal,
             Some(PrModal::Composer(_))
         ));
+        // The cursor starts inside the fence and moves up; long lines wrap instead of being clipped.
+        app.handle_key(KeyEvent::from(KeyCode::Up));
+        app.handle_key(KeyEvent::from(KeyCode::Home));
+        let long_line = format!("// {}wrapped-tail", "word ".repeat(20));
+        for ch in long_line.chars() {
+            app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
+        }
+        assert!(app.render(160, 36).contains("wrapped-tail"));
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(app.pr_review.as_ref().unwrap().staged.comments.len(), 2);
         let sug = &app.pr_review.as_ref().unwrap().staged.comments[1];
@@ -16299,6 +16263,7 @@ echo '{{}}'
         assert_eq!(sug.start_line, Some(2));
         assert_eq!(sug.line, 3);
         assert!(sug.body.contains("```suggestion"));
+        assert!(sug.body.starts_with(&format!("```suggestion\n{long_line}")), "{}", sug.body);
 
         // 7. Cycle PR diff scopes (`m`): Full PR -> Commit 1/2 -> Since My Last Review -> Full PR.
         app.handle_key(KeyEvent::from(KeyCode::Char('m')));

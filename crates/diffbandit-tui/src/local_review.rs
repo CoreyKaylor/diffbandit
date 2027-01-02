@@ -2,6 +2,7 @@
 //! review-wide inbox, multi-format export modal (clipboard / file / stdout),
 //! and unexported-drafts exit guard.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use diffbandit_vcs::{CodeContextLine, LocalReview, PrDiffSide, ReviewExportFormat};
 
 use crate::pr_review::{compact_snippet, LineThreadBadge};
@@ -26,21 +27,21 @@ pub enum LocalComposerTarget {
 }
 
 #[derive(Debug, Clone)]
-pub struct LocalComposerModal {
+pub struct LocalComposerModal<T = LocalComposerTarget> {
     pub title: String,
     pub subtitle: String,
-    pub target: LocalComposerTarget,
+    pub target: T,
     pub context_lines: Vec<String>,
     pub text: String,
     /// Character index into `self.text` (`0..=self.text.chars().count()`).
     pub cursor: usize,
 }
 
-impl LocalComposerModal {
+impl<T> LocalComposerModal<T> {
     pub fn new(
         title: String,
         subtitle: String,
-        target: LocalComposerTarget,
+        target: T,
         context_lines: Vec<String>,
         text: String,
         cursor: Option<usize>,
@@ -171,6 +172,23 @@ impl LocalComposerModal {
     pub fn move_end(&mut self) {
         let (line, _) = self.cursor_line_col();
         self.cursor = self.char_index_for_line_col(line, usize::MAX);
+    }
+
+    /// Apply an editing or cursor key. Other keys are ignored.
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.push_newline(),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.move_left(),
+            KeyCode::Right => self.move_right(),
+            KeyCode::Up => self.move_up(),
+            KeyCode::Down => self.move_down(),
+            KeyCode::Home => self.move_home(),
+            KeyCode::End => self.move_end(),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => self.push_char(c),
+            _ => {}
+        }
     }
 }
 
@@ -350,7 +368,17 @@ impl LocalReviewSession {
             return;
         };
         match modal {
-            LocalReviewModal::Composer(c) => render_composer(screen, theme, c),
+            LocalReviewModal::Composer(c) => {
+                let action_hint = match c.target {
+                    LocalComposerTarget::Edit { .. } => {
+                        "Ctrl-S: save edit   Arrows: move cursor   Enter: newline   Esc: cancel"
+                    }
+                    LocalComposerTarget::New { .. } => {
+                        "Ctrl-S: add comment   Arrows: move cursor   Enter: newline   Esc: cancel"
+                    }
+                };
+                render_composer(screen, theme, c, action_hint)
+            }
             LocalReviewModal::Drawer {
                 path,
                 side,
@@ -389,7 +417,32 @@ fn side_label(side: PrDiffSide) -> &'static str {
     }
 }
 
-fn render_composer(screen: &mut Screen, theme: &Theme, c: &LocalComposerModal) {
+/// Wrapped editor text with the cursor glyph inserted, and the row that holds the cursor.
+fn editor_rows<T>(c: &LocalComposerModal<T>, width: usize) -> (Vec<String>, usize) {
+    let cursor = c.byte_index_of(c.cursor);
+    let mut text = c.text.clone();
+    text.insert(cursor, '█');
+    let mut rows = wrap_lines(&text, width);
+    if text.ends_with('\n') {
+        rows.push(String::new());
+    }
+    // The text can contain the glyph too, so skip the ones before the cursor.
+    let glyphs_before = c.text[..cursor].matches('█').count();
+    let cur_row = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.matches('█').map(move |_| i))
+        .nth(glyphs_before)
+        .unwrap_or(0);
+    (rows, cur_row)
+}
+
+pub fn render_composer<T>(
+    screen: &mut Screen,
+    theme: &Theme,
+    c: &LocalComposerModal<T>,
+    action_hint: &str,
+) {
     let rect = centered_rect(screen, 86, 24);
     let bg = theme.bg_alt;
     screen.fill_rect(rect, Style::default().bg(bg));
@@ -436,47 +489,20 @@ fn render_composer(screen: &mut Screen, theme: &Theme, c: &LocalComposerModal) {
     let ed_h = footer_y.saturating_sub(y);
     if ed_h > 0 {
         screen.fill_rect(Rect::new(x, y, inner_w, ed_h), Style::default().bg(theme.bg));
-        let raw_lines: Vec<&str> = if c.text.is_empty() {
-            vec![""]
-        } else {
-            c.text.split('\n').collect()
-        };
-        let (cur_line, cur_col) = c.cursor_line_col();
+        let (rows, cur_row) = editor_rows(c, inner_w.saturating_sub(2) as usize);
         let visible = ed_h as usize;
-        let start = if cur_line >= visible {
-            cur_line + 1 - visible
-        } else {
-            0
-        };
-        for (i, line) in raw_lines.iter().skip(start).take(visible).enumerate() {
-            let line_idx = start + i;
-            let display = if line_idx == cur_line {
-                let chars: Vec<char> = line.chars().collect();
-                let split = cur_col.min(chars.len());
-                let before: String = chars[..split].iter().collect();
-                let after: String = chars[split..].iter().collect();
-                format!("{before}█{after}")
-            } else {
-                (*line).to_string()
-            };
+        let start = (cur_row + 1).saturating_sub(visible);
+        for (i, display) in rows.iter().skip(start).take(visible).enumerate() {
             screen.put_str(
                 x + 1,
                 y + i as u16,
                 inner_w.saturating_sub(2),
-                &display,
+                display,
                 Style::default().fg(theme.fg).bg(theme.bg),
             );
         }
     }
 
-    let action_hint = match c.target {
-        LocalComposerTarget::Edit { .. } => {
-            "Ctrl-S: save edit   Arrows: move cursor   Enter: newline   Esc: cancel"
-        }
-        LocalComposerTarget::New { .. } => {
-            "Ctrl-S: add comment   Arrows: move cursor   Enter: newline   Esc: cancel"
-        }
-    };
     screen.put_str(
         x,
         footer_y,
@@ -938,4 +964,34 @@ fn render_confirm_exit(
         &format!("[D] Discard drafts & continue {dest}   [Esc] Keep reviewing"),
         Style::default().fg(theme.fg_muted).bg(bg),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composer(text: &str, cursor: Option<usize>) -> LocalComposerModal<()> {
+        LocalComposerModal::new(
+            String::new(),
+            String::new(),
+            (),
+            Vec::new(),
+            text.to_string(),
+            cursor,
+        )
+    }
+
+    #[test]
+    fn editor_rows_finds_cursor_after_block_glyphs_in_text() {
+        let (rows, cur_row) = editor_rows(&composer("██\nfoo\nbar", None), 20);
+        assert_eq!(rows, ["██", "foo", "bar█"]);
+        assert_eq!(cur_row, 2);
+    }
+
+    #[test]
+    fn editor_rows_keeps_trailing_blank_line() {
+        let (rows, cur_row) = editor_rows(&composer("foo\n", Some(3)), 20);
+        assert_eq!(rows, ["foo█", ""]);
+        assert_eq!(cur_row, 0);
+    }
 }
