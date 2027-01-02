@@ -33,7 +33,8 @@ use std::time::Duration;
 
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    KeyEventKind,
+    KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -62,30 +63,44 @@ fn measure_cell_px(tmux_cell: Option<CellSize>) -> CellSize {
 
 fn enter_tui() -> io::Result<()> {
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
+    write_enter_seq(&mut io::stdout())
+}
+
+fn write_enter_seq(out: &mut impl Write) -> io::Result<()> {
     execute!(
-        stdout,
+        out,
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableFocusChange
     )?;
-    stdout.flush()
+    // Without this protocol, terminals cannot report keys such as Ctrl-1. Terminals that lack it
+    // ignore the sequence. On Windows crossterm returns an error, which is safe to ignore.
+    let _ = execute!(
+        out,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    out.flush()
 }
 
 fn leave_tui(cleanup_seq: &str) -> io::Result<()> {
-    let mut stdout = io::stdout();
+    write_leave_seq(&mut io::stdout(), cleanup_seq)?;
+    disable_raw_mode()
+}
+
+fn write_leave_seq(out: &mut impl Write, cleanup_seq: &str) -> io::Result<()> {
     if !cleanup_seq.is_empty() {
-        stdout.write_all(cleanup_seq.as_bytes())?;
+        out.write_all(cleanup_seq.as_bytes())?;
     }
+    // The alternate screen has its own protocol state, so pop before leaving it.
+    let _ = execute!(out, PopKeyboardEnhancementFlags);
     execute!(
-        stdout,
+        out,
         DisableFocusChange,
         DisableMouseCapture,
         LeaveAlternateScreen
     )?;
-    stdout.write_all(b"\x1b[?25h")?; // restore cursor
-    stdout.flush()?;
-    disable_raw_mode()
+    out.write_all(b"\x1b[?25h")?; // restore cursor
+    out.flush()
 }
 
 fn main() {
@@ -275,4 +290,26 @@ fn run_loop(app: &mut App) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_protocol_is_on_only_inside_the_alternate_screen() {
+        let mut enter = Vec::new();
+        write_enter_seq(&mut enter).expect("enter sequence");
+        let enter = String::from_utf8(enter).expect("utf-8");
+        let alt_on = enter.find("\x1b[?1049h").expect("enter alternate screen");
+        let push = enter.find("\x1b[>1u").expect("push keyboard protocol");
+        assert!(alt_on < push);
+
+        let mut leave = Vec::new();
+        write_leave_seq(&mut leave, "").expect("leave sequence");
+        let leave = String::from_utf8(leave).expect("utf-8");
+        let pop = leave.find("\x1b[<1u").expect("pop keyboard protocol");
+        let alt_off = leave.find("\x1b[?1049l").expect("leave alternate screen");
+        assert!(pop < alt_off);
+    }
 }
