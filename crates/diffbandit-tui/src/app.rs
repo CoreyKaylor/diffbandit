@@ -3344,8 +3344,11 @@ impl App {
                     return;
                 }
 
-                // Ctrl-1 / Ctrl-2 / Ctrl-3 or Alt-v cycles verdict from anywhere in Submit modal.
-                if key.modifiers.contains(KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('v' | 'V')) {
+                // Ctrl-1 / Ctrl-2 / Ctrl-3 or Alt-v (macOS Option-v `√`) cycles verdict from anywhere in Submit modal.
+                if (key.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(key.code, KeyCode::Char('v' | 'V')))
+                    || key.code == KeyCode::Char('√')
+                {
                     if let Some(ref mut pr) = self.pr_review {
                         pr.staged.event = match pr.staged.event {
                             ReviewEvent::Comment => ReviewEvent::Approve,
@@ -6606,9 +6609,18 @@ impl App {
         }
     }
 
+    /// Returns `true` for key events the TUI should ignore without clearing
+    /// status messages or re-rendering (key releases, and Cmd/Super/Hyper/Meta
+    /// combos reported under the Kitty keyboard protocol).
+    pub fn should_ignore_key(key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Release
+            || key
+                .modifiers
+                .intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+    }
+
     pub fn handle_key(&mut self, mut key: KeyEvent) {
-        // The keyboard protocol also reports Cmd/Super keys, which have no bindings here.
-        if key.kind == KeyEventKind::Release || key.modifiers.contains(KeyModifiers::SUPER) {
+        if Self::should_ignore_key(key) {
             return;
         }
         // The keyboard protocol reports these apart from the keys they have always stood for.
@@ -16553,6 +16565,33 @@ echo '{{}}'
             app.pr_review.as_ref().unwrap().modal,
             Some(PrModal::SubmitReview { .. })
         ));
+        app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.pr_review.as_ref().unwrap().staged.event,
+            ReviewEvent::RequestChanges
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.pr_review.as_ref().unwrap().staged.event,
+            ReviewEvent::Comment
+        );
+        app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL));
+        assert_eq!(
+            app.pr_review.as_ref().unwrap().staged.event,
+            ReviewEvent::Approve
+        );
+        assert!(app.pr_review.as_ref().unwrap().staged.body.is_empty());
+        // Alt-v and macOS Option-v (`√`) also cycle verdict while Summary is focused.
+        app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+        assert_eq!(
+            app.pr_review.as_ref().unwrap().staged.event,
+            ReviewEvent::RequestChanges
+        );
+        app.handle_key(KeyEvent::from(KeyCode::Char('√')));
+        assert_eq!(
+            app.pr_review.as_ref().unwrap().staged.event,
+            ReviewEvent::Comment
+        );
         app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
         assert_eq!(app.pr_review.as_ref().unwrap().staged.event, ReviewEvent::Approve);
         for ch in "LGTM with one suggestion".chars() {
@@ -17557,10 +17596,29 @@ echo '{{}}'
         let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
         let _ = app.render(120, 36);
 
-        // Cmd-x must not type `x`.
+        // Cmd/Super, Hyper, and Meta combos must be ignored before reaching inputs or status clears.
+        assert!(App::should_ignore_key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::SUPER
+        )));
+        assert!(App::should_ignore_key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::HYPER
+        )));
+        assert!(App::should_ignore_key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::META
+        )));
+        assert!(!App::should_ignore_key(KeyEvent::new(
+            KeyCode::Char('1'),
+            KeyModifiers::CONTROL
+        )));
+
         app.handle_key(KeyEvent::from(KeyCode::Char('/')));
         app.handle_key(KeyEvent::from(KeyCode::Char('l')));
         app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SUPER));
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::HYPER));
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::META));
         assert_eq!(app.search.query, "l");
 
         // Ctrl-m is Enter: it closes the input and keeps the query.
@@ -17573,6 +17631,11 @@ echo '{{}}'
         assert!(app.search.input_open);
         app.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL));
         assert!(!app.search.input_open);
+
+        // Ctrl-i is Tab: toggles active diff side when sidebar is closed.
+        let side_before = app.active_side;
+        app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL));
+        assert_ne!(app.active_side, side_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

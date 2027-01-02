@@ -33,10 +33,9 @@ use std::time::Duration;
 
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
-    KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
+use crossterm::queue;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, size, window_size, EnterAlternateScreen,
     LeaveAlternateScreen,
@@ -67,7 +66,7 @@ fn enter_tui() -> io::Result<()> {
 }
 
 fn write_enter_seq(out: &mut impl Write) -> io::Result<()> {
-    execute!(
+    queue!(
         out,
         EnterAlternateScreen,
         EnableMouseCapture,
@@ -75,7 +74,7 @@ fn write_enter_seq(out: &mut impl Write) -> io::Result<()> {
     )?;
     // Without this protocol, terminals cannot report keys such as Ctrl-1. Terminals that lack it
     // ignore the sequence. On Windows crossterm returns an error, which is safe to ignore.
-    let _ = execute!(
+    let _ = queue!(
         out,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
@@ -92,8 +91,8 @@ fn write_leave_seq(out: &mut impl Write, cleanup_seq: &str) -> io::Result<()> {
         out.write_all(cleanup_seq.as_bytes())?;
     }
     // The alternate screen has its own protocol state, so pop before leaving it.
-    let _ = execute!(out, PopKeyboardEnhancementFlags);
-    execute!(
+    let _ = queue!(out, PopKeyboardEnhancementFlags);
+    queue!(
         out,
         DisableFocusChange,
         DisableMouseCapture,
@@ -263,7 +262,7 @@ fn run_loop(app: &mut App) -> io::Result<()> {
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Release => {}
+                Event::Key(key) if App::should_ignore_key(key) => {}
                 Event::Key(key) => {
                     app.status_msg.clear();
                     app.handle_key(key);
