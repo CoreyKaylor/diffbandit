@@ -319,7 +319,7 @@ fn parse_status(output: &str, root: Option<&Path>, read_only: bool) -> Vec<FileE
         });
     }
 
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    crate::sort_entries(&mut entries);
     entries
 }
 
@@ -366,7 +366,7 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
                         entries.push(conflict_entry);
                     }
                 }
-                entries.sort_by(|a, b| a.path.cmp(&b.path));
+                crate::sort_entries(&mut entries);
             }
             if matches!(scope, DiffScope::Staged) {
                 entries.retain(|e| e.stage == StageState::Staged);

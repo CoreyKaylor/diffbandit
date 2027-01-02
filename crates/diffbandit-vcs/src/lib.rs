@@ -187,6 +187,28 @@ pub struct FileEntry {
     pub stage: StageState,
 }
 
+impl FileEntry {
+    /// Sidebar section rank matching `panel_tree`:
+    /// `Merge Conflicts` (0), `Changes` (1), `Unversioned Files` (2).
+    pub const fn section_order(&self) -> u8 {
+        match self.status {
+            FileStatus::Conflicted => 0,
+            FileStatus::Untracked => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Sort file entries by sidebar section (`Merge Conflicts`, `Changes`,
+/// `Unversioned Files`) and then by path within each section.
+pub fn sort_entries(entries: &mut [FileEntry]) {
+    entries.sort_by(|a, b| {
+        a.section_order()
+            .cmp(&b.section_order())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
 /// Loaded text pair for one diff entry.
 #[derive(Debug, Clone)]
 pub struct LoadedDiff {

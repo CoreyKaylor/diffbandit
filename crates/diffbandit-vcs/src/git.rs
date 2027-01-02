@@ -154,6 +154,7 @@ fn parse_porcelain_v1_z(bytes: &[u8], staged_only: bool) -> Vec<FileEntry> {
             stage,
         });
     }
+    crate::sort_entries(&mut entries);
     entries
 }
 
@@ -219,6 +220,7 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
                     }
                 }
             }
+            crate::sort_entries(&mut entries);
             Ok(entries)
         }
         DiffScope::Range {

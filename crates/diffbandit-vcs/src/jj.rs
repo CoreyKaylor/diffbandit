@@ -245,7 +245,7 @@ fn diff_entries_template(
             },
         });
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    crate::sort_entries(&mut entries);
     Ok(entries)
 }
 
@@ -347,7 +347,7 @@ pub fn list_entries(root: &Path, scope: &DiffScope) -> Result<Vec<FileEntry>, St
                     entries.push(conflict_entry);
                 }
             }
-            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            crate::sort_entries(&mut entries);
             Ok(entries)
         }
         DiffScope::Staged => diff_entries_template(root, "@--", "@-", true, false),

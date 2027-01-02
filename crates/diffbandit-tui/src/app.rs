@@ -5070,6 +5070,36 @@ impl App {
         }
     }
 
+    fn adjacent_file_index(&self, dir: BoundaryDir) -> Option<usize> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let visible = panel_tree::visible_file_indices(&self.panel_rows);
+        if let Some(pos) = visible.iter().position(|&idx| idx == self.selected_file) {
+            match dir {
+                BoundaryDir::Next => {
+                    if pos + 1 < visible.len() {
+                        return Some(visible[pos + 1]);
+                    } else if visible.len() == self.entries.len() {
+                        return None;
+                    }
+                }
+                BoundaryDir::Prev => {
+                    if pos > 0 {
+                        return Some(visible[pos - 1]);
+                    } else if visible.len() == self.entries.len() {
+                        return None;
+                    }
+                }
+            }
+        }
+        match dir {
+            BoundaryDir::Next => (self.selected_file + 1 < self.entries.len())
+                .then_some(self.selected_file + 1),
+            BoundaryDir::Prev => self.selected_file.checked_sub(1),
+        }
+    }
+
     fn confirm_file_boundary(&mut self, dir: BoundaryDir) {
         if self.entries.len() <= 1 {
             self.pending_file_boundary = None;
@@ -5080,28 +5110,19 @@ impl App {
             return;
         }
 
-        let target = match dir {
-            BoundaryDir::Next => {
-                if self.selected_file + 1 >= self.entries.len() {
-                    self.pending_file_boundary = None;
-                    self.status_msg = "already at last changed file".to_string();
-                    return;
-                }
-                self.selected_file + 1
-            }
-            BoundaryDir::Prev => {
-                if self.selected_file == 0 {
-                    self.pending_file_boundary = None;
-                    self.status_msg = "already at first changed file".to_string();
-                    return;
-                }
-                self.selected_file - 1
-            }
+        let Some(target) = self.adjacent_file_index(dir) else {
+            self.pending_file_boundary = None;
+            self.status_msg = match dir {
+                BoundaryDir::Next => "already at last changed file".to_string(),
+                BoundaryDir::Prev => "already at first changed file".to_string(),
+            };
+            return;
         };
 
         if self.pending_file_boundary == Some((dir, self.selected_file)) {
             self.pending_file_boundary = None;
             self.selected_file = target;
+            self.sync_selected_row_to_file();
             self.load_selected_file(false);
             if dir == BoundaryDir::Prev && !self.hunks.is_empty() {
                 self.current_hunk = self.hunks.len();
@@ -5340,52 +5361,26 @@ impl App {
 
     fn next_file(&mut self) {
         self.pending_file_boundary = None;
-        if self.entries.is_empty() {
-            return;
-        }
-        let visible = panel_tree::visible_file_indices(&self.panel_rows);
-        if let Some(pos) = visible.iter().position(|&idx| idx == self.selected_file) {
-            if pos + 1 < visible.len() {
-                self.selected_file = visible[pos + 1];
-                self.sync_selected_row_to_file();
-                self.load_selected_file(false);
-                return;
-            } else if visible.len() == self.entries.len() {
+        let Some(target) = self.adjacent_file_index(BoundaryDir::Next) else {
+            if !self.entries.is_empty() {
                 self.status_msg = "already at last changed file".to_string();
-                return;
             }
-        }
-        if self.selected_file + 1 >= self.entries.len() {
-            self.status_msg = "already at last changed file".to_string();
             return;
-        }
-        self.selected_file += 1;
+        };
+        self.selected_file = target;
         self.sync_selected_row_to_file();
         self.load_selected_file(false);
     }
 
     fn prev_file(&mut self) {
         self.pending_file_boundary = None;
-        if self.entries.is_empty() {
-            return;
-        }
-        let visible = panel_tree::visible_file_indices(&self.panel_rows);
-        if let Some(pos) = visible.iter().position(|&idx| idx == self.selected_file) {
-            if pos > 0 {
-                self.selected_file = visible[pos - 1];
-                self.sync_selected_row_to_file();
-                self.load_selected_file(false);
-                return;
-            } else if visible.len() == self.entries.len() {
+        let Some(target) = self.adjacent_file_index(BoundaryDir::Prev) else {
+            if !self.entries.is_empty() {
                 self.status_msg = "already at first changed file".to_string();
-                return;
             }
-        }
-        if self.selected_file == 0 {
-            self.status_msg = "already at first changed file".to_string();
             return;
-        }
-        self.selected_file -= 1;
+        };
+        self.selected_file = target;
         self.sync_selected_row_to_file();
         self.load_selected_file(false);
     }
@@ -17677,6 +17672,121 @@ echo '{{}}'
         settle(&mut app);
         assert_eq!(app.log_view.commits[0].subject, "moved on");
         assert_eq!(app.log_view.commits[1].hash, every[0].hash);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_and_hunk_navigation_follow_panel_section_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "diffbandit_tui_section_order_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("b.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "one\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "new\n").unwrap();
+
+        let repo = Repo::discover(&dir).expect("open git repo");
+        let entries = repo.list_entries(&DiffScope::WorkingTree).expect("list");
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["b.txt", "c.txt", "a.txt"]);
+
+        let cli = parse_args(Vec::<String>::new()).unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        app.repo = Some(repo);
+        app.entries.clear();
+        app.selected_file = 0;
+        app.refresh_all();
+
+        let cur = |a: &App| a.entries[a.selected_file].path.clone();
+        assert_eq!(cur(&app), "b.txt", "initial file is first Changes entry");
+
+        // ]f / [f walk Changes then Unversioned Files.
+        app.next_file();
+        assert_eq!(cur(&app), "c.txt");
+        app.next_file();
+        assert_eq!(cur(&app), "a.txt");
+        app.next_file();
+        assert_eq!(cur(&app), "a.txt");
+        app.prev_file();
+        assert_eq!(cur(&app), "c.txt");
+        app.prev_file();
+        assert_eq!(cur(&app), "b.txt");
+        app.prev_file();
+        assert_eq!(cur(&app), "b.txt");
+
+        // Cross-file ]c / [c also follow panel section order and sync sidebar selection.
+        app.prev_hunk();
+        app.prev_hunk();
+        assert_eq!(cur(&app), "b.txt", "[c on b.txt must not jump to untracked a.txt");
+        app.next_hunk();
+        app.next_hunk();
+        assert_eq!(cur(&app), "c.txt");
+        assert_eq!(
+            app.panel_rows.get(app.selected_row).and_then(|r| r.entry_index()),
+            Some(app.selected_file)
+        );
+        app.next_hunk();
+        app.next_hunk();
+        assert_eq!(cur(&app), "a.txt");
+        assert_eq!(
+            app.panel_rows.get(app.selected_row).and_then(|r| r.entry_index()),
+            Some(app.selected_file)
+        );
+
+        // Conflicted files sort ahead of Changes and Untracked.
+        let mut mixed = vec![
+            diffbandit_vcs::FileEntry {
+                path: "a_untracked.txt".into(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Untracked,
+                stage: diffbandit_vcs::StageState::Untracked,
+            },
+            diffbandit_vcs::FileEntry {
+                path: "b_changed.txt".into(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Modified,
+                stage: diffbandit_vcs::StageState::Unstaged,
+            },
+            diffbandit_vcs::FileEntry {
+                path: "z_conflict.txt".into(),
+                old_path: None,
+                status: diffbandit_vcs::FileStatus::Conflicted,
+                stage: diffbandit_vcs::StageState::Partial,
+            },
+        ];
+        diffbandit_vcs::sort_entries(&mut mixed);
+        let sorted: Vec<&str> = mixed.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(sorted, vec!["z_conflict.txt", "b_changed.txt", "a_untracked.txt"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
