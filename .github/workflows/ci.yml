@@ -8,6 +8,8 @@ on:
       - "Cargo.lock"
       - "crates/**"
       - "bindings/**"
+      - "install.sh"
+      - "install.ps1"
   push:
     branches:
       - main
@@ -17,6 +19,8 @@ on:
       - "Cargo.lock"
       - "crates/**"
       - "bindings/**"
+      - "install.sh"
+      - "install.ps1"
   workflow_dispatch:
 
 concurrency:
@@ -88,6 +92,21 @@ jobs:
             | tar -xz -C "$HOME/.local/bin" ./jj
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/jj" --version
+
+      - name: Check installer syntax (Unix)
+        if: runner.os == 'Linux'
+        run: sh -n install.sh
+
+      - name: Check installer syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
 
       - name: Run workspace tests (Unix)
         if: runner.os != 'Windows'
