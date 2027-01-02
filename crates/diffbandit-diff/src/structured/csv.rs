@@ -9,9 +9,16 @@ fn parse_rows(src: &str, delim: u8) -> Vec<Vec<String>> {
     let mut i = 0usize;
     let mut in_quotes = false;
     let mut at_field_start = true;
+    // True once any character of the current row was consumed, so a row
+    // that is one quoted empty field (`""`) is not mistaken for a blank
+    // line or dropped at end of file.
+    let mut row_started = false;
 
     while i < b.len() {
         let c = b[i];
+        if c != b'\r' && c != b'\n' {
+            row_started = true;
+        }
         if in_quotes {
             if c == b'"' {
                 if b.get(i + 1) == Some(&b'"') {
@@ -43,11 +50,12 @@ fn parse_rows(src: &str, delim: u8) -> Vec<Vec<String>> {
                 i += 1;
             }
             row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].is_empty()) {
+            if row_started {
                 rows.push(std::mem::take(&mut row));
             } else {
                 row.clear();
             }
+            row_started = false;
             at_field_start = true;
         } else {
             at_field_start = false;
@@ -58,11 +66,27 @@ fn parse_rows(src: &str, delim: u8) -> Vec<Vec<String>> {
             field.push_str(&String::from_utf8_lossy(&b[start..i]));
         }
     }
-    if !field.is_empty() || !row.is_empty() {
+    if row_started || !field.is_empty() || !row.is_empty() {
         row.push(field);
         rows.push(row);
     }
     rows
+}
+
+/// Escape a cell for the aligned table so a quoted cell containing a
+/// newline, carriage return or tab stays on one physical row.
+fn display_cell(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    for ch in cell.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn format_row(cells: &[String], widths: &[usize]) -> String {
@@ -71,9 +95,9 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
         if idx > 0 {
             out.push_str(" │ ");
         }
-        let cell = cells.get(idx).map(String::as_str).unwrap_or("");
+        let cell = display_cell(cells.get(idx).map(String::as_str).unwrap_or(""));
         let display_w = cell.chars().count();
-        out.push_str(cell);
+        out.push_str(&cell);
         for _ in display_w..*w {
             out.push(' ');
         }
@@ -106,7 +130,7 @@ pub fn project_csv(
     let mut widths = vec![1usize; ncols];
     for r in lrows.iter().chain(rrows.iter()) {
         for (i, c) in r.iter().enumerate() {
-            widths[i] = widths[i].max(c.chars().count()).min(48);
+            widths[i] = widths[i].max(display_cell(c).chars().count()).min(48);
         }
     }
 
@@ -116,13 +140,21 @@ pub fn project_csv(
     let mut added_cols = Vec::new();
     let mut removed_cols = Vec::new();
     if let (Some(a), Some(b)) = (lh, rh) {
+        // Multiset comparison so a duplicated header column that is added
+        // or removed is reported, not hidden by a plain contains check.
+        let mut unmatched_a: Vec<&String> = a.iter().collect();
         for c in b {
-            if !a.contains(c) {
+            if let Some(pos) = unmatched_a.iter().position(|x| *x == c) {
+                unmatched_a.remove(pos);
+            } else {
                 added_cols.push(c.as_str());
             }
         }
+        let mut unmatched_b: Vec<&String> = b.iter().collect();
         for c in a {
-            if !b.contains(c) {
+            if let Some(pos) = unmatched_b.iter().position(|x| *x == c) {
+                unmatched_b.remove(pos);
+            } else {
                 removed_cols.push(c.as_str());
             }
         }
