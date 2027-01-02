@@ -284,4 +284,32 @@ version = "0.45.0"
         assert!(plp.default_smart);
         assert!(plp.right_text.contains("[MAJOR]"));
     }
+
+    #[test]
+    fn structured_view_does_not_drop_data() {
+        // TOML super-table header after its sub-table keeps both.
+        let tl = "[a.b]\nx = 1\n[a]\ny = 2\n";
+        let tp = project_structured("Cargo.toml", tl, tl).expect("toml supertable");
+        assert!(tp.left_text.contains("x: 1"), "{}", tp.left_text);
+        assert!(tp.left_text.contains("y: 2"), "{}", tp.left_text);
+
+        // JSON duplicate keys are all shown in the canonical view.
+        let jl = r#"{"a": 1, "a": 2}"#;
+        let jp = project_structured("config.json", jl, jl).expect("json duplicates");
+        assert_eq!(jp.left_text.matches("\"a\"").count(), 2, "{}", jp.left_text);
+
+        // A lone quoted empty CSV row survives, with and without newline.
+        let cp = project_structured("data.csv", "\"\"", "\"\"\n").expect("csv empty row");
+        assert_eq!(cp.left_text.lines().count(), cp.right_text.lines().count());
+
+        // A quoted multiline cell stays on one aligned row.
+        let cl = "id,note\n1,\"line1\nline2\"\n";
+        let mp = project_structured("data.csv", cl, cl).expect("csv multiline");
+        assert!(mp.left_text.contains("line1\\nline2"), "{}", mp.left_text);
+        assert_eq!(mp.left_text.lines().count(), 3, "{}", mp.left_text);
+
+        // Removing one of two identical header columns is a schema change.
+        let sp = project_structured("data.csv", "a,a\n1,2\n", "a\n1\n").expect("csv dup header");
+        assert!(sp.left_text.contains("-col:a"), "{}", sp.left_text);
+    }
 }
