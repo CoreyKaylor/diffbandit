@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use diffbandit_diff::fold::{self, FoldOptions, FoldPair, FoldRange, RowEntry, RowMap};
 use diffbandit_diff::hex::{self, HexOptions};
 use diffbandit_diff::staging::HunkStageState;
@@ -6601,6 +6603,9 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -17439,6 +17444,74 @@ echo '{{}}'
             app.handle_key(KeyEvent::from(KeyCode::Char(ch)));
         }
         assert!(!app.theme.transparent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_release_events_are_ignored_while_press_and_repeat_work() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_key_release_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lp = dir.join("left.txt");
+        let rp = dir.join("right.txt");
+        std::fs::write(&lp, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        std::fs::write(&rp, "line1\nLINE2\nline3\nline4\nline5\n").unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        let _ = app.render(120, 36);
+
+        let start_cursor = app.right_cursor;
+        // Press + Release for `j` moves exactly one row (not two, Issue #9).
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert_eq!(app.right_cursor, start_cursor + 1);
+
+        // Key repeat still advances.
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.right_cursor, start_cursor + 2);
+
+        // Releasing `/` after opening search must not insert `/` into the query,
+        // and releasing `x` must not double it into `xx`.
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        app.handle_key(KeyEvent::new_with_kind(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        assert_eq!(app.search.query, "x");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use crossterm::event::{
     self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -243,6 +244,7 @@ fn run_loop(app: &mut App) -> io::Result<()> {
 
         if event::poll(Duration::from_millis(50))? {
             match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Release => {}
                 Event::Key(key) => {
                     app.status_msg.clear();
                     app.handle_key(key);
