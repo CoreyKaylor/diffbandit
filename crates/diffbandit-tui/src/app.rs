@@ -11,8 +11,9 @@ use diffbandit_diff::fold::{self, FoldOptions, FoldPair, FoldRange, RowEntry, Ro
 use diffbandit_diff::hex::{self, HexOptions};
 use diffbandit_diff::staging::HunkStageState;
 use diffbandit_diff::{
-    compute_hunks, detect_moved_blocks, detect_structured_format, project_structured, text,
-    DiffOptions, Hunk, HunkKind, MoveOptions, MovedBlock,
+    changed_spans, compute_aligned_hunks, compute_hunks, detect_moved_blocks,
+    detect_structured_format, project_structured, text, DiffOptions, Hunk, HunkKind, MoveOptions,
+    MovedBlock,
 };
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
@@ -263,6 +264,15 @@ pub struct ChoiceModal {
     pub subtitle: String,
     pub items: Vec<ChoiceItem>,
     pub selected: usize,
+}
+
+struct HexDiffData {
+    left_lines: Vec<String>,
+    right_lines: Vec<String>,
+    left_display_nums: Vec<String>,
+    right_display_nums: Vec<String>,
+    display_num_width: usize,
+    hunks: Vec<Hunk>,
 }
 
 #[derive(Clone)]
@@ -1278,63 +1288,94 @@ impl App {
                 let mut right_display_nums = Vec::new();
                 let mut display_num_width = 0usize;
 
-                let (eff_left, eff_right) = if loaded.is_binary {
-                    hex_active = true;
-                    let lb = loaded
-                        .left_bytes
-                        .as_deref()
-                        .unwrap_or(loaded.left_text.as_bytes());
-                    let rb = loaded
-                        .right_bytes
-                        .as_deref()
-                        .unwrap_or(loaded.right_text.as_bytes());
-                    let ld = hex::dump(lb, HexOptions::default());
-                    let rd = hex::dump(rb, HexOptions::default());
-                    display_num_width = ld.display_number_width.max(rd.display_number_width);
-                    left_display_nums = ld.display_numbers;
-                    right_display_nums = rd.display_numbers;
-                    (ld.text, rd.text)
-                } else if structured_available && want_smart {
-                    if let Some(proj) =
-                        project_structured(&entry.path, &loaded.left_text, &loaded.right_text)
-                    {
-                        structured_active = true;
-                        structured_summary = Some(proj.summary);
-                        (proj.left_text, proj.right_text)
+                let (ll, rl, hunks, moves, left_tokens, right_tokens, staged_states) =
+                    if loaded.is_binary {
+                        hex_active = true;
+                        // Defer the hex dump and diff when Kitty visual image
+                        // diffing will display this file; it is built lazily if
+                        // the user toggles to hex (`x`), disables Kitty (`gzk`),
+                        // or image decoding fails.
+                        if self.use_kitty && ImageDiffState::is_candidate_image(&entry.path, &loaded)
+                        {
+                            (
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                            )
+                        } else {
+                            let hex = Self::build_hex_diff(&loaded);
+                            left_display_nums = hex.left_display_nums;
+                            right_display_nums = hex.right_display_nums;
+                            display_num_width = hex.display_num_width;
+                            let staged_states = vec![HunkStageState::Unstaged; hex.hunks.len()];
+                            (
+                                hex.left_lines,
+                                hex.right_lines,
+                                hex.hunks,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                staged_states,
+                            )
+                        }
                     } else {
-                        (loaded.left_text.clone(), loaded.right_text.clone())
-                    }
-                } else {
-                    (loaded.left_text.clone(), loaded.right_text.clone())
-                };
-                let (ll, _) = text::decode(&eff_left);
-                let (rl, _) = text::decode(&eff_right);
-                let hunks = compute_hunks(&eff_left, &eff_right, diff_opts);
-                let moves = if loaded.is_binary || structured_active {
-                    Vec::new()
-                } else {
-                    detect_moved_blocks(&ll, &rl, &hunks, MoveOptions::default())
-                };
-                let lang = if structured_active || hex_active {
-                    Lang::Plain
-                } else {
-                    Lang::from_path(&entry.path)
-                };
-                let left_tokens = syntax::highlight_document(&ll, lang);
-                let right_tokens = syntax::highlight_document(&rl, lang);
-                let staged_states = if structured_active || hex_active {
-                    vec![HunkStageState::Unstaged; hunks.len()]
-                } else {
-                    match (&self.repo, &self.scope) {
-                        (Some(repo), DiffScope::WorkingTree) => {
-                            repo.staged_hunk_states(&entry, &hunks, diff_opts)
-                        }
-                        (Some(_), DiffScope::Staged) => {
-                            vec![HunkStageState::Staged; hunks.len()]
-                        }
-                        _ => vec![HunkStageState::Unstaged; hunks.len()],
-                    }
-                };
+                        let (eff_left, eff_right) = if structured_available && want_smart {
+                            if let Some(proj) = project_structured(
+                                &entry.path,
+                                &loaded.left_text,
+                                &loaded.right_text,
+                            ) {
+                                structured_active = true;
+                                structured_summary = Some(proj.summary);
+                                (proj.left_text, proj.right_text)
+                            } else {
+                                (loaded.left_text.clone(), loaded.right_text.clone())
+                            }
+                        } else {
+                            (loaded.left_text.clone(), loaded.right_text.clone())
+                        };
+                        let (ll, _) = text::decode(&eff_left);
+                        let (rl, _) = text::decode(&eff_right);
+                        let hunks = compute_hunks(&eff_left, &eff_right, diff_opts);
+                        let moves = if structured_active {
+                            Vec::new()
+                        } else {
+                            detect_moved_blocks(&ll, &rl, &hunks, MoveOptions::default())
+                        };
+                        let lang = if structured_active {
+                            Lang::Plain
+                        } else {
+                            Lang::from_path(&entry.path)
+                        };
+                        let left_tokens = syntax::highlight_document(&ll, lang);
+                        let right_tokens = syntax::highlight_document(&rl, lang);
+                        let staged_states = if structured_active {
+                            vec![HunkStageState::Unstaged; hunks.len()]
+                        } else {
+                            match (&self.repo, &self.scope) {
+                                (Some(repo), DiffScope::WorkingTree) => {
+                                    repo.staged_hunk_states(&entry, &hunks, diff_opts)
+                                }
+                                (Some(_), DiffScope::Staged) => {
+                                    vec![HunkStageState::Staged; hunks.len()]
+                                }
+                                _ => vec![HunkStageState::Unstaged; hunks.len()],
+                            }
+                        };
+                        (
+                            ll,
+                            rl,
+                            hunks,
+                            moves,
+                            left_tokens,
+                            right_tokens,
+                            staged_states,
+                        )
+                    };
                 let item = CachedFileDiff {
                     loaded,
                     left_lines: ll,
@@ -1352,7 +1393,7 @@ impl App {
                     structured_summary,
                     structured_available,
                 };
-                self.diff_cache.insert(cache_key, item.clone());
+                self.diff_cache.insert(cache_key.clone(), item.clone());
                 item
             })
         };
@@ -1380,6 +1421,9 @@ impl App {
                     .load_from_loaded(&entry.path, self.loaded.as_ref(), self.use_kitty);
                 if self.image_view.active || was_img {
                     self.clear_2way_kitty();
+                }
+                if self.is_hex_pending() && !(self.use_kitty && self.image_view.active) {
+                    self.materialize_hex_into_state(Some(&cache_key));
                 }
 
                 // Default to right pane unless right is empty (deleted file).
@@ -1419,6 +1463,115 @@ impl App {
             Err(err) => {
                 self.status_msg = format!("load error: {err}");
             }
+        }
+    }
+
+    fn build_hex_diff(loaded: &LoadedDiff) -> HexDiffData {
+        let lb = loaded
+            .left_bytes
+            .as_deref()
+            .unwrap_or(loaded.left_text.as_bytes());
+        let rb = loaded
+            .right_bytes
+            .as_deref()
+            .unwrap_or(loaded.right_text.as_bytes());
+        let ld = hex::dump(lb, HexOptions::default());
+        let rd = hex::dump(rb, HexOptions::default());
+        let display_num_width = ld.display_number_width.max(rd.display_number_width);
+        let hunks = compute_aligned_hunks(&ld.lines, &rd.lines);
+        HexDiffData {
+            left_lines: ld.lines,
+            right_lines: rd.lines,
+            left_display_nums: ld.display_numbers,
+            right_display_nums: rd.display_numbers,
+            display_num_width,
+            hunks,
+        }
+    }
+
+    fn is_hex_pending(&self) -> bool {
+        self.hex_active && self.left_lines.is_empty() && self.right_lines.is_empty()
+    }
+
+    fn current_cache_key(&self) -> Option<String> {
+        let entry = self.entries.get(self.selected_file)?;
+        let structured_fmt = detect_structured_format(&entry.path);
+        let want_smart = match self.structured_overrides.get(&entry.path).copied() {
+            Some(v) => v,
+            None => structured_fmt.is_some_and(|f| f.is_lockfile()),
+        };
+        Some(format!(
+            "{}::{}::{}",
+            self.scope.label(),
+            entry.path,
+            if want_smart { "smart" } else { "raw" }
+        ))
+    }
+
+    fn materialize_hex_into_state(&mut self, cache_key: Option<&str>) -> bool {
+        if !self.is_hex_pending() {
+            return false;
+        }
+        let Some(ref loaded) = self.loaded else {
+            return false;
+        };
+        let hex = Self::build_hex_diff(loaded);
+        let staged_states = vec![HunkStageState::Unstaged; hex.hunks.len()];
+        self.left_lines = hex.left_lines;
+        self.right_lines = hex.right_lines;
+        self.left_display_nums = hex.left_display_nums;
+        self.right_display_nums = hex.right_display_nums;
+        self.display_num_width = hex.display_num_width;
+        self.left_tokens.clear();
+        self.right_tokens.clear();
+        self.hunks = hex.hunks;
+        self.hunk_stage_states = staged_states;
+        let owned_key = if cache_key.is_none() {
+            self.current_cache_key()
+        } else {
+            None
+        };
+        let key = cache_key.or(owned_key.as_deref());
+        if let Some(k) = key {
+            if let Some(entry) = self.diff_cache.get_mut(k) {
+                entry.left_lines = self.left_lines.clone();
+                entry.right_lines = self.right_lines.clone();
+                entry.left_display_nums = self.left_display_nums.clone();
+                entry.right_display_nums = self.right_display_nums.clone();
+                entry.display_num_width = self.display_num_width;
+                entry.left_tokens.clear();
+                entry.right_tokens.clear();
+                entry.hunks = self.hunks.clone();
+                entry.staged_states = self.hunk_stage_states.clone();
+            }
+        }
+        true
+    }
+
+    fn ensure_hex_loaded(&mut self) {
+        if !self.materialize_hex_into_state(None) {
+            return;
+        }
+        self.active_side = if self.right_lines.is_empty() && !self.left_lines.is_empty() {
+            DiffSide::Left
+        } else {
+            DiffSide::Right
+        };
+        self.recompute_folds(false, false);
+        self.hscroll = 0;
+        if !self.hunks.is_empty() {
+            self.current_hunk = 1;
+            self.jump_to_current_hunk();
+        } else {
+            self.current_hunk = 0;
+            self.left_topline = 1;
+            self.right_topline = 1;
+            self.left_cursor = 1;
+            self.right_cursor = 1;
+        }
+        self.invalidate_gfx();
+        if !self.search.query.is_empty() {
+            self.update_search_matches(false);
         }
     }
 
@@ -7012,6 +7165,9 @@ impl App {
                     }
                     "gzk" => {
                         self.use_kitty = !self.use_kitty;
+                        if !self.use_kitty {
+                            self.ensure_hex_loaded();
+                        }
                         self.status_msg = if self.use_kitty {
                             "Renderer: Kitty Graphics bezier ribbons + pixel minimap".to_string()
                         } else {
@@ -7429,6 +7585,7 @@ impl App {
                         self.pending_kitty_deletes.push_str(&del);
                     }
                     self.image_view.placed_grid = None;
+                    self.ensure_hex_loaded();
                 }
                 self.status_msg = msg;
                 return;
@@ -10811,6 +10968,58 @@ impl App {
                         if col <= line.len() {
                             spans.push((col, line.len(), add_band));
                             eol_pad_bg = add_band;
+                        }
+                    }
+                }
+            } else if let Some(h) = inside_hunk.filter(|h| {
+                h.inner_spans.is_none()
+                    && h.kind == HunkKind::Change
+                    && h.left.count > 0
+                    && h.right.count > 0
+            }) {
+                let (side_h, other_h) = if is_left {
+                    (h.left, h.right)
+                } else {
+                    (h.right, h.left)
+                };
+                let offset = line_num.saturating_sub(side_h.start);
+                if offset < other_h.count {
+                    let left_idx = h.left.start + offset;
+                    let right_idx = h.right.start + offset;
+                    if let (Some(lt), Some(rt)) = (
+                        self.left_lines.get(left_idx.saturating_sub(1)),
+                        self.right_lines.get(right_idx.saturating_sub(1)),
+                    ) {
+                        let cs = changed_spans(lt, rt);
+                        let emph_base = self.theme.emph_change;
+                        let emph_color = if is_cursor_row {
+                            emph_base.mix(self.theme.fg, 0.08)
+                        } else {
+                            emph_base
+                        };
+                        if is_left {
+                            for sp in cs.left {
+                                spans.push((sp.start, sp.end, emph_color));
+                            }
+                        } else {
+                            let add_band = if is_cursor_row {
+                                self.theme.ribbons.add.fill.mix(self.theme.fg, 0.08)
+                            } else {
+                                self.theme.ribbons.add.fill
+                            };
+                            let blue_end = cs.add_start.map_or(line.len(), |c| c.saturating_sub(1));
+                            for sp in cs.right_changes {
+                                let end = sp.end.min(blue_end);
+                                if sp.start <= end {
+                                    spans.push((sp.start, end, emph_color));
+                                }
+                            }
+                            if let Some(col) = cs.add_start {
+                                if col <= line.len() {
+                                    spans.push((col, line.len(), add_band));
+                                    eol_pad_bg = add_band;
+                                }
+                            }
                         }
                     }
                 }
@@ -16707,6 +16916,91 @@ echo '{{}}'
         assert!(frame.contains("[hex]"));
         assert!(frame.contains("00000000"));
         assert!(frame.contains("48 45 4C 4C 4F"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn divergent_large_image_diff_defers_hex_and_toggles_promptly() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join("diffbandit_tui_issue7_image_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_png = |mut seed: u32, w: u32, h: u32| -> Vec<u8> {
+            let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for _ in 0..(w as usize * h as usize) {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                pixels.push(((seed >> 16) & 0xFF) as u8);
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                pixels.push(((seed >> 16) & 0xFF) as u8);
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                pixels.push(((seed >> 16) & 0xFF) as u8);
+                pixels.push(255);
+            }
+            zlib::encode_png(&diffbandit_gfx::RgbaImage {
+                width: w,
+                height: h,
+                pixels,
+            })
+        };
+
+        // 200x160 random-noise PNGs are > 90 KB each and differ across the
+        // entire first 64 KB — previously hung 30-50s in compute_hunks.
+        let before_png = make_png(1, 200, 160);
+        let after_png = make_png(99, 200, 160);
+        assert!(before_png.len() > 65_536);
+        assert!(after_png.len() > 65_536);
+
+        let lp = dir.join("before.png");
+        let rp = dir.join("after.png");
+        std::fs::write(&lp, &before_png).unwrap();
+        std::fs::write(&rp, &after_png).unwrap();
+
+        let cli = parse_args([
+            "diff".to_string(),
+            lp.display().to_string(),
+            rp.display().to_string(),
+            "--kitty".to_string(),
+        ])
+        .unwrap();
+
+        let t0 = Instant::now();
+        let mut app = App::new(cli, CellSize::new(10, 20), true, false, None).unwrap();
+        assert!(
+            t0.elapsed().as_secs_f64() < 3.0,
+            "opening divergent >64KB image diff stalled for {:?}",
+            t0.elapsed()
+        );
+        assert!(app.image_view.active, "visual image diff should activate");
+        assert!(
+            app.left_lines.is_empty() && app.right_lines.is_empty(),
+            "hex dump should be deferred while visual image view is active"
+        );
+
+        // Pressing `x` switches to hex view and builds it lazily & promptly.
+        let t1 = Instant::now();
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(
+            t1.elapsed().as_secs_f64() < 1.0,
+            "toggling to hex view stalled for {:?}",
+            t1.elapsed()
+        );
+        assert!(!app.image_view.active);
+        assert!(app.hex_active);
+        assert_eq!(app.left_lines.len(), 4097);
+        assert_eq!(app.right_lines.len(), 4097);
+        assert!(!app.hunks.is_empty());
+
+        let hex_frame = app.render(160, 28);
+        assert!(hex_frame.contains("[hex]"));
+        assert!(hex_frame.contains("00000000"));
+        assert!(hex_frame.contains("89 50 4E 47"));
+
+        // Pressing `x` again restores visual image diff.
+        app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+        assert!(app.image_view.active);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

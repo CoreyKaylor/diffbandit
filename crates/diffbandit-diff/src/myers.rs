@@ -12,7 +12,21 @@ use crate::range::Range;
 
 const DELTA_THRESHOLD_SIZE: usize = 20_000;
 
-struct TooBig;
+/// Options bounding the Myers LCS edit-distance search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MyersOptions {
+    /// Optional cap on the edit-distance budget (clamped to the default
+    /// IntelliJ threshold).
+    pub max_edit_distance: Option<usize>,
+    /// When `true`, return `Err(TooBig)` if the edit-distance budget is
+    /// exceeded instead of falling back to marking the middle changed.
+    pub abort_on_too_big: bool,
+}
+
+/// Returned by bounded Myers diff entry points when `abort_on_too_big` is set
+/// and the edit-distance budget is exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooBig;
 
 struct MyersState<'a> {
     first: &'a [u32],
@@ -236,27 +250,39 @@ impl<'a> MyersState<'a> {
     }
 }
 
-fn myers_lcs(first: &[u32], second: &[u32]) -> (Vec<bool>, Vec<bool>) {
+fn myers_lcs(
+    first: &[u32],
+    second: &[u32],
+    opts: MyersOptions,
+) -> Result<(Vec<bool>, Vec<bool>), TooBig> {
     let count1 = first.len();
     let count2 = second.len();
     let mut state = MyersState::new(first, second);
     if count1 == 0 || count2 == 0 {
-        return (state.changes1, state.changes2);
+        return Ok((state.changes1, state.changes2));
     }
 
     let total = count1 + count2;
-    let threshold =
+    let mut threshold =
         (20_000 + 10 * ((total as f64).sqrt().floor() as usize)).max(DELTA_THRESHOLD_SIZE);
+    if let Some(cap) = opts.max_edit_distance.filter(|&c| c > 0) {
+        threshold = threshold.min(cap);
+    }
     if state
         .execute(0, count1, 0, count2, threshold.min(total), true)
         .is_err()
     {
+        if opts.abort_on_too_big {
+            return Err(TooBig);
+        }
+        // Over budget: mark the non-common middle changed rather than
+        // rerunning Myers unbounded (prevents O(N*D) stalls on huge
+        // divergent inputs).
         state.changes1.fill(true);
         state.changes2.fill(true);
-        let _ = state.execute(0, count1, 0, count2, total, false);
     }
 
-    (state.changes1, state.changes2)
+    Ok((state.changes1, state.changes2))
 }
 
 struct DiscardedSide {
@@ -395,11 +421,12 @@ fn collect_changes(changes1: &[bool], changes2: &[bool], shift: usize) -> Vec<Ra
     out
 }
 
-/// Diff two slices of string-like elements.
-///
-/// Returns 0-based half-open change ranges matching IntelliJ's
-/// `Diff.buildChanges` output identically.
-pub fn diff_slices<T: AsRef<str>>(items1: &[T], items2: &[T]) -> Vec<Range> {
+/// Diff two slices of string-like elements with bounded edit-distance options.
+pub fn diff_slices_with_opts<T: AsRef<str>>(
+    items1: &[T],
+    items2: &[T],
+    opts: MyersOptions,
+) -> Result<Vec<Range>, TooBig> {
     let n1 = items1.len();
     let n2 = items2.len();
 
@@ -421,14 +448,14 @@ pub fn diff_slices<T: AsRef<str>>(items1: &[T], items2: &[T]) -> Vec<Range> {
     let t2 = n2 - start_shift - end_cut;
     if t1 == 0 || t2 == 0 {
         if t1 == 0 && t2 == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        return vec![Range::new(
+        return Ok(vec![Range::new(
             start_shift,
             start_shift + t1,
             start_shift,
             start_shift + t2,
-        )];
+        )]);
     }
 
     let mut ids: HashMap<&str, u32> = HashMap::with_capacity(t1 + t2);
@@ -461,21 +488,34 @@ pub fn diff_slices<T: AsRef<str>>(items1: &[T], items2: &[T]) -> Vec<Range> {
     let side2 = discard(&set1, &ints2);
 
     if side1.items.is_empty() && side2.items.is_empty() {
-        return vec![Range::new(
+        return Ok(vec![Range::new(
             start_shift,
             start_shift + t1,
             start_shift,
             start_shift + t2,
-        )];
+        )]);
     }
 
-    let (dchanges1, dchanges2) = myers_lcs(&side1.items, &side2.items);
+    let (dchanges1, dchanges2) = myers_lcs(&side1.items, &side2.items, opts)?;
     let (changes1, changes2) = reindex(&side1, &side2, dchanges1, dchanges2);
-    collect_changes(&changes1, &changes2, start_shift)
+    Ok(collect_changes(&changes1, &changes2, start_shift))
 }
 
-/// Convenience wrapper for integer/byte slices (e.g., punctuation char diffing).
-pub fn diff_bytes(items1: &[u8], items2: &[u8]) -> Vec<Range> {
+/// Diff two slices of string-like elements.
+///
+/// Returns 0-based half-open change ranges matching IntelliJ's
+/// `Diff.buildChanges` output identically.
+pub fn diff_slices<T: AsRef<str>>(items1: &[T], items2: &[T]) -> Vec<Range> {
+    diff_slices_with_opts(items1, items2, MyersOptions::default())
+        .expect("default MyersOptions never aborts")
+}
+
+/// Convenience wrapper for integer/byte slices with bounded edit-distance options.
+pub fn diff_bytes_with_opts(
+    items1: &[u8],
+    items2: &[u8],
+    opts: MyersOptions,
+) -> Result<Vec<Range>, TooBig> {
     let n1 = items1.len();
     let n2 = items2.len();
 
@@ -495,14 +535,14 @@ pub fn diff_bytes(items1: &[u8], items2: &[u8]) -> Vec<Range> {
     let t2 = n2 - start_shift - end_cut;
     if t1 == 0 || t2 == 0 {
         if t1 == 0 && t2 == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        return vec![Range::new(
+        return Ok(vec![Range::new(
             start_shift,
             start_shift + t1,
             start_shift,
             start_shift + t2,
-        )];
+        )]);
     }
 
     let ints1: Vec<u32> = items1[start_shift..start_shift + t1]
@@ -520,15 +560,21 @@ pub fn diff_bytes(items1: &[u8], items2: &[u8]) -> Vec<Range> {
     let side2 = discard(&set1, &ints2);
 
     if side1.items.is_empty() && side2.items.is_empty() {
-        return vec![Range::new(
+        return Ok(vec![Range::new(
             start_shift,
             start_shift + t1,
             start_shift,
             start_shift + t2,
-        )];
+        )]);
     }
 
-    let (dchanges1, dchanges2) = myers_lcs(&side1.items, &side2.items);
+    let (dchanges1, dchanges2) = myers_lcs(&side1.items, &side2.items, opts)?;
     let (changes1, changes2) = reindex(&side1, &side2, dchanges1, dchanges2);
-    collect_changes(&changes1, &changes2, start_shift)
+    Ok(collect_changes(&changes1, &changes2, start_shift))
+}
+
+/// Convenience wrapper for integer/byte slices (e.g., punctuation char diffing).
+pub fn diff_bytes(items1: &[u8], items2: &[u8]) -> Vec<Range> {
+    diff_bytes_with_opts(items1, items2, MyersOptions::default())
+        .expect("default MyersOptions never aborts")
 }

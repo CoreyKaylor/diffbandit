@@ -117,6 +117,31 @@ impl ImageDiffState {
         self.placed_grid = None;
     }
 
+    /// Fast header/extension check for whether `loaded` is a raster image
+    /// candidate that [`Self::load_from_loaded`] will attempt to decode in
+    /// Kitty mode.
+    pub fn is_candidate_image(path: &str, loaded: &LoadedDiff) -> bool {
+        let hint = detect_format_path(path);
+        let l_fmt = loaded
+            .left_bytes
+            .as_deref()
+            .map(detect_format_bytes)
+            .unwrap_or(ImageFormat::Unknown);
+        let r_fmt = loaded
+            .right_bytes
+            .as_deref()
+            .map(detect_format_bytes)
+            .unwrap_or(ImageFormat::Unknown);
+        let effective_fmt = if r_fmt != ImageFormat::Unknown {
+            r_fmt
+        } else if l_fmt != ImageFormat::Unknown {
+            l_fmt
+        } else {
+            hint
+        };
+        effective_fmt != ImageFormat::Unknown && effective_fmt != ImageFormat::Svg
+    }
+
     pub fn load_from_loaded(&mut self, path: &str, loaded: Option<&LoadedDiff>, use_kitty: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.left_img = None;

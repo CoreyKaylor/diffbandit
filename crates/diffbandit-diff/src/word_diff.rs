@@ -8,6 +8,15 @@ use crate::range::{
     changes_from_unchanged, strip_whitespace, unchanged_from_changes, MergeRange, Range,
 };
 
+const WORD_MYERS_OPTS: myers::MyersOptions = myers::MyersOptions {
+    max_edit_distance: Some(4_000),
+    abort_on_too_big: true,
+};
+const PUNCT_MYERS_OPTS: myers::MyersOptions = myers::MyersOptions {
+    max_edit_distance: Some(4_000),
+    abort_on_too_big: false,
+};
+
 /// Comparison policy for three-way word comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MergeWordPolicy {
@@ -542,7 +551,8 @@ fn compare_punctuation(text1: &[u8], text2: &[u8]) -> Vec<Range> {
     }
 
     let unchanged = unchanged_from_changes(
-        &myers::diff_bytes(&chars1, &chars2),
+        &myers::diff_bytes_with_opts(&chars1, &chars2, PUNCT_MYERS_OPTS)
+            .expect("PUNCT_MYERS_OPTS never aborts"),
         chars1.len(),
         chars2.len(),
     );
@@ -751,7 +761,10 @@ pub fn inner_fragments(text1: &str, text2: &str) -> Vec<Range> {
     let keys1: Vec<&str> = words1.iter().map(|w| w.key).collect();
     let keys2: Vec<&str> = words2.iter().map(|w| w.key).collect();
 
-    let unchanged = unchanged_from_changes(&myers::diff_slices(&keys1, &keys2), words1.len(), words2.len());
+    let Ok(raw_changes) = myers::diff_slices_with_opts(&keys1, &keys2, WORD_MYERS_OPTS) else {
+        return Vec::new();
+    };
+    let unchanged = unchanged_from_changes(&raw_changes, words1.len(), words2.len());
     let unchanged = optimize_word_chunks(text1, text2, &words1, &words2, &unchanged);
     let changes = match_adjustment_delimiters(text1, text2, &words1, &words2, &unchanged);
     default_corrector(&changes, text1, text2)
@@ -766,7 +779,8 @@ fn unchanged_chars(
     let keys1: Vec<&str> = base_words.iter().map(|w| w.key).collect();
     let keys2: Vec<&str> = side_words.iter().map(|w| w.key).collect();
     let unchanged = unchanged_from_changes(
-        &myers::diff_slices(&keys1, &keys2),
+        &myers::diff_slices_with_opts(&keys1, &keys2, PUNCT_MYERS_OPTS)
+            .expect("PUNCT_MYERS_OPTS never aborts"),
         base_words.len(),
         side_words.len(),
     );
@@ -966,15 +980,15 @@ fn count_newlines(words: &[WordChunk<'_>], from: usize, to: usize) -> usize {
     words[from..to].iter().filter(|w| w.newline).count()
 }
 
-/// `ByWordRt.compareAndSplit`: run word matching once over a changed block,
-/// split into sub-blocks (`LineFragmentSplitter`), and compute each sub-block's
-/// inner fragments restricted to that sub-block (`SubiterableDiffIterable`).
-pub fn compare_and_split(
+/// Bounded variant of [`compare_and_split`] that returns `None` when word-level
+/// Myers LCS exceeds the edit-distance budget instead of stalling on huge
+/// divergent blocks.
+pub fn try_compare_and_split(
     text1: &str,
     text2: &str,
     count1: usize,
     count2: usize,
-) -> Vec<SubBlock> {
+) -> Option<Vec<SubBlock>> {
     let words1 = tokenize(text1);
     let words2 = tokenize(text2);
     let n1 = words1.len();
@@ -983,7 +997,8 @@ pub fn compare_and_split(
     let keys1: Vec<&str> = words1.iter().map(|w| w.key).collect();
     let keys2: Vec<&str> = words2.iter().map(|w| w.key).collect();
 
-    let unchanged = unchanged_from_changes(&myers::diff_slices(&keys1, &keys2), n1, n2);
+    let raw_changes = myers::diff_slices_with_opts(&keys1, &keys2, WORD_MYERS_OPTS).ok()?;
+    let unchanged = unchanged_from_changes(&raw_changes, n1, n2);
     let unchanged = optimize_word_chunks(text1, text2, &words1, &words2, &unchanged);
     let changed = changes_from_unchanged(&unchanged, n1, n2);
     let blocks = split_word_blocks(text1, text2, &words1, &words2, &unchanged);
@@ -1075,5 +1090,24 @@ pub fn compare_and_split(
         line2 = e2;
     }
 
-    result
+    Some(result)
+}
+
+/// `ByWordRt.compareAndSplit`: run word matching once over a changed block,
+/// split into sub-blocks (`LineFragmentSplitter`), and compute each sub-block's
+/// inner fragments restricted to that sub-block (`SubiterableDiffIterable`).
+pub fn compare_and_split(
+    text1: &str,
+    text2: &str,
+    count1: usize,
+    count2: usize,
+) -> Vec<SubBlock> {
+    try_compare_and_split(text1, text2, count1, count2).unwrap_or_else(|| {
+        vec![SubBlock {
+            lines: Range::new(0, count1, 0, count2),
+            offset1: 0,
+            offset2: 0,
+            fragments: Vec::new(),
+        }]
+    })
 }

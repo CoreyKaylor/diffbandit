@@ -179,6 +179,14 @@ fn join_lines<S: AsRef<str>>(lines: &[S]) -> String {
     out
 }
 
+// Guard block-level word diffing and single-line inner emphasis against huge
+// blocks (e.g. large binary/hex/minified files) that would stall the UI in
+// O(N*D) token Myers. When skipped, viewports compute per-line emphasis lazily
+// for visible rows only.
+const MAX_WORD_DIFF_BLOCK_LINES: usize = 800;
+const MAX_WORD_DIFF_BLOCK_BYTES: usize = 131_072;
+const MAX_INNER_LINE_BYTES: usize = 32_768;
+
 fn block_sub_hunks<S1: AsRef<str>, S2: AsRef<str>>(
     left_lines: &[S1],
     right_lines: &[S2],
@@ -187,13 +195,30 @@ fn block_sub_hunks<S1: AsRef<str>, S2: AsRef<str>>(
     let (s1, e1, s2, e2) = (range.start1, range.end1, range.start2, range.end2);
     let c1 = e1 - s1;
     let c2 = e2 - s2;
-    if c1 == 0 || c2 == 0 {
+    if c1 == 0 || c2 == 0 || (c1 + c2) > MAX_WORD_DIFF_BLOCK_LINES {
+        return (None, None);
+    }
+
+    let bytes1: usize = left_lines[s1..e1]
+        .iter()
+        .map(|l| l.as_ref().len() + 1)
+        .sum();
+    let bytes2: usize = right_lines[s2..e2]
+        .iter()
+        .map(|l| l.as_ref().len() + 1)
+        .sum();
+    if bytes1 + bytes2 > MAX_WORD_DIFF_BLOCK_BYTES + 2 {
         return (None, None);
     }
 
     let t1 = join_lines(&left_lines[s1..e1]);
     let t2 = join_lines(&right_lines[s2..e2]);
-    let sub_blocks = word_diff::compare_and_split(&t1, &t2, c1, c2);
+    if t1.len() + t2.len() > MAX_WORD_DIFF_BLOCK_BYTES {
+        return (None, None);
+    }
+    let Some(sub_blocks) = word_diff::try_compare_and_split(&t1, &t2, c1, c2) else {
+        return (None, None);
+    };
 
     let mut spans = InnerSpans::default();
     let mut subs = Vec::with_capacity(sub_blocks.len());
@@ -279,6 +304,100 @@ fn mark_eol_change(
     });
 }
 
+/// Compute O(N) row-aligned hunks for fixed-offset views (such as binary hex
+/// dumps), keeping byte offsets aligned 1:1 without running Myers LCS or
+/// block-level word diffing. Visible rows can compute per-line emphasis lazily
+/// via [`changed_spans`].
+pub fn compute_aligned_hunks<S1: AsRef<str>, S2: AsRef<str>>(
+    left_lines: &[S1],
+    right_lines: &[S2],
+) -> Vec<Hunk> {
+    let n1 = left_lines.len();
+    let n2 = right_lines.len();
+    if n1 == 0 && n2 == 0 {
+        return Vec::new();
+    }
+    if n1 == 0 {
+        return vec![Hunk {
+            index: 1,
+            kind: HunkKind::Add,
+            left: HunkSide::new(0, 0),
+            right: HunkSide::new(1, n2),
+            sub_hunks: None,
+            inner_spans: None,
+            eol_change: false,
+        }];
+    }
+    if n2 == 0 {
+        return vec![Hunk {
+            index: 1,
+            kind: HunkKind::Delete,
+            left: HunkSide::new(1, n1),
+            right: HunkSide::new(0, 0),
+            sub_hunks: None,
+            inner_spans: None,
+            eol_change: false,
+        }];
+    }
+
+    let mut hunks = Vec::new();
+    let common = n1.min(n2);
+    let mut i = 0;
+    let mut tail_absorbed = false;
+
+    while i < common {
+        if left_lines[i].as_ref() == right_lines[i].as_ref() {
+            i += 1;
+        } else {
+            let start = i;
+            while i < common && left_lines[i].as_ref() != right_lines[i].as_ref() {
+                i += 1;
+            }
+            let (left_count, right_count) = if i >= common && n1 != n2 {
+                tail_absorbed = true;
+                (n1 - start, n2 - start)
+            } else {
+                (i - start, i - start)
+            };
+            hunks.push(Hunk {
+                index: hunks.len() + 1,
+                kind: HunkKind::Change,
+                left: HunkSide::new(start + 1, left_count),
+                right: HunkSide::new(start + 1, right_count),
+                sub_hunks: None,
+                inner_spans: None,
+                eol_change: false,
+            });
+        }
+    }
+
+    if !tail_absorbed && n1 != n2 {
+        if n2 > n1 {
+            hunks.push(Hunk {
+                index: hunks.len() + 1,
+                kind: HunkKind::Add,
+                left: HunkSide::new(n1, 0),
+                right: HunkSide::new(n1 + 1, n2 - n1),
+                sub_hunks: None,
+                inner_spans: None,
+                eol_change: false,
+            });
+        } else {
+            hunks.push(Hunk {
+                index: hunks.len() + 1,
+                kind: HunkKind::Delete,
+                left: HunkSide::new(n2 + 1, n1 - n2),
+                right: HunkSide::new(n2, 0),
+                sub_hunks: None,
+                inner_spans: None,
+                eol_change: false,
+            });
+        }
+    }
+
+    hunks
+}
+
 /// Compute hunks between pre-split line slices.
 pub fn compute_hunks_from_lines<S1: AsRef<str>, S2: AsRef<str>>(
     left_lines: &[S1],
@@ -327,7 +446,7 @@ pub fn compute_hunks(left_text: &str, right_text: &str, opts: DiffOptions) -> Ve
 /// Compute intra-line emphasis spans for a pair of single lines.
 pub fn changed_spans(left_line: &str, right_line: &str) -> ChangedSpans {
     let right_len = right_line.len();
-    if left_line == right_line {
+    if left_line == right_line || left_line.len() + right_len > MAX_INNER_LINE_BYTES {
         return ChangedSpans {
             left: Vec::new(),
             right_changes: Vec::new(),
@@ -789,5 +908,112 @@ mod tests {
         );
         assert!(!doc.left_diff_hunks().is_empty());
         assert!(!doc.right_diff_hunks().is_empty());
+    }
+
+    #[test]
+    fn compute_aligned_hunks_preserves_offsets_and_tails() {
+        assert!(compute_aligned_hunks(&["a", "b"], &["a", "b"]).is_empty());
+
+        let added = compute_aligned_hunks::<&str, &str>(&[], &["x", "y"]);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].kind, HunkKind::Add);
+        assert_eq!(added[0].left, HunkSide::new(0, 0));
+        assert_eq!(added[0].right, HunkSide::new(1, 2));
+
+        let deleted = compute_aligned_hunks::<&str, &str>(&["x", "y"], &[]);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].kind, HunkKind::Delete);
+        assert_eq!(deleted[0].left, HunkSide::new(1, 2));
+        assert_eq!(deleted[0].right, HunkSide::new(0, 0));
+
+        // Disjoint changed runs + unabsorbed trailing addition.
+        let h = compute_aligned_hunks(&["a", "b1", "c", "d"], &["a", "b2", "c", "d", "e"]);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].kind, HunkKind::Change);
+        assert_eq!(h[0].left, HunkSide::new(2, 1));
+        assert_eq!(h[0].right, HunkSide::new(2, 1));
+        assert_eq!(h[1].kind, HunkKind::Add);
+        assert_eq!(h[1].left, HunkSide::new(4, 0));
+        assert_eq!(h[1].right, HunkSide::new(5, 1));
+
+        // Trailing unequal tail absorbed into final change run.
+        let h2 = compute_aligned_hunks(&["a", "b1"], &["a", "b2", "c"]);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].kind, HunkKind::Change);
+        assert_eq!(h2[0].left, HunkSide::new(2, 1));
+        assert_eq!(h2[0].right, HunkSide::new(2, 2));
+    }
+
+    #[test]
+    fn divergent_64k_hex_dumps_do_not_stall_compute_hunks_or_myers() {
+        use std::time::Instant;
+
+        let make_bytes = |mut seed: u32, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                out.push(((seed >> 16) & 0xFF) as u8);
+            }
+            out[0] = 0;
+            out
+        };
+        let left_bytes = make_bytes(1, 70_000);
+        let right_bytes = make_bytes(2, 70_000);
+        let ld = hex::dump(&left_bytes, HexOptions::default());
+        let rd = hex::dump(&right_bytes, HexOptions::default());
+        assert_eq!(ld.lines.len(), 4097);
+        assert_eq!(rd.lines.len(), 4097);
+
+        // Issue #7: O(N) aligned hex hunks must complete in milliseconds.
+        let t0 = Instant::now();
+        let aligned = compute_aligned_hunks(&ld.lines, &rd.lines);
+        assert!(
+            t0.elapsed().as_secs_f64() < 0.5,
+            "compute_aligned_hunks took {:?}",
+            t0.elapsed()
+        );
+        assert!(!aligned.is_empty());
+
+        // Even full compute_hunks on 4,097 completely divergent hex lines must
+        // stay bounded (previously hung 30-50s in unbounded word-level Myers).
+        let t1 = Instant::now();
+        let hunks = compute_hunks(&ld.text, &rd.text, DiffOptions::default());
+        assert!(
+            t1.elapsed().as_secs_f64() < 2.0,
+            "compute_hunks on 64KB divergent hex took {:?}",
+            t1.elapsed()
+        );
+        assert!(!hunks.is_empty());
+        assert!(hunks[0].sub_hunks.is_none());
+
+        // Oversized single lines must skip inner emphasis cleanly.
+        let huge_l = "a ".repeat(20_000);
+        let huge_r = "b ".repeat(20_000);
+        let cs = changed_spans(&huge_l, &huge_r);
+        assert!(cs.left.is_empty());
+        assert!(cs.right_changes.is_empty());
+
+        // Bounded Myers honors abort_on_too_big and non-aborting budget cap.
+        let seq_a: Vec<String> = (0..300).map(|i| format!("t{}", i % 17)).collect();
+        let seq_b: Vec<String> = (0..300).map(|i| format!("t{}", (i * 5 + 3) % 17)).collect();
+        assert!(myers::diff_slices_with_opts(
+            &seq_a,
+            &seq_b,
+            myers::MyersOptions {
+                max_edit_distance: Some(40),
+                abort_on_too_big: true,
+            }
+        )
+        .is_err());
+        let capped = myers::diff_slices_with_opts(
+            &seq_a,
+            &seq_b,
+            myers::MyersOptions {
+                max_edit_distance: Some(40),
+                abort_on_too_big: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(capped, vec![Range::new(0, 300, 0, 300)]);
     }
 }
