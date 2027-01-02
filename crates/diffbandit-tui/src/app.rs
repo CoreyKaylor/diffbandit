@@ -57,7 +57,7 @@ use crate::pr_review::{
     pr_header_summary, ComposerModal, ComposerTarget, InboxEntry, InboxFilter, PrModal,
     PrReviewSession, SubmitFocus,
 };
-use crate::pr_view::{PrBrowserFocus, PrView};
+use crate::pr_view::{wrap_lines, PrBrowserFocus, PrView};
 use crate::rebase_view::{RebaseFocus, RebaseView};
 use crate::reflog_view::{ReflogFocus, ReflogView};
 use crate::screen::{Rect, Screen, Style};
@@ -11625,48 +11625,16 @@ impl App {
     }
 
     fn render_commit_modal(&mut self) {
-        let w = (self.screen.width * 3 / 5).clamp(40, 76).min(self.screen.width);
-        let h = 7u16.min(self.screen.height);
-        let x = (self.screen.width.saturating_sub(w)) / 2;
-        let y = (self.screen.height.saturating_sub(h)) / 2;
-        let rect = Rect::new(x, y, w, h);
-        let bg = Style::default().bg(self.theme.bg_alt);
-        self.screen.fill_rect(rect, bg);
         let title = if self.commit_modal.amend {
             "Commit Message [AMEND] (Enter commit, Ctrl-A toggle amend, Esc cancel)"
         } else {
             "Commit Message (Enter commit, Ctrl-A amend, Esc cancel)"
         };
-        self.screen.draw_box(
-            rect,
-            title,
-            Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
-            Style::default()
-                .fg(self.theme.warn)
-                .bg(self.theme.bg_alt)
-                .bold(),
-        );
-        let input = format!("> {}▌", self.commit_modal.message);
-        self.screen.put_str(
-            rect.x + 2,
-            rect.y + 3,
-            rect.w.saturating_sub(4),
-            &input,
-            Style::default().fg(self.theme.fg).bg(self.theme.bg_selected),
-        );
+        self.render_input_modal(title, &self.commit_modal.message.clone());
     }
 
     fn render_prompt_modal(&mut self) {
-        let w = (self.screen.width * 3 / 5)
-            .clamp(42, 76)
-            .min(self.screen.width);
-        let h = 7u16.min(self.screen.height);
-        let x = (self.screen.width.saturating_sub(w)) / 2;
-        let y = (self.screen.height.saturating_sub(h)) / 2;
-        let rect = Rect::new(x, y, w, h);
-        self.screen
-            .fill_rect(rect, Style::default().bg(self.theme.bg_alt));
-        let title_owned: String = match &self.prompt_modal.kind {
+        let title: String = match &self.prompt_modal.kind {
             Some(PromptKind::NewBranch) if self.is_jj() => {
                 "New Bookmark Name at @ (Enter create, Esc cancel)".to_string()
             }
@@ -11697,23 +11665,38 @@ impl App {
             }
             None => "Input".to_string(),
         };
+        self.render_input_modal(&title, &self.prompt_modal.input.clone());
+    }
+
+    /// Centered text input box. Long input wraps and the box grows to fit it.
+    fn render_input_modal(&mut self, title: &str, input: &str) {
+        let w = (self.screen.width * 3 / 5).clamp(42, 76).min(self.screen.width);
+        let text_w = w.saturating_sub(6);
+        let rows = wrap_lines(&format!("{}▌", input), text_w as usize);
+        // Grow with the input up to the screen height, then show its end, where the cursor is.
+        let visible = rows.len().min(self.screen.height.saturating_sub(6).max(1) as usize);
+        let h = (visible as u16 + 6).min(self.screen.height);
+        let x = (self.screen.width.saturating_sub(w)) / 2;
+        let y = (self.screen.height.saturating_sub(h)) / 2;
+        let rect = Rect::new(x, y, w, h);
+        let bg = Style::default().bg(self.theme.bg_alt);
+        self.screen.fill_rect(rect, bg);
         self.screen.draw_box(
             rect,
-            &title_owned,
+            title,
             Style::default().fg(self.theme.accent).bg(self.theme.bg_alt),
             Style::default()
                 .fg(self.theme.warn)
                 .bg(self.theme.bg_alt)
                 .bold(),
         );
-        let input = format!("> {}▌", self.prompt_modal.input);
-        self.screen.put_str(
-            rect.x + 2,
-            rect.y + 3,
-            rect.w.saturating_sub(4),
-            &input,
-            Style::default().fg(self.theme.fg).bg(self.theme.bg_selected),
-        );
+        let style = Style::default().fg(self.theme.fg).bg(self.theme.bg_selected);
+        for (i, row) in rows[rows.len() - visible..].iter().enumerate() {
+            let y = rect.y + 3 + i as u16;
+            let prefix = if i == 0 { "> " } else { "  " };
+            self.screen.put_str(rect.x + 2, y, 2, prefix, style);
+            self.screen.put_str(rect.x + 4, y, text_w, row, style);
+        }
     }
 
     fn render_file_actions_modal(&mut self) {
@@ -13473,6 +13456,66 @@ mod tests {
         let frame3 = app.render(120, 32);
         assert!(frame3.contains("\x1b_Ga=d,d=I,"));
         assert!(!frame3.contains(kitty::PLACEHOLDER));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_modals_wrap_long_text_and_keep_cursor_visible() {
+        let dir = std::env::temp_dir().join("diffbandit_tui_commit_wrap_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let left = dir.join("l.txt");
+        let right = dir.join("r.txt");
+        std::fs::write(&left, "old\n").unwrap();
+        std::fs::write(&right, "new\n").unwrap();
+        let cli = parse_args([
+            "diff".to_string(),
+            left.display().to_string(),
+            right.display().to_string(),
+        ])
+        .unwrap();
+        let mut app = App::new(cli, CellSize::new(16, 32), false, false, None).unwrap();
+        app.commit_modal.open = true;
+        let message = "add c-j and c-k for up down movement between neovim windows & remove from quickfix";
+        for ch in message.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let screen_text = |app: &App| -> String {
+            (0..app.screen.height)
+                .map(|y| {
+                    (0..app.screen.width)
+                        .map(|x| app.screen.cell_at(x, y).unwrap().glyph.as_str())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect()
+        };
+
+        let _ = app.render(120, 32);
+        let text = screen_text(&app);
+        assert!(text.contains("> add c-j and c-k"), "{text}");
+        assert!(text.contains("quickfix▌"), "{text}");
+
+        // The stash, describe and branch prompts wrap the same way.
+        app.commit_modal.open = false;
+        app.prompt_modal.open = true;
+        app.prompt_modal.kind = Some(PromptKind::NewStash { include_untracked: false });
+        app.prompt_modal.input = message.to_string();
+        let _ = app.render(120, 32);
+        let text = screen_text(&app);
+        assert!(text.contains("> add c-j and c-k"), "{text}");
+        assert!(text.contains("quickfix▌"), "{text}");
+        app.prompt_modal.open = false;
+        app.commit_modal.open = true;
+
+        // A message taller than the screen shows its end, where the cursor is.
+        for ch in " word".repeat(200).chars().chain(" end".chars()) {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let _ = app.render(80, 12);
+        let text = screen_text(&app);
+        assert!(text.contains("end▌"), "{text}");
+        assert!(text.contains("Commit Message"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
