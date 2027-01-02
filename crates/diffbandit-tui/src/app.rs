@@ -534,7 +534,10 @@ impl App {
             merge_view: None,
             rebase_view: None,
             rebase_return_tab: None,
-            log_view: LogView::new(),
+            log_view: LogView::with_page_size(
+                cli.log_page_size
+                    .unwrap_or(crate::log_view::DEFAULT_PAGE_SIZE),
+            ),
             branches_view: BranchesView::new(),
             stashes_view: StashesView::new(),
             ops_view: OpsView::new(),
@@ -629,6 +632,12 @@ impl App {
             app.open_time_machine();
         }
         Ok(app)
+    }
+
+    /// Poll background tasks (such as paginated commit log loading).
+    /// Returns `true` when UI state changed and a redraw is needed.
+    pub fn poll_background(&mut self) -> bool {
+        self.log_view.poll_pending(self.repo.as_ref())
     }
 
     pub fn is_jj(&self) -> bool {
@@ -9549,11 +9558,16 @@ impl App {
         };
         let file_stat = if self.sidebar_tab == SidebarTab::Log {
             let noun = if is_jj { "change" } else { "commit" };
+            let more = if self.log_view.has_more { "+" } else { "" };
             if self.log_view.visible_indices.is_empty() {
-                format!(" 0 {noun}s ")
+                if self.log_view.has_more || self.log_view.loading_more {
+                    format!(" searching {noun}s… ")
+                } else {
+                    format!(" 0 {noun}s ")
+                }
             } else {
                 format!(
-                    " {noun} {}/{} ",
+                    " {noun} {}/{}{more} ",
                     self.log_view.selected + 1,
                     self.log_view.visible_indices.len()
                 )
@@ -17512,6 +17526,157 @@ echo '{{}}'
             KeyEventKind::Release,
         ));
         assert_eq!(app.search.query, "x");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_pagination_scroll_filter_and_drift_reread() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join("diffbandit_tui_log_paging_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Pager"]);
+        run_git(&["config", "user.email", "pager@example.invalid"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        // Build 120 commits quickly via `git fast-import` (commit #3 = "needle").
+        let mut stream = String::new();
+        let mut content = String::new();
+        for n in 1..=120usize {
+            content.push_str(&format!("line {n}\n"));
+            let subject = if n == 3 {
+                "needle".to_string()
+            } else {
+                format!("change {n}")
+            };
+            let ts = 1_700_000_000 + n * 60;
+            stream.push_str(&format!(
+                "commit refs/heads/main\ncommitter Pager <pager@example.invalid> {ts} +0000\ndata {}\n{subject}\nM 100644 inline a.txt\ndata {}\n{content}\n",
+                subject.len(),
+                content.len()
+            ));
+        }
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(&dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn fast-import");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+        let fi = child.wait_with_output().unwrap();
+        assert!(
+            fi.status.success(),
+            "fast-import failed: {}",
+            String::from_utf8_lossy(&fi.stderr)
+        );
+        run_git(&["reset", "--hard", "HEAD"]);
+
+        let repo = Repo::discover(&dir).expect("discover repo");
+        let every = repo.list_commits_page(0, 200, None, false).unwrap();
+        assert_eq!(every.len(), 120);
+        let slice = repo.list_commits_page(30, 5, None, false).unwrap();
+        assert_eq!(slice.len(), 5);
+        assert_eq!(slice[0].hash, every[30].hash);
+        assert_eq!(slice[4].hash, every[34].hash);
+
+        let settle = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.log_view.loading_more {
+                app.poll_background();
+                assert!(Instant::now() < deadline, "log pagination did not settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let mut cli = parse_args(["log".to_string()]).unwrap();
+        cli.scope = DiffScope::WorkingTree;
+        cli.log_page_size = Some(20);
+        let mut app = App::new(cli, CellSize::new(10, 20), false, false, None).unwrap();
+        // Point app at our temp repo and open log with page_size = 20.
+        app.repo = Some(repo);
+        app.log_view = LogView::with_page_size(20);
+        app.open_log_view();
+        assert_eq!(app.log_view.commits.len(), 20);
+        assert!(app.log_view.has_more);
+        let first_frame = app.render(120, 26);
+        assert!(first_frame.contains("20+"), "header should show + while more exist");
+
+        // Idle settle does not read all 120 commits.
+        settle(&mut app);
+        let idle_loaded = app.log_view.commits.len();
+        assert!(idle_loaded < 120, "idle log should not load whole history: {idle_loaded}");
+
+        // Stepping to bottom repeatedly loads all 120 commits in exact order.
+        for _ in 0..10 {
+            app.handle_key(KeyEvent::from(KeyCode::Char('G')));
+            settle(&mut app);
+        }
+        assert_eq!(app.log_view.commits.len(), 120);
+        assert!(!app.log_view.has_more);
+        for (a, b) in app.log_view.commits.iter().zip(every.iter()) {
+            assert_eq!(a.hash, b.hash);
+        }
+        let full_frame = app.render(120, 26);
+        assert!(full_frame.contains("(120)"), "full history shows plain count");
+
+        // Filter searches past the initial page and finds commit #3 ("needle");
+        // clearing filter returns to the previously browsed commit count.
+        app.log_view = LogView::with_page_size(20);
+        app.open_log_view();
+        settle(&mut app);
+        let browsed = app.log_view.commits.len();
+        assert!(browsed < 120);
+        app.log_view.set_filter("needle", app.repo.as_ref());
+        settle(&mut app);
+        assert_eq!(app.log_view.visible_indices.len(), 1);
+        assert_eq!(
+            app.log_view.selected_commit().map(|c| c.subject.as_str()),
+            Some("needle")
+        );
+        app.log_view.set_filter("nosuchcommit", app.repo.as_ref());
+        settle(&mut app);
+        assert!(app.log_view.visible_indices.is_empty());
+        assert!(!app.log_view.has_more);
+        app.log_view.set_filter("", app.repo.as_ref());
+        assert_eq!(app.log_view.commits.len(), browsed);
+        assert!(app.log_view.has_more);
+        settle(&mut app);
+
+        // History moving underneath triggers overlap-mismatch reread from top.
+        run_git(&["commit", "-q", "--allow-empty", "-m", "moved on"]);
+        app.handle_key(KeyEvent::from(KeyCode::Char('G')));
+        settle(&mut app);
+        assert_eq!(app.log_view.commits[0].subject, "moved on");
+        assert_eq!(app.log_view.commits[1].hash, every[0].hash);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

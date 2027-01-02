@@ -453,6 +453,19 @@ fn parse_refs_list(raw: &str) -> Vec<String> {
 }
 
 pub fn list_commits(root: &Path, limit: usize, all_branches: bool) -> Result<Vec<CommitInfo>, String> {
+    list_commits_page(root, 0, limit, all_branches)
+}
+
+pub fn list_commits_page(
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    all_branches: bool,
+) -> Result<Vec<CommitInfo>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let skip_arg = format!("--skip={skip}");
     let max_arg = format!("-n{limit}");
     let mut args = vec!["log"];
     if all_branches {
@@ -460,6 +473,9 @@ pub fn list_commits(root: &Path, limit: usize, all_branches: bool) -> Result<Vec
         args.push("--all");
     }
     args.push("--topo-order");
+    if skip > 0 {
+        args.push(&skip_arg);
+    }
     args.push(&max_arg);
     args.push("--format=%H%x1f%h%x1f%P%x1f%at%x1f%an%x1f%D%x1f%s%x1e");
     let out = run_git_str(root, &args)?;

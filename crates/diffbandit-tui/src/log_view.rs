@@ -3,19 +3,29 @@
 //! anti-aliased Kitty Graphics cubic-bezier commit graph).
 
 use std::collections::HashMap;
+use std::sync::mpsc::{self, TryRecvError};
 
 use diffbandit_gfx::kitty::{self, TransmitOptions};
 use diffbandit_gfx::{
     compute_graph_layout, graph_geometry_key, render_graph_cells, render_graph_rgba, zlib,
     CellSize, GraphCommit, GraphLayout, GraphRenderSpec, ImageColorspace,
 };
-use diffbandit_vcs::{CommitDetails, CommitInfo, Repo};
+use diffbandit_vcs::{list_commits_page_for, CommitDetails, CommitInfo, Repo};
 
 use crate::fuzzy::fuzzy_matches_fields;
 use crate::screen::{Rect, Screen, Style};
 use crate::theme::Theme;
 
 pub const ID_COMMIT_GRAPH: u32 = 0x0044_4216;
+pub const DEFAULT_PAGE_SIZE: usize = 200;
+const SEARCH_MIN: usize = 1000;
+const SEARCH_MAX: usize = 8000;
+
+struct PageLoadResult {
+    seq: u64,
+    wanted: usize,
+    commits: Result<Vec<CommitInfo>, String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogFocus {
@@ -47,6 +57,13 @@ pub struct LogView {
     jj_initialized: bool,
     pub graph: GraphLayout,
     pub all_branches: bool,
+    pub page_size: usize,
+    pub has_more: bool,
+    pub loading_more: bool,
+    browsed_len: Option<usize>,
+    search_size: Option<usize>,
+    load_seq: u64,
+    pending_rx: Option<mpsc::Receiver<PageLoadResult>>,
     pub selected: usize,
     pub scroll: usize,
     pub focus: LogFocus,
@@ -65,6 +82,10 @@ impl Default for LogView {
 
 impl LogView {
     pub fn new() -> Self {
+        Self::with_page_size(DEFAULT_PAGE_SIZE)
+    }
+
+    pub fn with_page_size(page_size: usize) -> Self {
         Self {
             commits: Vec::new(),
             visible_indices: Vec::new(),
@@ -74,6 +95,13 @@ impl LogView {
             jj_initialized: false,
             graph: GraphLayout::default(),
             all_branches: true,
+            page_size: page_size.max(1),
+            has_more: false,
+            loading_more: false,
+            browsed_len: None,
+            search_size: None,
+            load_seq: 0,
+            pending_rx: None,
             selected: 0,
             scroll: 0,
             focus: LogFocus::Commits,
@@ -82,6 +110,202 @@ impl LogView {
             details_cache: HashMap::new(),
             layout: LogLayout::default(),
             gfx: LogGfxCache::default(),
+        }
+    }
+
+    fn cancel_load(&mut self) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        self.loading_more = false;
+        self.pending_rx = None;
+    }
+
+    fn rebuild_graph(&mut self) {
+        let g_commits: Vec<GraphCommit> = self
+            .commits
+            .iter()
+            .map(|c| GraphCommit {
+                hash: c.hash.clone(),
+                parents: c.parents.clone(),
+                is_head: c.is_head,
+            })
+            .collect();
+        self.graph = compute_graph_layout(&g_commits);
+    }
+
+    fn next_page_size(&mut self) -> usize {
+        if !self.is_filtered() {
+            return self.page_size.max(1);
+        }
+        let size = self
+            .search_size
+            .unwrap_or_else(|| SEARCH_MIN.max(self.page_size));
+        self.search_size = Some(size.saturating_mul(2).min(SEARCH_MAX).max(size));
+        size
+    }
+
+    fn near_end(&self) -> bool {
+        let vis_rows = (self.layout.table_rect.h as usize).max(20);
+        let margin = (self.page_size / 2).max(1);
+        let bottom = (self.selected + 1).max(self.scroll + vis_rows);
+        bottom + margin >= self.visible_indices.len()
+    }
+
+    /// Start loading the next page of older commits in the background when
+    /// selection/viewport is near the end of the visible list (or while an
+    /// active filter hasn't filled the list yet).
+    pub fn maybe_load_more(&mut self, repo: &Repo) {
+        if self.loading_more || !self.has_more || !self.near_end() {
+            return;
+        }
+        let loaded = self.commits.len();
+        let wanted = self.next_page_size();
+        let overlap = usize::from(loaded > 0);
+        let skip = loaded.saturating_sub(overlap);
+        let limit = wanted.saturating_add(overlap);
+
+        self.loading_more = true;
+        let seq = self.load_seq;
+        let kind = repo.kind;
+        let root = repo.root.clone();
+        let revset = self.revset.clone();
+        let all_branches = self.all_branches;
+        let (tx, rx) = mpsc::channel();
+        self.pending_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let commits = list_commits_page_for(
+                kind,
+                &root,
+                skip,
+                limit,
+                revset.as_deref(),
+                all_branches,
+            );
+            let _ = tx.send(PageLoadResult {
+                seq,
+                wanted,
+                commits,
+            });
+        });
+    }
+
+    /// Poll for a completed background page load. Returns `true` when state
+    /// changed and the screen should redraw.
+    pub fn poll_pending(&mut self, repo: Option<&Repo>) -> bool {
+        let Some(ref rx) = self.pending_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_rx = None;
+                self.loading_more = false;
+                true
+            }
+            Ok(msg) => {
+                self.pending_rx = None;
+                self.loading_more = false;
+                if msg.seq != self.load_seq {
+                    return false;
+                }
+                match msg.commits {
+                    Ok(page) => {
+                        if !self.apply_page(page, msg.wanted, repo) {
+                            if let Some(r) = repo {
+                                self.reread_from_top(r, self.commits.len() + msg.wanted);
+                            } else {
+                                self.has_more = false;
+                            }
+                        }
+                        if let Some(r) = repo {
+                            self.maybe_load_more(r);
+                        }
+                    }
+                    Err(_) => {
+                        self.has_more = false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_page(&mut self, page: Vec<CommitInfo>, wanted: usize, repo: Option<&Repo>) -> bool {
+        let start = if let Some(last_loaded) = self.commits.last() {
+            if page.first().map(|c| c.hash.as_str()) != Some(last_loaded.hash.as_str()) {
+                return false;
+            }
+            1
+        } else {
+            0
+        };
+        let received = page.len().saturating_sub(start);
+        self.has_more = received >= wanted;
+        if received == 0 {
+            return true;
+        }
+        let had_visible = !self.visible_indices.is_empty();
+        let old_len = self.commits.len();
+        self.commits.extend(page.into_iter().skip(start));
+        self.rebuild_graph();
+        if self.is_filtered() {
+            for (idx, c) in self.commits.iter().enumerate().skip(old_len) {
+                let refs_joined = c.refs.join(" ");
+                if fuzzy_matches_fields(
+                    &self.filter,
+                    &[&c.short_hash, &c.hash, &c.author, &refs_joined, &c.subject],
+                ) {
+                    self.visible_indices.push(idx);
+                }
+            }
+        } else {
+            self.visible_indices.extend(old_len..self.commits.len());
+        }
+        if !had_visible && !self.visible_indices.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            self.selected_file = 0;
+            self.details_scroll = 0;
+            if let Some(r) = repo {
+                self.ensure_details(r);
+            }
+        }
+        self.invalidate_gfx();
+        true
+    }
+
+    fn reread_from_top(&mut self, repo: &Repo, count: usize) {
+        let prev_hash = self.selected_commit().map(|c| c.hash.clone());
+        let wanted = count.max(self.page_size);
+        self.cancel_load();
+        match repo.list_commits_page(0, wanted, self.revset.as_deref(), self.all_branches) {
+            Ok(commits) => {
+                self.has_more = commits.len() >= wanted;
+                self.commits = commits;
+                self.rebuild_graph();
+                self.rebuild_filter();
+                if self.visible_indices.is_empty() {
+                    self.selected = 0;
+                    self.scroll = 0;
+                } else if let Some(prev) = prev_hash {
+                    if let Some(pos) = self
+                        .visible_indices
+                        .iter()
+                        .position(|&i| self.commits[i].hash == prev)
+                    {
+                        self.selected = pos;
+                    } else {
+                        self.selected = self.selected.min(self.visible_indices.len() - 1);
+                    }
+                } else {
+                    self.selected = self.selected.min(self.visible_indices.len() - 1);
+                }
+                self.ensure_details(repo);
+                self.invalidate_gfx();
+            }
+            Err(_) => {
+                self.has_more = false;
+            }
         }
     }
 
@@ -94,20 +318,14 @@ impl LogView {
             self.all_branches = false;
         }
         let prev_hash = self.selected_commit().map(|c| c.hash.clone());
+        let wanted = self.commits.len().max(self.page_size);
+        self.cancel_load();
         self.details_cache.clear();
         self.commits = repo
-            .list_commits_revset(300, self.revset.as_deref(), self.all_branches)
+            .list_commits_page(0, wanted, self.revset.as_deref(), self.all_branches)
             .unwrap_or_default();
-        let g_commits: Vec<GraphCommit> = self
-            .commits
-            .iter()
-            .map(|c| GraphCommit {
-                hash: c.hash.clone(),
-                parents: c.parents.clone(),
-                is_head: c.is_head,
-            })
-            .collect();
-        self.graph = compute_graph_layout(&g_commits);
+        self.has_more = self.commits.len() >= wanted;
+        self.rebuild_graph();
         self.rebuild_filter();
         if self.visible_indices.is_empty() {
             self.selected = 0;
@@ -129,42 +347,57 @@ impl LogView {
         self.details_scroll = 0;
         self.ensure_details(repo);
         self.invalidate_gfx();
+        self.maybe_load_more(repo);
     }
 
     pub fn set_revset(&mut self, expr: Option<String>, repo: &Repo) -> Result<String, String> {
         let cleaned = expr
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "default");
+        let wanted = self.page_size;
         // Validate the revset before replacing state so typos never blank the graph.
-        let test_commits = repo.list_commits_revset(300, cleaned.as_deref(), self.all_branches)?;
+        let test_commits =
+            repo.list_commits_page(0, wanted, cleaned.as_deref(), self.all_branches)?;
+        self.cancel_load();
+        self.browsed_len = None;
+        self.search_size = None;
         self.revset = cleaned.clone();
         self.selected = 0;
         self.scroll = 0;
         self.details_cache.clear();
+        self.has_more = test_commits.len() >= wanted;
         self.commits = test_commits;
-        let g_commits: Vec<GraphCommit> = self
-            .commits
-            .iter()
-            .map(|c| GraphCommit {
-                hash: c.hash.clone(),
-                parents: c.parents.clone(),
-                is_head: c.is_head,
-            })
-            .collect();
-        self.graph = compute_graph_layout(&g_commits);
+        self.rebuild_graph();
         self.rebuild_filter();
         self.selected_file = 0;
         self.details_scroll = 0;
         self.ensure_details(repo);
         self.invalidate_gfx();
+        self.maybe_load_more(repo);
+        let more = if self.has_more { "+" } else { "" };
         Ok(match cleaned {
-            Some(r) => format!("Revset '{r}' ({} changes)", self.commits.len()),
-            None => format!("Revset reset to default ({} changes)", self.commits.len()),
+            Some(r) => format!("Revset '{r}' ({}{more} changes)", self.commits.len()),
+            None => format!("Revset reset to default ({}{more} changes)", self.commits.len()),
         })
     }
 
     pub fn set_filter(&mut self, query: &str, repo: Option<&Repo>) {
+        if !self.is_filtered() && !query.trim().is_empty() {
+            self.browsed_len = Some(self.commits.len());
+        }
         self.filter = query.to_string();
+        self.search_size = None;
+        self.cancel_load();
+        if let Some(browsed) = self.browsed_len {
+            if self.commits.len() > browsed {
+                self.commits.truncate(browsed);
+                self.has_more = true;
+                self.rebuild_graph();
+            }
+            if !self.is_filtered() {
+                self.browsed_len = None;
+            }
+        }
         self.rebuild_filter();
         self.selected = 0;
         self.scroll = 0;
@@ -172,6 +405,7 @@ impl LogView {
         self.details_scroll = 0;
         if let Some(r) = repo {
             self.ensure_details(r);
+            self.maybe_load_more(r);
         }
         self.invalidate_gfx();
     }
@@ -186,7 +420,7 @@ impl LogView {
             let refs_joined = c.refs.join(" ");
             if fuzzy_matches_fields(
                 &self.filter,
-                &[&c.short_hash, &c.author, &refs_joined, &c.subject],
+                &[&c.short_hash, &c.hash, &c.author, &refs_joined, &c.subject],
             ) {
                 self.visible_indices.push(i);
             }
@@ -256,6 +490,11 @@ impl LogView {
                     self.details_scroll = 0;
                     if let Some(r) = repo {
                         self.ensure_details(r);
+                        self.maybe_load_more(r);
+                    }
+                } else if delta > 0 {
+                    if let Some(r) = repo {
+                        self.maybe_load_more(r);
                     }
                 }
             }
@@ -300,6 +539,7 @@ impl LogView {
                     self.details_scroll = 0;
                     if let Some(r) = repo {
                         self.ensure_details(r);
+                        self.maybe_load_more(r);
                     }
                 }
             }
@@ -316,19 +556,22 @@ impl LogView {
     pub fn toggle_all_branches(&mut self, repo: &Repo) -> String {
         self.revset = None;
         self.all_branches = !self.all_branches;
+        self.commits.clear();
+        self.browsed_len = None;
         self.selected = 0;
         self.scroll = 0;
         self.reload(repo);
+        let more = if self.has_more { "+" } else { "" };
         if self.is_jj {
             if self.all_branches {
-                format!("Revset: all() ({} changes)", self.commits.len())
+                format!("Revset: all() ({}{more} changes)", self.commits.len())
             } else {
-                format!("Revset: default ({} changes)", self.commits.len())
+                format!("Revset: default ({}{more} changes)", self.commits.len())
             }
         } else if self.all_branches {
-            format!("Log scope: all branches ({} commits)", self.commits.len())
+            format!("Log scope: all branches ({}{more} commits)", self.commits.len())
         } else {
-            format!("Log scope: current branch ({} commits)", self.commits.len())
+            format!("Log scope: current branch ({}{more} commits)", self.commits.len())
         }
     }
 
@@ -347,6 +590,7 @@ impl LogView {
                     self.details_scroll = 0;
                     if let Some(r) = repo {
                         self.ensure_details(r);
+                        self.maybe_load_more(r);
                     }
                 }
                 return Some(false);
@@ -449,15 +693,25 @@ impl LogView {
         } else {
             "Commit Graph"
         };
+        let more = if self.has_more { "+" } else { "" };
+        let loading = if self.loading_more {
+            if self.is_filtered() {
+                " · searching…"
+            } else {
+                " · loading…"
+            }
+        } else {
+            ""
+        };
         let list_title = if self.is_filtered() {
             format!(
-                "{heading} ({}/{}) [{scope_tag}] [/{}]",
+                "{heading} ({}/{}{more}) [{scope_tag}] [/{}]{loading}",
                 self.visible_indices.len(),
                 self.commits.len(),
                 self.filter.trim()
             )
         } else {
-            format!("{heading} ({}) [{scope_tag}]", self.commits.len())
+            format!("{heading} ({}{more}) [{scope_tag}]{loading}", self.commits.len())
         };
         screen.draw_box(
             list_box,
@@ -528,11 +782,16 @@ impl LogView {
             }
         } else if self.is_filtered() {
             kitty_prefix.push_str(&self.kitty_cleanup_seq(in_tmux));
+            let empty_msg = if self.has_more || self.loading_more {
+                format!("Searching older commits for '/{}'…", self.filter.trim())
+            } else {
+                format!("No commits matching '/{}' (Esc to clear)", self.filter.trim())
+            };
             screen.put_str(
                 self.layout.list_box.x + 2,
                 self.layout.list_box.y + 2,
                 self.layout.list_box.w.saturating_sub(4),
-                &format!("No commits matching '/{}' (Esc to clear)", self.filter.trim()),
+                &empty_msg,
                 Style::default().fg(theme.warn).bg(theme.bg),
             );
             self.render_details(screen, theme);

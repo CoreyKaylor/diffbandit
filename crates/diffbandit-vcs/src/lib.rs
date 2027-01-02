@@ -829,12 +829,17 @@ impl Repo {
         revset: Option<&str>,
         all_branches: bool,
     ) -> Result<Vec<CommitInfo>, String> {
-        match self.kind {
-            VcsKind::Git => git::list_commits(&self.root, limit, all_branches),
-            VcsKind::Jj => jj::list_commits(&self.root, limit, revset, all_branches),
-            VcsKind::Hg => hg::list_commits(&self.root, limit, all_branches),
-            VcsKind::Files => Ok(Vec::new()),
-        }
+        self.list_commits_page(0, limit, revset, all_branches)
+    }
+
+    pub fn list_commits_page(
+        &self,
+        skip: usize,
+        limit: usize,
+        revset: Option<&str>,
+        all_branches: bool,
+    ) -> Result<Vec<CommitInfo>, String> {
+        list_commits_page_for(self.kind, &self.root, skip, limit, revset, all_branches)
     }
 
     pub fn commit_details(&self, hash: &str) -> Result<CommitDetails, String> {
@@ -1686,6 +1691,27 @@ impl Repo {
             return Err("jj op restore is only available in Jujutsu repositories".to_string());
         }
         jj::op_restore(&self.root, op_id)
+    }
+}
+
+/// Read one page of commits (`skip` newest skipped, up to `limit` returned)
+/// without holding a `&Repo` reference (suitable for background threads).
+/// In Jujutsu repositories, subsequent pages (`skip > 0`) run with
+/// `--ignore-working-copy` so background pagination never races with working
+/// copy snapshotting.
+pub fn list_commits_page_for(
+    kind: VcsKind,
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    revset: Option<&str>,
+    all_branches: bool,
+) -> Result<Vec<CommitInfo>, String> {
+    match kind {
+        VcsKind::Git => git::list_commits_page(root, skip, limit, all_branches),
+        VcsKind::Jj => jj::list_commits_page(root, skip, limit, revset, all_branches, skip > 0),
+        VcsKind::Hg => hg::list_commits_page(root, skip, limit, all_branches),
+        VcsKind::Files => Ok(Vec::new()),
     }
 }
 

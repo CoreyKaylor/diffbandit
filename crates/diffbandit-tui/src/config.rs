@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub cell_wedges: Option<bool>,
     pub fold: Option<bool>,
     pub fold_context: Option<usize>,
+    pub log_page_size: Option<usize>,
     pub ignore_whitespace: Option<bool>,
     pub theme_name: Option<String>,
     pub transparent: Option<bool>,
@@ -360,6 +361,16 @@ pub fn parse_config_toml(input: &str) -> Result<AppConfig, String> {
                     cfg.theme_name = Some(v.as_str("theme")?.to_string());
                 }
             }
+        }
+    }
+
+    if let Some(table) = doc.get("log") {
+        if let Some(v) = table.get("page_size") {
+            let n = v.as_usize("log.page_size")?;
+            if n == 0 {
+                return Err("log.page_size must be at least 1".to_string());
+            }
+            cfg.log_page_size = Some(n);
         }
     }
 
@@ -1024,6 +1035,9 @@ renderer = "kitty"
 fold = true
 fold_context = 5
 
+[log]
+page_size = 150
+
 [theme]
 name = "tokyo-night"
 transparent = true
@@ -1045,8 +1059,10 @@ lanes = [
         assert_eq!(cfg.renderer, Some(RendererMode::Kitty));
         assert_eq!(cfg.fold, Some(true));
         assert_eq!(cfg.fold_context, Some(5));
+        assert_eq!(cfg.log_page_size, Some(150));
         assert_eq!(cfg.theme_name.as_deref(), Some("tokyo-night"));
         assert_eq!(cfg.transparent, Some(true));
+        assert!(parse_config_toml("[log]\npage_size = 0\n").is_err());
         assert_eq!(cfg.theme_overrides.accent, Some(Rgb::from_hex(0xff9e64)));
         assert_eq!(cfg.theme_overrides.bg_selected, Some(Rgb::from_hex(0x292e42)));
         assert_eq!(cfg.theme_overrides.ribbon_add, Some(Rgb::from_hex(0x1f4d3a)));

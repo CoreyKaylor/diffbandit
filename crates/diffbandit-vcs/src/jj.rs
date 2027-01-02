@@ -567,7 +567,21 @@ pub fn list_commits(
     revset: Option<&str>,
     all: bool,
 ) -> Result<Vec<CommitInfo>, String> {
-    let lim = limit.to_string();
+    list_commits_page(root, 0, limit, revset, all, false)
+}
+
+pub fn list_commits_page(
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    revset: Option<&str>,
+    all: bool,
+    read_only: bool,
+) -> Result<Vec<CommitInfo>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let lim = skip.saturating_add(limit).to_string();
     let mut args: Vec<&str> = vec!["log", "-n", &lim, "--no-graph", "-T", LOG_TEMPLATE];
     let custom = revset.map(str::trim).filter(|s| !s.is_empty());
     if let Some(expr) = custom {
@@ -577,8 +591,12 @@ pub fn list_commits(
         args.push("-r");
         args.push("all()");
     }
-    let out = run_jj_str(root, &args)?;
-    Ok(parse_log_records(&out))
+    let out = if read_only {
+        run_jj_read_str(root, &args)?
+    } else {
+        run_jj_str(root, &args)?
+    };
+    Ok(parse_log_records(&out).into_iter().skip(skip).collect())
 }
 
 /// Parse per-file `+added/-removed` counts from `jj diff --git`.

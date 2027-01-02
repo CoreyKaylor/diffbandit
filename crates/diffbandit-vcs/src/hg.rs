@@ -676,18 +676,33 @@ fn parse_log(output: &str, wc_node: Option<&str>) -> Vec<CommitInfo> {
 }
 
 pub fn list_commits(root: &Path, limit: usize, all_branches: bool) -> Result<Vec<CommitInfo>, String> {
+    list_commits_page(root, 0, limit, all_branches)
+}
+
+pub fn list_commits_page(
+    root: &Path,
+    skip: usize,
+    limit: usize,
+    all_branches: bool,
+) -> Result<Vec<CommitInfo>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let revset = if all_branches {
         "reverse(all())"
     } else {
         "reverse(ancestors(.))"
     };
-    let limit_str = limit.max(1).to_string();
+    let limit_str = skip.saturating_add(limit).max(1).to_string();
     let out = run_hg_text(
         root,
         &["log", "-r", revset, "-l", &limit_str, "-T", LOG_TEMPLATE],
     )?;
     let wc = resolve_single(root, ".").ok();
-    Ok(parse_log(&out, wc.as_deref()))
+    Ok(parse_log(&out, wc.as_deref())
+        .into_iter()
+        .skip(skip)
+        .collect())
 }
 
 pub fn commit_details(root: &Path, hash: &str) -> Result<CommitDetails, String> {

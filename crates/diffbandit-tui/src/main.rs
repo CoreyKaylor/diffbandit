@@ -233,6 +233,10 @@ fn run_loop(app: &mut App) -> io::Result<()> {
             dirty = true;
         }
 
+        if app.poll_background() {
+            dirty = true;
+        }
+
         if dirty {
             let (w, h) = size().unwrap_or((120, 36));
             let frame = app.render(w, h);
